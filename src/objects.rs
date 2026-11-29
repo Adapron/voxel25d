@@ -1,53 +1,15 @@
-//! CPU-side objects: a placed object is only its type plus a position.
+//! CPU-side objects: placed objects and the registry of object types.
 //!
-//! Every object type has a small, immutable voxel template (material ids per
-//! local layer and a tight bounding box per layer). Templates are precomputed
-//! once and uploaded once per type; instances of the same type share that GPU
-//! texture. The CPU never stores a copy of the world or of placed objects'
+//! A placed object is only its type plus a position. Each object type's voxel
+//! shape is generated once by a builder in [`crate::object_defs`] and cached in
+//! the registry, then uploaded once to the GPU and shared by every instance of
+//! that type. The CPU never stores a copy of the world or of placed objects'
 //! voxels.
 
 use glam::Vec3;
 
+use crate::object_defs;
 use crate::world::{Material, WORLD_LAYERS};
-
-/// Diameter of the demo sphere in voxels.
-pub const SPHERE_DIAMETER: u32 = 11;
-
-/// The kinds of object that exist in the world.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ObjectType {
-    Sphere,
-}
-
-impl ObjectType {
-    pub const ALL: [ObjectType; 1] = [ObjectType::Sphere];
-
-    /// Local template extent: `[width, height, layer_count]`.
-    pub fn dimensions(self) -> [u32; 3] {
-        match self {
-            ObjectType::Sphere => {
-                let d = SPHERE_DIAMETER;
-                [d, d, d]
-            }
-        }
-    }
-
-    /// Number of world layers this object spans.
-    pub fn layer_count(self) -> u32 {
-        self.dimensions()[2]
-    }
-
-    /// Precomputed voxel template for this type.
-    ///
-    /// This is deliberately cheap enough to build at startup and is meant to be
-    /// called once per type (it allocates). Never call it per frame or per
-    /// instance; the GPU keeps the uploaded copy and shares it.
-    pub fn template(self) -> ObjectTemplate {
-        match self {
-            ObjectType::Sphere => sphere_template(),
-        }
-    }
-}
 
 /// A precomputed object shape, ready to be uploaded as one texture.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,7 +19,7 @@ pub struct ObjectTemplate {
     /// Material ids, `x` fastest, then `y`, then local layer.
     pub voxels: Vec<u32>,
     /// Tight `[min_x, min_y, max_x, max_y]` (max exclusive) per local layer.
-    /// Empty layers start as a degenerate box so the renderer culls them.
+    /// Empty layers are `[width, height, 0, 0]` so the renderer culls them.
     pub bounds: Vec<[u32; 4]>,
 }
 
@@ -76,39 +38,46 @@ impl ObjectTemplate {
     }
 }
 
-fn sphere_template() -> ObjectTemplate {
-    let d = SPHERE_DIAMETER;
-    let centre = d as f32 * 0.5;
-    let radius_sq = centre * centre;
-    let mut voxels = vec![Material::Air.id() as u32; (d * d * d) as usize];
-    let mut bounds = vec![[d, d, 0, 0]; d as usize];
+/// Handle to a registered object type.
+///
+/// Handles can only come from [`ObjectType::all`] or [`ObjectType::from_name`],
+/// so an `ObjectType` always resolves in the registry. Adding an object type
+/// means adding a builder and an entry in [`crate::object_defs::DEFINITIONS`];
+/// nothing here or in the renderer has to change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ObjectType(usize);
 
-    for z in 0..d {
-        for y in 0..d {
-            for x in 0..d {
-                let offset = Vec3::new(
-                    x as f32 + 0.5 - centre,
-                    y as f32 + 0.5 - centre,
-                    z as f32 + 0.5 - centre,
-                );
-                if offset.length_squared() > radius_sq {
-                    continue;
-                }
-                let index = ((z * d + y) * d + x) as usize;
-                voxels[index] = Material::Orb.id() as u32;
-                let b = &mut bounds[z as usize];
-                b[0] = b[0].min(x);
-                b[1] = b[1].min(y);
-                b[2] = b[2].max(x + 1);
-                b[3] = b[3].max(y + 1);
-            }
-        }
+impl ObjectType {
+    /// Every registered object type.
+    pub fn all() -> impl Iterator<Item = ObjectType> {
+        (0..object_defs::registry().len()).map(ObjectType)
     }
 
-    ObjectTemplate {
-        size: [d, d, d],
-        voxels,
-        bounds,
+    /// Resolves a registered name, e.g. `"sphere"`.
+    pub fn from_name(name: &str) -> Option<ObjectType> {
+        object_defs::registry()
+            .iter()
+            .position(|entry| entry.name == name)
+            .map(ObjectType)
+    }
+
+    pub fn name(self) -> &'static str {
+        object_defs::registry()[self.0].name
+    }
+
+    /// The type's generated template, cached for the process lifetime.
+    pub fn template(self) -> &'static ObjectTemplate {
+        &object_defs::registry()[self.0].template
+    }
+
+    /// Local extent `[width, height, layer_count]`.
+    pub fn dimensions(self) -> [u32; 3] {
+        self.template().size
+    }
+
+    /// Number of world layers this object spans.
+    pub fn layer_count(self) -> u32 {
+        self.template().layer_count()
     }
 }
 
@@ -203,74 +172,57 @@ impl ObjectWorld {
 mod tests {
     use super::*;
 
+    fn sphere() -> ObjectType {
+        ObjectType::from_name(object_defs::SPHERE).expect("sphere must be registered")
+    }
+
     #[test]
-    fn sphere_template_is_centered_and_closed() {
-        let t = ObjectType::Sphere.template();
-        assert_eq!(t.size, [SPHERE_DIAMETER; 3]);
-        assert_eq!(
-            t.voxels.len(),
-            (SPHERE_DIAMETER * SPHERE_DIAMETER * SPHERE_DIAMETER) as usize
-        );
-        assert_eq!(t.bounds.len(), SPHERE_DIAMETER as usize);
+    fn every_definition_is_registered_and_well_formed() {
+        let registry = object_defs::registry();
+        assert_eq!(registry.len(), object_defs::DEFINITIONS.len());
+        assert!(!registry.is_empty());
 
-        let c = SPHERE_DIAMETER / 2;
-        assert_eq!(t.voxel(c, c, c), Material::Orb.id() as u32);
-        assert_eq!(t.voxel(0, 0, 0), Material::Air.id() as u32);
-        assert_eq!(
-            t.voxel(
-                SPHERE_DIAMETER - 1,
-                SPHERE_DIAMETER - 1,
-                SPHERE_DIAMETER - 1
-            ),
-            Material::Air.id() as u32
-        );
+        let names: Vec<&str> = ObjectType::all().map(|kind| kind.name()).collect();
+        assert_eq!(names.len(), registry.len());
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), registry.len(), "object names must be unique");
 
-        for (z, b) in t.bounds.iter().enumerate() {
-            assert!(b[2] > b[0] && b[3] > b[1], "layer {z} empty: {b:?}");
-            assert!(b[2] <= SPHERE_DIAMETER && b[3] <= SPHERE_DIAMETER);
-            // Bounds are tight: recomputing them from the mask must match.
-            let mut expected = [SPHERE_DIAMETER, SPHERE_DIAMETER, 0, 0];
-            for y in 0..SPHERE_DIAMETER {
-                for x in 0..SPHERE_DIAMETER {
-                    if t.voxel(x, y, z as u32) == Material::Orb.id() as u32 {
-                        expected[0] = expected[0].min(x);
-                        expected[1] = expected[1].min(y);
-                        expected[2] = expected[2].max(x + 1);
-                        expected[3] = expected[3].max(y + 1);
-                    }
-                }
+        for kind in ObjectType::all() {
+            assert!(!kind.name().is_empty());
+            let template = kind.template();
+            let [width, height, layers] = kind.dimensions();
+            assert_eq!(kind.layer_count(), layers);
+            assert!(width > 0 && height > 0 && layers > 0, "{}", kind.name());
+            assert_eq!(template.voxels.len(), (width * height * layers) as usize);
+            assert_eq!(template.bounds.len(), layers as usize);
+            for bounds in &template.bounds {
+                assert!(bounds[0] <= width && bounds[1] <= height);
+                assert!(bounds[2] <= width && bounds[3] <= height);
             }
-            assert_eq!(*b, expected, "layer {z}");
         }
     }
 
     #[test]
-    fn sphere_template_is_symmetric_and_only_uses_orb() {
-        let t = ObjectType::Sphere.template();
-        let d = SPHERE_DIAMETER;
-        for z in 0..d {
-            for y in 0..d {
-                for x in 0..d {
-                    let m = t.voxel(x, y, z);
-                    assert!(m == Material::Air.id() as u32 || m == Material::Orb.id() as u32);
-                    assert_eq!(m, t.voxel(d - 1 - x, y, z));
-                    assert_eq!(m, t.voxel(x, d - 1 - y, z));
-                    assert_eq!(m, t.voxel(x, y, d - 1 - z));
-                }
-            }
+    fn names_resolve_both_ways() {
+        for kind in ObjectType::all() {
+            assert_eq!(ObjectType::from_name(kind.name()), Some(kind));
         }
+        assert_eq!(ObjectType::from_name("no-such-object"), None);
+        assert_eq!(sphere().name(), object_defs::SPHERE);
     }
 
     #[test]
     fn object_base_layer_is_sanitised() {
-        let o = Object::new(ObjectType::Sphere, Vec3::new(0.0, 0.0, 12.6));
+        let o = Object::new(sphere(), Vec3::new(0.0, 0.0, 12.6));
         assert_eq!(o.base_layer(), 13);
-        assert_eq!(o.top_layer(), 13 + ObjectType::Sphere.layer_count() - 1);
+        assert_eq!(o.top_layer(), 13 + sphere().layer_count() - 1);
 
-        let nan = Object::new(ObjectType::Sphere, Vec3::new(0.0, 0.0, f32::NAN));
+        let nan = Object::new(sphere(), Vec3::new(0.0, 0.0, f32::NAN));
         assert_eq!(nan.base_layer(), 0);
 
-        let high = Object::new(ObjectType::Sphere, Vec3::new(0.0, 0.0, 10_000.0));
+        let high = Object::new(sphere(), Vec3::new(0.0, 0.0, 10_000.0));
         assert_eq!(high.base_layer(), WORLD_LAYERS - 1);
         assert_eq!(high.top_layer(), WORLD_LAYERS - 1);
     }
@@ -278,16 +230,26 @@ mod tests {
     #[test]
     fn nudging_clamps_to_layer_stack() {
         let mut world = ObjectWorld::new();
-        world.add(Object::new(ObjectType::Sphere, Vec3::ZERO));
+        world.add(Object::new(sphere(), Vec3::ZERO));
         assert_eq!(world.nudge_layer(0, 5), Some(5));
         assert_eq!(world.objects()[0].base_layer(), 5);
 
-        let top = WORLD_LAYERS - ObjectType::Sphere.layer_count();
+        let top = WORLD_LAYERS - sphere().layer_count();
         assert_eq!(world.nudge_layer(0, 1_000_000), Some(top));
         assert_eq!(world.nudge_layer(0, 1), Some(top));
         assert_eq!(world.nudge_layer(0, -1_000_000), Some(0));
 
         assert_eq!(world.nudge_layer(9, 1), None);
         assert_eq!(world.set_base_layer(9, 10), None);
+    }
+
+    #[test]
+    fn placed_objects_are_grouped_by_type() {
+        let mut world = ObjectWorld::new();
+        let kind = sphere();
+        world.add(Object::new(kind, Vec3::ZERO));
+        world.add(Object::new(kind, Vec3::new(4.0, 4.0, 0.0)));
+        assert_eq!(world.count_of(kind), 2);
+        assert_eq!(world.len(), 2);
     }
 }

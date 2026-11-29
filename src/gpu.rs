@@ -551,7 +551,7 @@ impl Renderer {
             &object_instances_buffer,
         );
         let mut object_types = HashMap::new();
-        for kind in ObjectType::ALL {
+        for kind in ObjectType::all() {
             let resources = create_object_type_gpu(&device, &queue, &object_type_bind_layout, kind);
             object_types.insert(kind, resources);
         }
@@ -913,7 +913,7 @@ impl Renderer {
         self.ensure_object_capacity(objects.len());
 
         let mut instances = Vec::with_capacity(objects.len());
-        for kind in ObjectType::ALL {
+        for kind in ObjectType::all() {
             let start = instances.len() as u32;
             for object in objects.objects().iter().filter(|o| o.kind == kind) {
                 instances.push(ObjectInstanceGpu {
@@ -1098,7 +1098,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.object_globals_bind_group, &[]);
             // One draw per object type; each instance contributes one quad per
             // local layer, and all instances share the type's texture.
-            for kind in ObjectType::ALL {
+            for kind in ObjectType::all() {
                 let count = objects.count_of(kind);
                 if count == 0 {
                     continue;

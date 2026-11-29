@@ -19,6 +19,7 @@ use winit::window::{Window, WindowId};
 
 use gpu::Renderer;
 use voxel25d::camera::Camera;
+use voxel25d::object_defs;
 use voxel25d::objects::{Object, ObjectType, ObjectWorld};
 use voxel25d::projection::Projection;
 use voxel25d::world;
@@ -79,7 +80,7 @@ impl App {
     fn new(profile_seconds: Option<f32>, window_size: (u32, u32)) -> Self {
         // The world is infinite, so start at the centre of chunk (0, 0).
         let centre = Vec2::new(world::CHUNK_SIZE as f32, world::CHUNK_SIZE as f32) * 0.5;
-        let sphere = ObjectType::Sphere;
+        let sphere = ObjectType::from_name(object_defs::SPHERE).expect("sphere must be registered");
         let [sphere_w, sphere_h, _] = sphere.dimensions();
         let mut objects = ObjectWorld::new();
         let demo_object = objects.add(Object::new(

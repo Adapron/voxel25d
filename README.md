@@ -114,8 +114,13 @@ in `src/objects.rs`. `position.xy` is the object's minimum corner in world voxel
 coordinates and `position.z` is its base layer. The CPU keeps no per-instance
 voxels.
 
-Each object type has a small, immutable template that is **precomputed once on
-the CPU and uploaded once**:
+Object types live in `src/object_defs.rs`: one `fn() -> ObjectTemplate` builder
+per shape, plus an entry in `DEFINITIONS`. The registry builds each template
+once on first use and caches it, and everything else — names, sizes, layer
+counts, GPU textures, per-layer bounds and draws — is derived from that map.
+Adding a new object is a builder function and one `DEFINITIONS` entry.
+
+Each template holds:
 
 - voxel material ids for every local layer (`R32Uint` `texture_2d_array`),
 - a tight per-layer `[min_x, min_y, max_x, max_y]` box so each layer's quad
@@ -128,7 +133,7 @@ and draws **one instanced call per type**; `instance_index / layer_count` picks
 the object and `% layer_count` picks its local layer. `src/shaders/objects.wgsl`
 projects each local layer exactly like a terrain layer, samples the shared
 object texture, `discard`s Air, and writes the same linear depth. The sphere
-demo (`ObjectType::Sphere`, radius 5, `Orb` material) is one such type; `E`/`Q`
+demo (`object_defs::SPHERE`, radius 5, `Orb` material) is one such type; `E`/`Q`
 move its base layer up/down, letting the depth buffer occlude it against the
 terrain as it is lowered into the ground.
 

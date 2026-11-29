@@ -175,6 +175,121 @@ impl Projection {
     }
 }
 
+/// Snapped per-layer offsets used by the shared CPU/GPU origin table.
+///
+/// This is the sole implementation of the nested 32-bit fixed-point snapping
+/// chain. WGSL receives the resulting origins and performs no snapping math.
+pub fn gpu_snapped_offsets(
+    camera: &Camera,
+    projection: &Projection,
+    snap: bool,
+) -> ([i32; WORLD_LAYERS as usize], [i32; WORLD_LAYERS as usize]) {
+    let mut off_x = [0i32; WORLD_LAYERS as usize];
+    let mut off_y = [0i32; WORLD_LAYERS as usize];
+
+    if !snap {
+        return (off_x, off_y);
+    }
+
+    let mut layers = (0..WORLD_LAYERS as usize)
+        .rev()
+        .filter_map(|z| projection.depth(z as f32).map(|d| (z, d as f64)));
+
+    let Some((_, top_depth)) = layers.next() else {
+        return (off_x, off_y);
+    };
+
+    let pixels_per_voxel = projection.focal as f64 * camera.zoom() as f64 / top_depth;
+    if !pixels_per_voxel.is_finite() {
+        return (off_x, off_y);
+    }
+
+    let top_x = (camera.position.x as f64 * pixels_per_voxel).floor() as i64;
+    let top_y = (camera.position.y as f64 * pixels_per_voxel).floor() as i64;
+    let (mut prev_depth, mut cur_x, mut cur_y) = (top_depth, top_x, top_y);
+
+    for (z, depth) in layers {
+        let ratio = (prev_depth / depth).clamp(0.0, 1.0);
+        let ratio_fx = (ratio * GPU_FIXED_ONE).round() as u64;
+        let phase = gpu_layer_phase(z);
+        cur_x = gpu_step(cur_x, ratio_fx, phase);
+        cur_y = gpu_step(cur_y, ratio_fx, phase);
+        off_x[z] = gpu_to_i32(top_x.saturating_sub(cur_x));
+        off_y[z] = gpu_to_i32(top_y.saturating_sub(cur_y));
+        prev_depth = depth;
+    }
+
+    (off_x, off_y)
+}
+
+/// Exact origin of the topmost snapped layer, before per-layer offsets.
+pub fn gpu_exact_global_origin(
+    camera: &Camera,
+    projection: &Projection,
+    viewport: Vec2,
+    snap: bool,
+) -> [f32; 2] {
+    if !snap {
+        return [0.0, 0.0];
+    }
+
+    let Some(highest) = (0..WORLD_LAYERS)
+        .rev()
+        .find(|&z| projection.depth(z as f32).is_some())
+    else {
+        return [0.0, 0.0];
+    };
+
+    let fastest_depth = projection.depth(highest as f32).unwrap();
+    let fastest_scale = camera.zoom() * projection.focal / fastest_depth;
+    let exact = viewport * 0.5 - camera.position * fastest_scale;
+    [exact.x.round(), exact.y.round()]
+}
+
+/// Complete per-layer origin table uploaded to the GPU.
+pub fn gpu_layer_origins(
+    camera: &Camera,
+    projection: &Projection,
+    viewport: Vec2,
+    snap: bool,
+) -> [Vec2; WORLD_LAYERS as usize] {
+    let mut origins = [Vec2::ZERO; WORLD_LAYERS as usize];
+
+    if snap {
+        let (offset_x, offset_y) = gpu_snapped_offsets(camera, projection, true);
+        let global = gpu_exact_global_origin(camera, projection, viewport, true);
+        let global = Vec2::new(global[0], global[1]);
+        for z in 0..WORLD_LAYERS as usize {
+            if projection.depth(z as f32).is_some() {
+                origins[z] = global + Vec2::new(offset_x[z] as f32, offset_y[z] as f32);
+            }
+        }
+    } else {
+        for (z, origin) in origins.iter_mut().enumerate() {
+            if let Some(scale) = projection.layer_scale(z as f32, camera.zoom()) {
+                *origin = viewport * 0.5 - camera.position * scale;
+            }
+        }
+    }
+
+    origins
+}
+
+#[inline]
+fn gpu_to_i32(value: i64) -> i32 {
+    value.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+#[inline]
+fn gpu_layer_phase(z: usize) -> u64 {
+    (z as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> GPU_FRAC_BITS
+}
+
+#[inline]
+fn gpu_step(value: i64, ratio: u64, phase: u64) -> i64 {
+    ((value as i128 * ratio as i128 + phase as i128) >> GPU_FRAC_BITS) as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,119 +489,4 @@ mod tests {
             }
         }
     }
-}
-
-/// Snapped per-layer offsets used by the shared CPU/GPU origin table.
-///
-/// This is the sole implementation of the nested 32-bit fixed-point snapping
-/// chain. WGSL receives the resulting origins and performs no snapping math.
-pub fn gpu_snapped_offsets(
-    camera: &Camera,
-    projection: &Projection,
-    snap: bool,
-) -> ([i32; WORLD_LAYERS as usize], [i32; WORLD_LAYERS as usize]) {
-    let mut off_x = [0i32; WORLD_LAYERS as usize];
-    let mut off_y = [0i32; WORLD_LAYERS as usize];
-
-    if !snap {
-        return (off_x, off_y);
-    }
-
-    let mut layers = (0..WORLD_LAYERS as usize)
-        .rev()
-        .filter_map(|z| projection.depth(z as f32).map(|d| (z, d as f64)));
-
-    let Some((_, top_depth)) = layers.next() else {
-        return (off_x, off_y);
-    };
-
-    let pixels_per_voxel = projection.focal as f64 * camera.zoom() as f64 / top_depth;
-    if !pixels_per_voxel.is_finite() {
-        return (off_x, off_y);
-    }
-
-    let top_x = (camera.position.x as f64 * pixels_per_voxel).floor() as i64;
-    let top_y = (camera.position.y as f64 * pixels_per_voxel).floor() as i64;
-    let (mut prev_depth, mut cur_x, mut cur_y) = (top_depth, top_x, top_y);
-
-    for (z, depth) in layers {
-        let ratio = (prev_depth / depth).clamp(0.0, 1.0);
-        let ratio_fx = (ratio * GPU_FIXED_ONE).round() as u64;
-        let phase = gpu_layer_phase(z);
-        cur_x = gpu_step(cur_x, ratio_fx, phase);
-        cur_y = gpu_step(cur_y, ratio_fx, phase);
-        off_x[z] = gpu_to_i32(top_x.saturating_sub(cur_x));
-        off_y[z] = gpu_to_i32(top_y.saturating_sub(cur_y));
-        prev_depth = depth;
-    }
-
-    (off_x, off_y)
-}
-
-/// Exact origin of the topmost snapped layer, before per-layer offsets.
-pub fn gpu_exact_global_origin(
-    camera: &Camera,
-    projection: &Projection,
-    viewport: Vec2,
-    snap: bool,
-) -> [f32; 2] {
-    if !snap {
-        return [0.0, 0.0];
-    }
-
-    let Some(highest) = (0..WORLD_LAYERS)
-        .rev()
-        .find(|&z| projection.depth(z as f32).is_some())
-    else {
-        return [0.0, 0.0];
-    };
-
-    let fastest_depth = projection.depth(highest as f32).unwrap();
-    let fastest_scale = camera.zoom() * projection.focal / fastest_depth;
-    let exact = viewport * 0.5 - camera.position * fastest_scale;
-    [exact.x.round(), exact.y.round()]
-}
-
-/// Complete per-layer origin table uploaded to the GPU.
-pub fn gpu_layer_origins(
-    camera: &Camera,
-    projection: &Projection,
-    viewport: Vec2,
-    snap: bool,
-) -> [Vec2; WORLD_LAYERS as usize] {
-    let mut origins = [Vec2::ZERO; WORLD_LAYERS as usize];
-
-    if snap {
-        let (offset_x, offset_y) = gpu_snapped_offsets(camera, projection, true);
-        let global = gpu_exact_global_origin(camera, projection, viewport, true);
-        let global = Vec2::new(global[0], global[1]);
-        for z in 0..WORLD_LAYERS as usize {
-            if projection.depth(z as f32).is_some() {
-                origins[z] = global + Vec2::new(offset_x[z] as f32, offset_y[z] as f32);
-            }
-        }
-    } else {
-        for z in 0..WORLD_LAYERS as usize {
-            if let Some(scale) = projection.layer_scale(z as f32, camera.zoom()) {
-                origins[z] = viewport * 0.5 - camera.position * scale;
-            }
-        }
-    }
-
-    origins
-}
-
-#[inline]
-fn gpu_to_i32(value: i64) -> i32 {
-    value.clamp(i32::MIN as i64, i32::MAX as i64) as i32
-}
-
-#[inline]
-fn gpu_layer_phase(z: usize) -> u64 {
-    (z as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> GPU_FRAC_BITS
-}
-
-#[inline]
-fn gpu_step(value: i64, ratio: u64, phase: u64) -> i64 {
-    ((value as i128 * ratio as i128 + phase as i128) >> GPU_FRAC_BITS) as i64
 }

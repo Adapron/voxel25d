@@ -19,6 +19,7 @@ use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const FILL_WORKGROUP_SIZE: u32 = 8;
+const SCENE_RESOLUTION_SCALE: f32 = 0.5;
 
 /// Uniform block. Layout mirrors `Globals` in `shaders/opaque.wgsl` and
 /// `shaders/transparent.wgsl`.
@@ -103,6 +104,10 @@ pub struct Renderer {
     profile: RenderProfile,
     present_mode_name: &'static str,
     chunks: HashMap<ChunkPos, ChunkRender>,
+    blit_pipeline: wgpu::RenderPipeline,
+    blit_bind_layout: wgpu::BindGroupLayout,
+    blit_bind_group: wgpu::BindGroup,
+    scene_view: wgpu::TextureView,
 }
 
 impl Renderer {
@@ -271,6 +276,10 @@ impl Renderer {
         let terrain_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("terrain shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/terrain.wgsl").into()),
+        });
+        let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blit shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/blit.wgsl").into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pipeline layout"),
@@ -443,7 +452,103 @@ impl Renderer {
             cache: None,
         });
 
-        let depth_view = create_depth_view(&device, config.width, config.height);
+        let scene_width = ((config.width as f32 * SCENE_RESOLUTION_SCALE).round() as u32).max(1);
+        let scene_height = ((config.height as f32 * SCENE_RESOLUTION_SCALE).round() as u32).max(1);
+        let scene_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("half-resolution scene"),
+            size: wgpu::Extent3d {
+                width: scene_width,
+                height: scene_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let scene_view = scene_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let blit_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blit bind layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nearest scene sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit bind group"),
+            layout: &blit_bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&blit_sampler),
+                },
+            ],
+        });
+
+        let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blit pipeline layout"),
+            bind_group_layouts: &[Some(&blit_bind_layout)],
+            immediate_size: 0,
+        });
+        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scene blit pipeline"),
+            layout: Some(&blit_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &blit_shader,
+                entry_point: Some("vs_blit"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &blit_shader,
+                entry_point: Some("fs_blit"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let depth_view = create_depth_view(&device, scene_width, scene_height);
+
         Ok(Self {
             surface,
             device,
@@ -480,6 +585,10 @@ impl Renderer {
             },
             present_mode_name,
             chunks: HashMap::new(),
+            blit_pipeline,
+            blit_bind_layout,
+            blit_bind_group,
+            scene_view,
         })
     }
 
@@ -490,7 +599,46 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
-        self.depth_view = create_depth_view(&self.device, width, height);
+
+        let scene_width = ((width as f32 * SCENE_RESOLUTION_SCALE).round() as u32).max(1);
+        let scene_height = ((height as f32 * SCENE_RESOLUTION_SCALE).round() as u32).max(1);
+        let scene_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("half-resolution scene"),
+            size: wgpu::Extent3d {
+                width: scene_width,
+                height: scene_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        self.scene_view = scene_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let blit_sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nearest scene sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        self.blit_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit bind group"),
+            layout: &self.blit_bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&blit_sampler),
+                },
+            ],
+        });
+        self.depth_view = create_depth_view(&self.device, scene_width, scene_height);
     }
 
     pub fn viewport(&self) -> Vec2 {
@@ -560,11 +708,15 @@ impl Renderer {
 
         let upload_start = Instant::now();
         let viewport = self.viewport();
+        let scene_viewport = Vec2::new(
+            ((viewport.x * SCENE_RESOLUTION_SCALE).round() as u32).max(1) as f32,
+            ((viewport.y * SCENE_RESOLUTION_SCALE).round() as u32).max(1) as f32,
+        );
         // Terrain only exists through MAX_TERRAIN_HEIGHT. Empty upper layers add
         // no drawing and can be excluded entirely.
         let active_layer_count = (MAX_TERRAIN_HEIGHT + 1).min(WORLD_LAYERS);
         let globals = Globals {
-            viewport: viewport.to_array(),
+            viewport: scene_viewport.to_array(),
             zoom: camera.zoom(),
             focal: projection.focal,
             camera_height: projection.camera_height,
@@ -578,7 +730,7 @@ impl Renderer {
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
 
-        let origins = gpu_layer_origins(camera, projection, viewport, snap);
+        let origins = gpu_layer_origins(camera, projection, scene_viewport, snap);
         let mut packed = [[0.0f32; 4]; 60];
         for (layer, origin) in origins.iter().enumerate() {
             let slot = &mut packed[layer / 2];
@@ -626,11 +778,11 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("opaque layers"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &self.scene_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -654,7 +806,7 @@ impl Renderer {
                     *pos,
                     camera,
                     projection,
-                    viewport,
+                    scene_viewport,
                     &origins,
                     active_layer_count,
                 ) {
@@ -670,7 +822,7 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("transparent layers"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &self.scene_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -696,7 +848,7 @@ impl Renderer {
                     *pos,
                     camera,
                     projection,
-                    viewport,
+                    scene_viewport,
                     &origins,
                     active_layer_count,
                 ) {
@@ -706,6 +858,27 @@ impl Renderer {
                     pass.draw(0..6, 0..active_layer_count);
                 }
             }
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene blit"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.blit_pipeline);
+            pass.set_bind_group(0, &self.blit_bind_group, &[]);
+            pass.draw(0..3, 0..1);
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

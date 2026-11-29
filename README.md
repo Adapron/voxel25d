@@ -72,6 +72,11 @@ Per frame the CPU issues one instanced draw **per chunk**: one quad per layer
 (6 vertices each). The quad only bounds the layer on screen; it is not voxel
 geometry. All per-voxel work happens in the fragment shader.
 
+To reduce fragment workload at 1080p and above, the world and depth are rendered
+at 50% resolution, then upsampled with nearest-neighbour sampling before the full-
+resolution text overlay is drawn. This is most effective because each projected
+voxel is already much larger than a pixel in the common zoom range.
+
 ## GPU-side data
 
 - **Chunk textures**: the world is an infinite plane of chunks. Each chunk is a

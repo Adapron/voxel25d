@@ -52,3 +52,10 @@ fn rust_and_wgsl_agree_on_palette_size() {
         assert!(source.contains(&expected));
     }
 }
+
+#[test]
+fn blit_pass_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/blit.wgsl"));
+    assert!(entry_points.contains(&"vs_blit".to_string()));
+    assert!(entry_points.contains(&"fs_blit".to_string()));
+}

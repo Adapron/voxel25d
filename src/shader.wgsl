@@ -221,7 +221,7 @@ fn fbm(p: vec2<f32>) -> f32 {
 
 // Terrain surface height in [0, MAX_HEIGHT] for a world-space (x, y) column.
 fn height(world: vec2<f32>) -> f32 {
-    return (fbm(world * NOISE_FREQUENCY) * 0.5 + 0.5) * MAX_HEIGHT;
+    return (fbm(world * NOISE_FREQUENCY) * 1.0 + 0.5) * MAX_HEIGHT;
 }
 
 fn material_at(z: u32, h: f32) -> u32 {

@@ -53,6 +53,7 @@ pub fn nested_floor_offsets(n: i64, stages: &[i32]) -> Vec<i64> {
     for &stage in stages {
         let stage = i64::from(stage).clamp(0, FP_SCALE);
         let next = floor_div(offsets.last().copied().unwrap_or(0) * stage, FP_SCALE);
+        
         offsets.push(next);
     }
     offsets
@@ -216,6 +217,9 @@ pub fn gpu_snapped_offsets(
         cur_y = gpu_step(cur_y, ratio_fx, phase);
         off_x[z] = gpu_to_i32(top_x.saturating_sub(cur_x));
         off_y[z] = gpu_to_i32(top_y.saturating_sub(cur_y));
+        // add y offset to each layer to move higher layers up on the screen to "angle" the view
+
+        off_y[z] += gpu_to_i32(((depth - top_depth) * 20.0).round() as i64);
         prev_depth = depth;
     }
 

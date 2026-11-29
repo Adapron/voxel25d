@@ -19,7 +19,7 @@ pub const MATERIAL_SLOTS: usize = 8;
 
 /// Opacity of the water surface. Between 0 (Air) and 1 (opaque), which marks it
 /// as a transparent material rendered in the transparent pass.
-pub const WATER_ALPHA: f32 = 0.6;
+pub const WATER_ALPHA: f32 = 0.4;
 
 /// Material identifiers. These are stored in the GPU layer textures as `u32`.
 ///

@@ -16,12 +16,7 @@ use voxel25d::world::{self, CHUNK_SIZE, ChunkGenerator, ChunkPos, WORLD_H, WORLD
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const CLEAR_COLOR: wgpu::Color = wgpu::Color {
-    r: 0.04,
-    g: 0.05,
-    b: 0.08,
-    a: 1.0,
-};
+
 
 /// Uniform block. Layout mirrors `Globals` in `shader.wgsl`.
 #[repr(C)]
@@ -415,7 +410,7 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],

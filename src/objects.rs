@@ -154,8 +154,10 @@ impl ObjectWorld {
         Self::default()
     }
 
-    pub fn add(&mut self, object: Object) {
+    /// Adds an object and returns its index.
+    pub fn add(&mut self, object: Object) -> usize {
         self.objects.push(object);
+        self.objects.len() - 1
     }
 
     pub fn objects(&self) -> &[Object] {

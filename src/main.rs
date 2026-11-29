@@ -66,6 +66,7 @@ struct App {
     camera: Camera,
     projection: Projection,
     objects: ObjectWorld,
+    demo_object: usize,
     snap: bool,
     keys: HashSet<KeyCode>,
     last_frame: Instant,
@@ -81,7 +82,7 @@ impl App {
         let sphere = ObjectType::Sphere;
         let [sphere_w, sphere_h, _] = sphere.dimensions();
         let mut objects = ObjectWorld::new();
-        objects.add(Object::new(
+        let demo_object = objects.add(Object::new(
             sphere,
             Vec3::new(
                 centre.x - (sphere_w / 2) as f32,
@@ -95,6 +96,7 @@ impl App {
             camera: Camera::new(centre, 1.0, ZOOM_MIN, ZOOM_MAX),
             projection: Projection::default(),
             objects,
+            demo_object,
             snap: true,
             keys: HashSet::new(),
             last_frame: Instant::now(),
@@ -187,7 +189,7 @@ impl ApplicationHandler for App {
                             }
                             if code == KeyCode::KeyE || code == KeyCode::KeyQ {
                                 let delta = if code == KeyCode::KeyE { 1 } else { -1 };
-                                self.objects.nudge_layer(0, delta);
+                                self.objects.nudge_layer(self.demo_object, delta);
                             }
                             self.keys.insert(code);
                         }

@@ -23,11 +23,12 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// camera returns.
 const CHUNK_VIEW_RADIUS: i32 = 3;
 
-/// x/y workgroup size of `cs_fill` in `shader.wgsl`; must match its
+/// x/y workgroup size of `cs_fill` in `shaders/terrain.wgsl`; must match its
 /// `@workgroup_size` attribute.
 const FILL_WORKGROUP_SIZE: u32 = 8;
 
-/// Uniform block. Layout mirrors `Globals` in `shader.wgsl`.
+/// Uniform block. Layout mirrors `Globals` in `shaders/opaque.wgsl` and
+/// `shaders/transparent.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Globals {
@@ -44,7 +45,7 @@ struct Globals {
 }
 
 /// Per-chunk uniform: the chunk's world-space voxel offset. Layout mirrors
-/// `ChunkUniform` in `shader.wgsl`.
+/// `ChunkUniform` in `shaders/opaque.wgsl` and `shaders/transparent.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ChunkUniform {
@@ -76,6 +77,7 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
+    transparent_pipeline: wgpu::RenderPipeline,
     text_pipeline: wgpu::RenderPipeline,
     text_bind_group: wgpu::BindGroup,
     bind_layout: wgpu::BindGroupLayout,
@@ -217,9 +219,23 @@ impl Renderer {
                     },
                 ],
             });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        // One shader module per render pass, plus the compute module for chunk
+        // generation. WGSL has no `#include`, so each module is self-contained.
+        let opaque_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("opaque shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/opaque.wgsl").into()),
+        });
+        let transparent_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("transparent shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/transparent.wgsl").into()),
+        });
+        let text_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("text shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/text.wgsl").into()),
+        });
+        let terrain_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("terrain shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/terrain.wgsl").into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pipeline layout"),
@@ -230,13 +246,13 @@ impl Renderer {
             label: Some("layer pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &opaque_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &opaque_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -261,6 +277,43 @@ impl Renderer {
             cache: None,
         });
 
+        let transparent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("transparent layer pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &transparent_shader,
+                entry_point: Some("vs_transparent"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &transparent_shader,
+                entry_point: Some("fs_transparent"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            // Transparent fragments never write depth; they only test against the
+            // opaque surface already stored in the depth buffer.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let compute_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("compute pipeline layout"),
@@ -270,7 +323,7 @@ impl Renderer {
         let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("fill chunk pipeline"),
             layout: Some(&compute_pipeline_layout),
-            module: &shader,
+            module: &terrain_shader,
             entry_point: Some("cs_fill"),
             compilation_options: Default::default(),
             cache: None,
@@ -330,13 +383,13 @@ impl Renderer {
             label: Some("text pipeline"),
             layout: Some(&text_pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &text_shader,
                 entry_point: Some("vs_text"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &text_shader,
                 entry_point: Some("fs_text"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -362,6 +415,7 @@ impl Renderer {
             queue,
             config,
             pipeline,
+            transparent_pipeline,
             text_pipeline,
             text_bind_group,
             bind_layout,
@@ -487,7 +541,7 @@ impl Renderer {
             });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("layers"),
+                label: Some("opaque layers"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
@@ -501,7 +555,8 @@ impl Renderer {
                     view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
+                        // Keep the opaque depth so the transparent pass can test it.
+                        store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
                 }),
@@ -511,6 +566,36 @@ impl Renderer {
             });
             pass.set_pipeline(&self.pipeline);
             // One quad (6 vertices) per layer, per chunk; no voxel geometry.
+            for chunk in self.chunks.values() {
+                pass.set_bind_group(0, &chunk.bind_group, &[]);
+                pass.draw(0..6, 0..active_layer_count);
+            }
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("transparent layers"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.transparent_pipeline);
             for chunk in self.chunks.values() {
                 pass.set_bind_group(0, &chunk.bind_group, &[]);
                 pass.draw(0..6, 0..active_layer_count);

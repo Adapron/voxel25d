@@ -1,28 +1,54 @@
 //! Validates the WGSL without needing a GPU, so shader mistakes are caught by `cargo test`.
+//!
+//! Each render pass lives in its own WGSL module (WGSL has no `#include`), so every
+//! module is parsed and naga-validated independently.
 
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
-#[test]
-fn shader_parses_and_validates() {
-    let source = include_str!("../src/shader.wgsl");
+/// Parses and naga-validates one WGSL module, returning its entry-point names.
+fn validate(source: &str) -> Vec<String> {
     let module = naga::front::wgsl::parse_str(source).expect("WGSL parse error");
     Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module)
         .expect("WGSL validation error");
+    module.entry_points.iter().map(|e| e.name.clone()).collect()
+}
 
-    let entry_points: Vec<_> = module
-        .entry_points
-        .iter()
-        .map(|e| e.name.as_str())
-        .collect();
-    assert!(entry_points.contains(&"vs_main"));
-    assert!(entry_points.contains(&"fs_main"));
-    assert!(entry_points.contains(&"cs_fill"));
+#[test]
+fn opaque_pass_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/opaque.wgsl"));
+    assert!(entry_points.contains(&"vs_main".to_string()));
+    assert!(entry_points.contains(&"fs_main".to_string()));
+}
+
+#[test]
+fn transparent_pass_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/transparent.wgsl"));
+    assert!(entry_points.contains(&"vs_transparent".to_string()));
+    assert!(entry_points.contains(&"fs_transparent".to_string()));
+}
+
+#[test]
+fn text_pass_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/text.wgsl"));
+    assert!(entry_points.contains(&"vs_text".to_string()));
+    assert!(entry_points.contains(&"fs_text".to_string()));
+}
+
+#[test]
+fn terrain_compute_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/terrain.wgsl"));
+    assert!(entry_points.contains(&"cs_fill".to_string()));
 }
 
 #[test]
 fn rust_and_wgsl_agree_on_palette_size() {
-    let source = include_str!("../src/shader.wgsl");
     let slots = voxel25d::world::MATERIAL_SLOTS * 2;
-    assert!(source.contains(&format!("array<vec4<f32>, {slots}>")));
+    let expected = format!("array<vec4<f32>, {slots}>");
+    for source in [
+        include_str!("../src/shaders/opaque.wgsl"),
+        include_str!("../src/shaders/transparent.wgsl"),
+    ] {
+        assert!(source.contains(&expected));
+    }
 }

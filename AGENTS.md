@@ -10,18 +10,18 @@ Keep this GPU-first 2.5D voxel prototype small, deterministic, and testable. Pre
 - `src/projection.rs`: authoritative CPU projection, pixel snapping, fixed-point helpers, and projection tests.
 - `src/world.rs`: deterministic material and chunk-layout data.
 - `src/gpu.rs`: wgpu resources, uploads, pipelines, window rendering, and text overlay.
-- `src/shader.wgsl`: GPU mirror of the projection, layer rendering, and terrain generation.
+- `src/shaders/*.wgsl`: per-pass WGSL modules. `opaque.wgsl` and `transparent.wgsl` mirror the projection and layer rendering, `text.wgsl` draws the overlay, and `terrain.wgsl` generates chunks on the GPU.
 - `src/main.rs`: winit application loop and input integration.
 - `tests/shader.rs`: host-side WGSL parsing and cross-language invariant checks.
 - `README.md`: user-facing controls and rendering model.
 
 ## Invariants
 
-- CPU projection in `src/projection.rs` and GPU projection in `src/shader.wgsl` must remain identical. Update both and add or update tests for projection, snapping, or depth changes.
+- CPU projection in `src/projection.rs` and GPU projection in `src/shaders/opaque.wgsl` and `src/shaders/transparent.wgsl` must remain identical. Update both and add or update tests for projection, snapping, or depth changes.
 - The palette, material IDs, texture dimensions, layer count, and uniform layouts must agree across Rust and WGSL.
-- Air is material ID 0 and must remain the only transparent/non-drawing material.
-- Never add a CPU copy of the full voxel grid or GPU readback. Voxel material ids are generated on the GPU by `shader.wgsl` and never pass through the CPU.
-- Preserve front-to-back drawing and hardware depth occlusion unless the rendering model is deliberately redesigned.
+- Air is material ID 0 and must remain the only non-drawing material (alpha 0). A material with `0 < alpha < 1` is transparent and is rendered by the transparent pass; a material with `alpha == 1` is opaque.
+- Never add a CPU copy of the full voxel grid or GPU readback. Voxel material ids are generated on the GPU by `src/shaders/terrain.wgsl` and never pass through the CPU.
+- Preserve front-to-back opaque drawing and hardware depth occlusion, and back-to-front transparent blending, unless the rendering model is deliberately redesigned.
 
 ## Rules
 

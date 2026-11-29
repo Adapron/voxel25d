@@ -53,7 +53,7 @@ pub fn nested_floor_offsets(n: i64, stages: &[i32]) -> Vec<i64> {
     for &stage in stages {
         let stage = i64::from(stage).clamp(0, FP_SCALE);
         let next = floor_div(offsets.last().copied().unwrap_or(0) * stage, FP_SCALE);
-        
+
         offsets.push(next);
     }
     offsets

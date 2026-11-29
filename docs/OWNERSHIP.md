@@ -8,7 +8,7 @@ This is a small single-maintainer prototype unless maintainers are later added t
 | Camera and projection | Owners of `src/camera.rs` and `src/projection.rs` |
 | Demo world and materials | Owners of `src/world.rs` |
 | GPU, winit integration, and pipelines | Owners of `src/gpu.rs` and `src/main.rs` |
-| WGSL and shader contracts | Shared owners of `src/shader.wgsl`, `src/projection.rs`, and `tests/shader.rs` |
+| WGSL and shader contracts | Shared owners of `src/shaders/*.wgsl`, `src/projection.rs`, and `tests/shader.rs` |
 | Documentation and repository automation | Repository maintainers |
 
 Cross-cutting rendering changes should be reviewed together because Rust projection, WGSL projection, GPU resources, and tests form a contract. Replace the placeholder CODEOWNERS entry when named team ownership is available.

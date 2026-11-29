@@ -51,24 +51,25 @@ geometry. All per-voxel work happens in the fragment shader.
   so empty layers collapse to a degenerate quad. Terrain is generated on the
   GPU, so these are conservative full-chunk bounds up to `MAX_TERRAIN_HEIGHT`.
 - **Palette**: a uniform array of `vec4`, `[primary, secondary]` per material id.
-  Ids are indices only, never colours. Air has alpha 0 and is the only
-  non-opaque material. `secondary` is used on a checkerboard of texels so
-  individual voxels are visible.
+  Ids are indices only, never colours. Air has alpha 0 and draws nothing; Water
+  has alpha `< 1` and is drawn translucently; every other material is fully
+  opaque. `secondary` is used on a checkerboard of texels so individual voxels
+  are visible.
 - **Globals**: a uniform (viewport, camera, zoom, projection parameters).
 
 Terrain is generated **on the GPU** by a Perlin-noise compute shader (`cs_fill`
-in `shader.wgsl`): for each column it computes a height `h = noise(x, y)` and
-then writes `Stone` (`z < h - 3`), `Dirt` (`z < h`), `Grass` (`z < h + 1`),
+in `shaders/terrain.wgsl`): for each column it computes a height `h = noise(x, y)`
+and then writes `Stone` (`z < h - 3`), `Dirt` (`z < h`), `Grass` (`z < h + 1`),
 `Water` (`z < MAX_HEIGHT / 3`) or `Air` per voxel. Voxel material ids never pass
 through the CPU. Chunks are generated at runtime as the camera moves: a
 `CHUNK_VIEW_RADIUS`-chunk square around the camera stays loaded, and chunks that
 leave it are dropped (regenerated if the camera returns). Swap `height` and/or
-`material_at` in `shader.wgsl` to change the world.
+`material_at` in `shaders/terrain.wgsl` to change the world.
 
 ## Projection
 
 Defined in `src/projection.rs` (CPU reference, unit-tested) and mirrored
-line for line in `src/shader.wgsl`:
+line for line in `src/shaders/opaque.wgsl` and `src/shaders/transparent.wgsl`:
 
 ```
 d        = camera_height - layer_z               (valid only if d > near)
@@ -83,23 +84,31 @@ triangle. `focal`, `camera_height`, `near` and the zoom limits are plain
 fields/constants. All layers share one vanishing point at the screen centre
 (the camera axis).
 
-## Occlusion
+## Occlusion and transparency
 
-Occlusion uses the hardware depth buffer, which is why every material except
-Air (Water included) is fully opaque and no blending is used:
+Rendering is split into two voxel passes sharing one depth buffer
+(`Less`, `Depth32Float`):
 
-1. Layers are drawn front to back (highest layer first) so early-Z can reject
-   hidden fragments cheaply.
-2. The fragment shader looks up the texel. For Air it calls `discard`, which
-   writes neither colour nor depth, so empty voxels never hide anything.
-3. Otherwise it writes the colour, and the depth test (`Less`, `Depth32Float`)
-   keeps the nearest opaque texel at each pixel. The depth value is the layer's
-   linear depth, so occlusion is resolved per pixel and per texel, not per
-   layer plane.
+1. **Opaque pass** draws fully opaque materials front to back (highest layer
+   first) so early-Z can reject hidden fragments cheaply. The fragment shader
+   looks up the texel and `discard`s Air and any translucent material, then
+   writes the colour and the layer's linear depth. This stores the nearest
+   opaque surface per pixel in the depth buffer.
+2. **Transparent pass** draws translucent materials (`0 < alpha < 1`) back to
+   front (lowest layer first), which is the correct order for alpha "over"
+   compositing. It tests against the stored opaque depth (`Less`) but never
+   writes depth, so a translucent voxel is only blended where it is in front of
+   the opaque surface and can never hide it. Air and opaque materials are
+   `discard`ed here.
 
-The demo world is a flat grass-over-dirt-over-stone terrain. Within a column
-the layers stack cleanly and the depth test keeps the nearest solid texel at
-each pixel; the grass, dirt and stone bands show up as the stepped sides.
+The depth value is each layer's linear depth, so occlusion and translucency are
+resolved per pixel and per texel, not per layer plane. Water is the only
+translucent material today, but the pass keys off palette alpha, so any future
+material with `0 < alpha < 1` is drawn translucently with no extra plumbing.
+
+The world is Perlin-noise terrain generated on the GPU. Valleys below the water
+level fill with translucent water, so the transparent pass blends it over the
+opaque grass, dirt and stone bands below it.
 
 ## Pixel stability
 

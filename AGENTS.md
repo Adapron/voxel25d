@@ -8,9 +8,9 @@ Keep this GPU-first 2.5D voxel prototype small, deterministic, and testable. Pre
 
 - `src/camera.rs`: CPU camera state and zoom/translation behavior.
 - `src/projection.rs`: authoritative CPU projection, pixel snapping, fixed-point helpers, and projection tests.
-- `src/world.rs`: deterministic material and demo-world data.
+- `src/world.rs`: deterministic material and chunk-layout data.
 - `src/gpu.rs`: wgpu resources, uploads, pipelines, window rendering, and text overlay.
-- `src/shader.wgsl`: GPU mirror of the projection and layer rendering behavior.
+- `src/shader.wgsl`: GPU mirror of the projection, layer rendering, and terrain generation.
 - `src/main.rs`: winit application loop and input integration.
 - `tests/shader.rs`: host-side WGSL parsing and cross-language invariant checks.
 - `README.md`: user-facing controls and rendering model.
@@ -20,7 +20,7 @@ Keep this GPU-first 2.5D voxel prototype small, deterministic, and testable. Pre
 - CPU projection in `src/projection.rs` and GPU projection in `src/shader.wgsl` must remain identical. Update both and add or update tests for projection, snapping, or depth changes.
 - The palette, material IDs, texture dimensions, layer count, and uniform layouts must agree across Rust and WGSL.
 - Air is material ID 0 and must remain the only transparent/non-drawing material.
-- Never add a CPU copy of the full voxel grid or GPU readback. The demo world remains a pure function and GPU uploads remain scratch-buffer based.
+- Never add a CPU copy of the full voxel grid or GPU readback. Voxel material ids are generated on the GPU by `shader.wgsl` and never pass through the CPU.
 - Preserve front-to-back drawing and hardware depth occlusion unless the rendering model is deliberately redesigned.
 
 ## Rules

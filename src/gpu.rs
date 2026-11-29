@@ -11,7 +11,7 @@ use winit::window::Window;
 
 use voxel25d::camera::Camera;
 use voxel25d::projection::{Projection, gpu_layer_origins};
-use voxel25d::world::{self, WORLD_H, WORLD_LAYERS, WORLD_W};
+use voxel25d::world::{self, CHUNK_SIZE, ChunkGenerator, ChunkPos, WORLD_H, WORLD_LAYERS, WORLD_W};
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 
@@ -41,6 +41,31 @@ struct Globals {
     _padding: u32,
 }
 
+/// Per-chunk uniform: the chunk's world-space voxel offset. Layout mirrors
+/// `ChunkUniform` in `shader.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ChunkUniform {
+    offset: [f32; 2],
+    _padding: [f32; 2],
+}
+
+/// One chunk's GPU resources. The bind group keeps the chunk's texture and
+/// uniform buffers alive.
+struct ChunkRender {
+    bind_group: wgpu::BindGroup,
+}
+
+/// Shared GPU resources referenced by every chunk's bind group.
+struct ChunkShared<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    bind_layout: &'a wgpu::BindGroupLayout,
+    globals_buffer: &'a wgpu::Buffer,
+    palette_buffer: &'a wgpu::Buffer,
+    layer_origins_buffer: &'a wgpu::Buffer,
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -53,11 +78,11 @@ pub struct Renderer {
     layer_origins_buffer: wgpu::Buffer,
     depth_view: wgpu::TextureView,
     text_texture: wgpu::Texture,
-    bind_group: wgpu::BindGroup,
+    chunks: Vec<ChunkRender>,
 }
 
 impl Renderer {
-    pub async fn new(window: Arc<Window>) -> Result<Self, String> {
+    pub async fn new(window: Arc<Window>, generator: ChunkGenerator) -> Result<Self, String> {
         let size = window.inner_size();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance
@@ -106,8 +131,6 @@ impl Renderer {
         };
         surface.configure(&device, &config);
 
-        let layer_view = create_layer_texture(&device, &queue);
-
         let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
             size: std::mem::size_of::<Globals>() as u64,
@@ -122,15 +145,6 @@ impl Renderer {
             mapped_at_creation: false,
         });
         queue.write_buffer(&palette_buffer, 0, bytemuck::bytes_of(&palette));
-
-        let layer_bounds = create_layer_bounds();
-        let layer_bounds_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("layer bounds"),
-            size: std::mem::size_of_val(&layer_bounds) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&layer_bounds_buffer, 0, bytemuck::bytes_of(&layer_bounds));
 
         let layer_origins_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("layer origins"),
@@ -166,34 +180,21 @@ impl Renderer {
                 },
                 uniform_entry(3),
                 uniform_entry(4),
+                uniform_entry(5),
             ],
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bind group"),
-            layout: &bind_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: globals_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: palette_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&layer_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: layer_bounds_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: layer_origins_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let shared = ChunkShared {
+            device: &device,
+            queue: &queue,
+            bind_layout: &bind_layout,
+            globals_buffer: &globals_buffer,
+            palette_buffer: &palette_buffer,
+            layer_origins_buffer: &layer_origins_buffer,
+        };
+        let chunks = world::chunk_positions()
+            .into_iter()
+            .map(|chunk| create_chunk(&shared, chunk, generator))
+            .collect::<Vec<_>>();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shader"),
@@ -331,7 +332,7 @@ impl Renderer {
             layer_origins_buffer,
             depth_view,
             text_texture,
-            bind_group,
+            chunks,
         })
     }
 
@@ -431,9 +432,11 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            // One quad (6 vertices) per layer; no voxel geometry.
-            pass.draw(0..6, 0..active_layer_count);
+            // One quad (6 vertices) per layer, per chunk; no voxel geometry.
+            for chunk in &self.chunks {
+                pass.set_bind_group(0, &chunk.bind_group, &[]);
+                pass.draw(0..6, 0..active_layer_count);
+            }
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -480,17 +483,90 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
         .create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-/// Creates the layer texture array (R8Uint material ids) and fills it from the
-/// demo generator one layer at a time. Only a single-layer scratch buffer exists
-/// on the CPU, and it is dropped before this function returns.
-fn create_layer_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+/// Creates one chunk's texture, bounds and offset uniforms, and bind group.
+fn create_chunk(
+    shared: &ChunkShared<'_>,
+    chunk: ChunkPos,
+    generator: ChunkGenerator,
+) -> ChunkRender {
+    let layer_view = create_chunk_texture(shared.device, shared.queue, chunk, generator);
+
+    let layer_bounds = create_chunk_bounds(chunk, generator);
+    let layer_bounds_buffer = shared.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("chunk layer bounds"),
+        size: std::mem::size_of_val(&layer_bounds) as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    shared
+        .queue
+        .write_buffer(&layer_bounds_buffer, 0, bytemuck::bytes_of(&layer_bounds));
+
+    let offset = chunk.world_offset();
+    let chunk_offset = ChunkUniform {
+        offset: [offset[0] as f32, offset[1] as f32],
+        _padding: [0.0; 2],
+    };
+    let chunk_offset_buffer = shared.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("chunk offset"),
+        size: std::mem::size_of::<ChunkUniform>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    shared
+        .queue
+        .write_buffer(&chunk_offset_buffer, 0, bytemuck::bytes_of(&chunk_offset));
+
+    let bind_group = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("chunk bind group"),
+        layout: shared.bind_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shared.globals_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: shared.palette_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&layer_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: layer_bounds_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: shared.layer_origins_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: chunk_offset_buffer.as_entire_binding(),
+            },
+        ],
+    });
+
+    ChunkRender { bind_group }
+}
+
+/// Creates one chunk's layer texture array (R8Uint material ids) and fills it
+/// from the generator one layer at a time. Only a single-layer scratch buffer
+/// exists on the CPU, and it is dropped before this function returns.
+fn create_chunk_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    chunk: ChunkPos,
+    generator: ChunkGenerator,
+) -> wgpu::TextureView {
     let extent = wgpu::Extent3d {
-        width: WORLD_W,
-        height: WORLD_H,
+        width: CHUNK_SIZE,
+        height: CHUNK_SIZE,
         depth_or_array_layers: WORLD_LAYERS,
     };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("voxel layers"),
+        label: Some("voxel chunk layers"),
         size: extent,
         mip_level_count: 1,
         sample_count: 1,
@@ -500,11 +576,11 @@ fn create_layer_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Tex
         view_formats: &[],
     });
 
-    let mut scratch = vec![0u8; (WORLD_W * WORLD_H) as usize];
+    let mut scratch = vec![0u8; (CHUNK_SIZE * CHUNK_SIZE) as usize];
     for z in 0..WORLD_LAYERS {
-        for y in 0..WORLD_H {
-            for x in 0..WORLD_W {
-                scratch[(y * WORLD_W + x) as usize] = world::demo_material(x, y, z).id();
+        for y in 0..CHUNK_SIZE {
+            for x in 0..CHUNK_SIZE {
+                scratch[(y * CHUNK_SIZE + x) as usize] = generator(chunk, x, y, z).id();
             }
         }
         queue.write_texture(
@@ -517,12 +593,12 @@ fn create_layer_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Tex
             &scratch,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(WORLD_W),
-                rows_per_image: Some(WORLD_H),
+                bytes_per_row: Some(CHUNK_SIZE),
+                rows_per_image: Some(CHUNK_SIZE),
             },
             wgpu::Extent3d {
-                width: WORLD_W,
-                height: WORLD_H,
+                width: CHUNK_SIZE,
+                height: CHUNK_SIZE,
                 depth_or_array_layers: 1,
             },
         );
@@ -533,16 +609,20 @@ fn create_layer_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Tex
     })
 }
 
-fn create_layer_bounds() -> [[u32; 4]; WORLD_LAYERS as usize] {
+/// Per-layer bounding box of a chunk's non-Air region, in chunk-local voxels.
+fn create_chunk_bounds(
+    chunk: ChunkPos,
+    generator: ChunkGenerator,
+) -> [[u32; 4]; WORLD_LAYERS as usize] {
     let mut bounds = [[0u32; 4]; WORLD_LAYERS as usize];
     for z in 0..WORLD_LAYERS {
-        let mut min_x = WORLD_W;
-        let mut min_y = WORLD_H;
+        let mut min_x = CHUNK_SIZE;
+        let mut min_y = CHUNK_SIZE;
         let mut max_x = 0u32;
         let mut max_y = 0u32;
-        for y in 0..WORLD_H {
-            for x in 0..WORLD_W {
-                if world::demo_material(x, y, z) != world::Material::Air {
+        for y in 0..CHUNK_SIZE {
+            for x in 0..CHUNK_SIZE {
+                if generator(chunk, x, y, z) != world::Material::Air {
                     min_x = min_x.min(x);
                     min_y = min_y.min(y);
                     max_x = max_x.max(x + 1);

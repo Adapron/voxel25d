@@ -33,24 +33,30 @@ higher (closer) layers are larger and slide faster when the camera moves
 (parallax). A column of voxels piled up through several layers therefore shows
 its sides as stepped bands.
 
-Per frame the CPU issues a single instanced draw: **one quad per layer** (12
-instances, 6 vertices each). The quad only bounds the layer on screen; it is
-not voxel geometry. All per-voxel work happens in the fragment shader.
+Per frame the CPU issues one instanced draw **per chunk**: one quad per layer
+(6 vertices each). The quad only bounds the layer on screen; it is not voxel
+geometry. All per-voxel work happens in the fragment shader.
 
 ## GPU-side data
 
-- **Layer texture**: one `texture_2d_array<u32>`, format `R8Uint`, 96 x 96 x 12.
-  Each texel is a material id; the array slice is the layer.
+- **Chunk textures**: the world is a `CHUNKS_X x CHUNKS_Y` grid of chunks. Each
+  chunk is a `texture_2d_array<u32>`, format `R8Uint`, `CHUNK_SIZE x CHUNK_SIZE
+  x WORLD_LAYERS`. Each texel is a material id; the array slice is the layer.
+- **Chunk offset**: a per-chunk uniform holding the chunk's world-space voxel
+  offset, used to tile chunks and keep the checkerboard continuous.
+- **Layer bounds**: a per-chunk, per-layer bounding box of the non-Air region,
+  so empty layers collapse to a degenerate quad.
 - **Palette**: a uniform array of `vec4`, `[primary, secondary]` per material id.
   Ids are indices only, never colours. Air has alpha 0 and is the only
   non-opaque material. `secondary` is used on a checkerboard of texels so
   individual voxels are visible.
 - **Globals**: a 64-byte uniform (viewport, camera, zoom, projection parameters).
 
-The world is defined by a pure function `world::demo_material(x, y, z)`. The
-upload writes one layer at a time through a single 96 x 96 scratch buffer that
-is dropped afterwards. The CPU never holds the full grid, and nothing reads
-GPU data back.
+The world is defined by a swappable `world::ChunkGenerator` (currently
+`world::flat_world`), a pure function of chunk position and in-chunk voxel
+coordinates. Each chunk uploads one layer at a time through a single
+`CHUNK_SIZE x CHUNK_SIZE` scratch buffer that is dropped afterwards. The CPU
+never holds the full grid, and nothing reads GPU data back.
 
 ## Projection
 
@@ -68,7 +74,7 @@ Invalid depths (zero, negative, `<= near`, NaN, infinite) return `None` on the
 CPU. In the shader the layer's quad is collapsed to a degenerate off-screen
 triangle. `focal`, `camera_height`, `near` and the zoom limits are plain
 fields/constants. All layers share one vanishing point at the screen centre
-(the camera axis), which is why the pyramid and tower lean away from it.
+(the camera axis).
 
 ## Occlusion
 
@@ -84,12 +90,9 @@ Air (Water included) is fully opaque and no blending is used:
    linear depth, so occlusion is resolved per pixel and per texel, not per
    layer plane.
 
-Occlusion test material in the demo world: a bridge slab at layer 8 over the
-void, a striped tower rising to layer 10, a stepped pyramid up to layer 6, and a
-floating slab at layer 4 above the lake. Because each height has its own scale
-and parallax, these overlap on screen as the camera moves and should always
-show the nearest solid texel. The void is a hole through every layer and shows
-the background.
+The demo world is a flat grass-over-dirt-over-stone terrain. Within a column
+the layers stack cleanly and the depth test keeps the nearest solid texel at
+each pixel; the grass, dirt and stone bands show up as the stepped sides.
 
 ## Pixel stability
 
@@ -114,5 +117,5 @@ other or with the screen. Strategy:
   keep layers at 3+ px per voxel.
 - The demo world is a pure function evaluated at start-up. There is no
   runtime editing and no GPU-side generation.
-- One draw covers all layers; fully hidden layers are still rasterised (early-Z
-  rejects most of the work, but there is no culling).
+- One draw per chunk covers all its layers; fully hidden layers are still
+  rasterised (early-Z rejects most of the work, but there is no culling).

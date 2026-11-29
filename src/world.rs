@@ -1,14 +1,22 @@
-//! Materials and the deterministic demo world.
+//! Materials, chunk layout, and the swappable demo chunk generator.
 //!
-//! The world is never stored on the CPU as a grid. [`demo_material`] is a pure
-//! function of `(x, y, z)`; the renderer evaluates it one layer at a time while
-//! uploading to the GPU and then drops the scratch buffer.
+//! The world is never stored on the CPU as a grid. A [`ChunkGenerator`] is a
+//! pure function of a chunk position and in-chunk voxel coordinates; the
+//! renderer evaluates it one layer at a time while uploading to the GPU and
+//! then drops the scratch buffer.
 
-/// World width in voxels (x).
-pub const WORLD_W: u32 = 96 * 2;
-/// World depth in voxels (y).
-pub const WORLD_H: u32 = 96 * 2;
-/// Number of stacked layers (z).
+/// Voxels per chunk along each horizontal axis.
+pub const CHUNK_SIZE: u32 = 32;
+/// Number of chunks along the x axis.
+pub const CHUNKS_X: u32 = 3;
+/// Number of chunks along the y axis.
+pub const CHUNKS_Y: u32 = 3;
+
+/// Total world width in voxels (x): the chunk grid tiled end to end.
+pub const WORLD_W: u32 = CHUNK_SIZE * CHUNKS_X;
+/// Total world depth in voxels (y): the chunk grid tiled end to end.
+pub const WORLD_H: u32 = CHUNK_SIZE * CHUNKS_Y;
+/// Number of stacked layers (z). Every chunk spans the full layer stack.
 pub const WORLD_LAYERS: u32 = 120;
 
 /// Number of material slots in the GPU palette.
@@ -83,101 +91,60 @@ pub fn palette() -> [[f32; 4]; MATERIAL_SLOTS * 2] {
 }
 
 // ---------------------------------------------------------------------------
-// Demo world
+// Chunks and the demo generator
 // ---------------------------------------------------------------------------
 
-type Rect = (i32, i32, i32, i32); // x0, y0, x1, y1 (exclusive)
-
-const VOID: Rect = (60, 20, 76, 34); // hole through every layer
-const LAKE_CENTRE: (i32, i32) = (24, 70);
-const LAKE_RADIUS: i32 = 13;
-const PLATEAU: Rect = (66, 58, 92, 90);
-const DESERT: Rect = (4, 4, 28, 30);
-const GRID_PAD: Rect = (4, 36, 32, 58);
-const PYRAMID_CENTRE: (i32, i32) = (46, 48);
-const TOWER: Rect = (72, 40, 76, 44);
-const ARCH_SPAN: Rect = (54, 24, 82, 30);
-const FLOATING_PLATFORM: Rect = (14, 62, 34, 80);
-
-fn inside(r: Rect, x: i32, y: i32) -> bool {
-    x >= r.0 && x < r.2 && y >= r.1 && y < r.3
+/// Position of a chunk in the horizontal chunk grid.
+///
+/// A chunk covers `CHUNK_SIZE x CHUNK_SIZE` voxels and spans every layer. Its
+/// world-space voxel origin is `(x * CHUNK_SIZE, y * CHUNK_SIZE)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkPos {
+    pub x: i32,
+    pub y: i32,
 }
 
-/// Height (number of solid terrain layers) of the column at `(x, y)`.
-fn terrain_height(x: i32, y: i32) -> i32 {
-    if inside(PLATEAU, x, y) {
-        return 3;
+impl ChunkPos {
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self { x, y }
     }
-    let dist = (x - PYRAMID_CENTRE.0)
-        .abs()
-        .max((y - PYRAMID_CENTRE.1).abs());
-    if dist < 18 {
-        1 + (18 - dist) // stepped pyramid: 1..=7 layers
-    } else {
-        1
+
+    /// World-space voxel offset of the chunk's local origin.
+    pub fn world_offset(self) -> [i32; 2] {
+        [self.x * CHUNK_SIZE as i32, self.y * CHUNK_SIZE as i32]
     }
 }
 
-fn terrain_top(x: i32, y: i32, height: i32) -> Material {
-    let (dx, dy) = (x - LAKE_CENTRE.0, y - LAKE_CENTRE.1);
-    if height == 1 && dx * dx + dy * dy < LAKE_RADIUS * LAKE_RADIUS {
-        Material::Water
-    } else if inside(PLATEAU, x, y) {
-        Material::Stone
-    } else if inside(DESERT, x, y) {
-        Material::Dirt
-    } else if inside(GRID_PAD, x, y) && (x % 4 == 0 || y % 4 == 0) {
-        Material::Stone // regular lines: a pattern for judging pixel stability
-    } else {
-        Material::Grass
-    }
-}
-
-fn structure(x: i32, y: i32, z: i32) -> Option<Material> {
-    // Striped tower: alternating stone/dirt layers, rising to layer 10.
-    if inside(TOWER, x, y) && z <= 10 {
-        return Some(if z % 2 == 0 {
-            Material::Stone
-        } else {
-            Material::Dirt
-        });
-    }
-    // Arch/bridge: two pillars and a slab at layer 8 spanning the void.
-    if inside(ARCH_SPAN, x, y) {
-        let pillar = x < ARCH_SPAN.0 + 2 || x >= ARCH_SPAN.2 - 2;
-        if z == 8 {
-            return Some(Material::Dirt);
-        }
-        if pillar && (1..8).contains(&z) {
-            return Some(Material::Stone);
+/// Every chunk position that makes up the demo world.
+pub fn chunk_positions() -> [ChunkPos; (CHUNKS_X * CHUNKS_Y) as usize] {
+    let mut positions = [ChunkPos::new(0, 0); (CHUNKS_X * CHUNKS_Y) as usize];
+    let mut i = 0;
+    for cy in 0..CHUNKS_Y as i32 {
+        for cx in 0..CHUNKS_X as i32 {
+            positions[i] = ChunkPos::new(cx, cy);
+            i += 1;
         }
     }
-    // Floating slab above the lake at layer 4.
-    if inside(FLOATING_PLATFORM, x, y) && z == 4 {
-        return Some(Material::Stone);
-    }
-    None
+    positions
 }
 
-/// Material of the voxel at integer coordinates `(x, y, z)`. Pure and deterministic.
-pub fn demo_material(x: u32, y: u32, z: u32) -> Material {
-    let (x, y, z) = (x as i32, y as i32, z as i32);
+/// A chunk generator: a pure, deterministic function mapping a chunk position
+/// and an in-chunk voxel coordinate `(x, y, z)` to a [`Material`].
+///
+/// Keeping this behind a type alias (rather than hard-coding one world) is the
+/// seam for swapping in a more sophisticated generator later.
+pub type ChunkGenerator = fn(ChunkPos, x: u32, y: u32, z: u32) -> Material;
 
-    if let Some(m) = structure(x, y, z) {
-        return m;
-    }
-    if inside(VOID, x, y) {
-        return Material::Air;
-    }
-    let height = terrain_height(x, y);
-    if z >= height {
-        Material::Air
-    } else if z == height - 1 {
-        terrain_top(x, y, height)
-    } else if z + 3 >= height {
-        Material::Dirt
-    } else {
-        Material::Stone
+/// The demo generator: a flat world of grass over dirt over stone.
+///
+/// The surface sits at a constant height of 4 layers, so every chunk tiles
+/// cleanly against its neighbours with no gaps or seams.
+pub fn flat_world(_chunk: ChunkPos, _x: u32, _y: u32, z: u32) -> Material {
+    match z {
+        0 => Material::Stone,
+        1 | 2 => Material::Dirt,
+        3 => Material::Grass,
+        _ => Material::Air,
     }
 }
 
@@ -186,14 +153,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn world_is_deterministic() {
+    fn flat_world_is_deterministic() {
+        let chunk = ChunkPos::new(0, 0);
         for z in 0..WORLD_LAYERS {
-            for y in (0..WORLD_H).step_by(7) {
-                for x in (0..WORLD_W).step_by(5) {
-                    assert_eq!(demo_material(x, y, z), demo_material(x, y, z));
+            for y in (0..CHUNK_SIZE).step_by(3) {
+                for x in (0..CHUNK_SIZE).step_by(2) {
+                    assert_eq!(flat_world(chunk, x, y, z), flat_world(chunk, x, y, z));
                 }
             }
         }
+    }
+
+    #[test]
+    fn flat_world_stacks_stone_dirt_grass() {
+        let chunk = ChunkPos::new(0, 0);
+        assert_eq!(flat_world(chunk, 0, 0, 0), Material::Stone);
+        assert_eq!(flat_world(chunk, 0, 0, 1), Material::Dirt);
+        assert_eq!(flat_world(chunk, 0, 0, 2), Material::Dirt);
+        assert_eq!(flat_world(chunk, 0, 0, 3), Material::Grass);
+        assert_eq!(flat_world(chunk, 0, 0, 4), Material::Air);
     }
 
     #[test]
@@ -217,17 +195,52 @@ mod tests {
     }
 
     #[test]
-    fn demo_contains_every_material_and_empty_space() {
-        let mut seen = [false; MATERIAL_SLOTS];
-        for z in 0..WORLD_LAYERS {
-            for y in 0..WORLD_H {
-                for x in 0..WORLD_W {
-                    seen[demo_material(x, y, z).id() as usize] = true;
-                }
+    fn chunk_positions_tile_both_axes() {
+        let positions = chunk_positions();
+        assert_eq!(positions.len(), (CHUNKS_X * CHUNKS_Y) as usize);
+        for cx in 0..CHUNKS_X as i32 {
+            for cy in 0..CHUNKS_Y as i32 {
+                assert!(positions.contains(&ChunkPos::new(cx, cy)));
             }
         }
-        for m in Material::ALL {
-            assert!(seen[m.id() as usize], "{m:?} missing from demo world");
+    }
+
+    #[test]
+    fn chunk_world_offsets_tile_without_gaps() {
+        assert_eq!(ChunkPos::new(0, 0).world_offset(), [0, 0]);
+        assert_eq!(ChunkPos::new(1, 0).world_offset(), [CHUNK_SIZE as i32, 0]);
+        assert_eq!(ChunkPos::new(0, 1).world_offset(), [0, CHUNK_SIZE as i32]);
+        assert_eq!(WORLD_W, CHUNK_SIZE * CHUNKS_X);
+        assert_eq!(WORLD_H, CHUNK_SIZE * CHUNKS_Y);
+    }
+
+    #[test]
+    fn every_chunk_contains_all_terrain_materials() {
+        for chunk in chunk_positions() {
+            let mut seen = [false; MATERIAL_SLOTS];
+            for z in 0..WORLD_LAYERS {
+                for y in 0..CHUNK_SIZE {
+                    for x in 0..CHUNK_SIZE {
+                        seen[flat_world(chunk, x, y, z).id() as usize] = true;
+                    }
+                }
+            }
+            assert!(
+                seen[Material::Stone.id() as usize],
+                "stone missing in {chunk:?}"
+            );
+            assert!(
+                seen[Material::Dirt.id() as usize],
+                "dirt missing in {chunk:?}"
+            );
+            assert!(
+                seen[Material::Grass.id() as usize],
+                "grass missing in {chunk:?}"
+            );
+            assert!(
+                seen[Material::Air.id() as usize],
+                "air missing in {chunk:?}"
+            );
         }
     }
 }

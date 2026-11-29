@@ -1,0 +1,194 @@
+//! GPU-first 2.5D voxel renderer prototype.
+//!
+//! Controls: WASD / arrows move, mouse wheel zooms, P toggles pixel snapping,
+//! Esc quits.
+
+mod gpu;
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Instant;
+
+use glam::Vec2;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
+
+use gpu::Renderer;
+use voxel25d::camera::Camera;
+use voxel25d::projection::Projection;
+use voxel25d::world;
+
+/// Camera speed in voxels per second at zoom 1.
+const MOVE_SPEED: f32 = 30.0;
+/// Zoom multiplier per mouse-wheel notch.
+const ZOOM_STEP: f32 = 1.1;
+const ZOOM_MIN: f32 = 0.4;
+const ZOOM_MAX: f32 = 4.0;
+/// Approximate pixels per scroll notch on touchpads.
+const PIXELS_PER_NOTCH: f32 = 40.0;
+
+struct App {
+    window: Option<Arc<Window>>,
+    renderer: Option<Renderer>,
+    camera: Camera,
+    projection: Projection,
+    snap: bool,
+    keys: HashSet<KeyCode>,
+    last_frame: Instant,
+    fps: f32,
+}
+
+impl App {
+    fn new() -> Self {
+        let centre = Vec2::new(world::WORLD_W as f32, world::WORLD_H as f32) * 0.5;
+        Self {
+            window: None,
+            renderer: None,
+            camera: Camera::new(centre, 1.0, ZOOM_MIN, ZOOM_MAX),
+            projection: Projection::default(),
+            snap: true,
+            keys: HashSet::new(),
+            last_frame: Instant::now(),
+            fps: 60.0,
+        }
+    }
+
+    fn held(&self, codes: &[KeyCode]) -> bool {
+        codes.iter().any(|c| self.keys.contains(c))
+    }
+
+    fn update(&mut self, dt: f32) {
+        let mut dir = Vec2::ZERO;
+        if self.held(&[KeyCode::KeyW, KeyCode::ArrowUp]) {
+            dir.y -= 1.0; // world +y is screen down
+        }
+        if self.held(&[KeyCode::KeyS, KeyCode::ArrowDown]) {
+            dir.y += 1.0;
+        }
+        if self.held(&[KeyCode::KeyA, KeyCode::ArrowLeft]) {
+            dir.x -= 1.0;
+        }
+        if self.held(&[KeyCode::KeyD, KeyCode::ArrowRight]) {
+            dir.x += 1.0;
+        }
+        if dir != Vec2::ZERO {
+            // Constant on-screen speed regardless of zoom.
+            self.camera
+                .translate(dir.normalize() * MOVE_SPEED * dt / self.camera.zoom());
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("GPU 2.5D voxel renderer")
+            .with_inner_size(LogicalSize::new(1280.0, 720.0));
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                eprintln!("failed to create window: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+        match pollster::block_on(Renderer::new(window.clone())) {
+            Ok(r) => self.renderer = Some(r),
+            Err(e) => {
+                eprintln!("failed to initialise GPU: {e}");
+                event_loop.exit();
+                return;
+            }
+        }
+        self.window = Some(window);
+        self.last_frame = Instant::now();
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(r) = &mut self.renderer {
+                    r.resize(size.width, size.height);
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    match event.state {
+                        ElementState::Pressed => {
+                            if code == KeyCode::Escape {
+                                event_loop.exit();
+                            }
+                            if code == KeyCode::KeyP && !event.repeat {
+                                self.snap = !self.snap;
+                                if let Some(w) = &self.window {
+                                    let mode = if self.snap { "on" } else { "off" };
+                                    w.set_title(&format!(
+                                        "GPU 2.5D voxel renderer - pixel snapping {mode}"
+                                    ));
+                                }
+                            }
+                            self.keys.insert(code);
+                        }
+                        ElementState::Released => {
+                            self.keys.remove(&code);
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let notches = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / PIXELS_PER_NOTCH,
+                };
+                self.camera.zoom_by(ZOOM_STEP.powf(notches));
+            }
+            WindowEvent::RedrawRequested => {
+                let now = Instant::now();
+                let dt = (now - self.last_frame).as_secs_f32().min(0.1);
+                self.last_frame = now;
+                let instant_fps = if dt > 0.0 { 1.0 / dt } else { self.fps };
+                self.fps = (self.fps * 0.9 + instant_fps.clamp(0.0, 999.0) * 0.1).min(999.0);
+                self.update(dt);
+                if let Some(r) = &mut self.renderer {
+                    r.render(
+                        &self.camera,
+                        &self.projection,
+                        self.snap,
+                        self.fps.round() as u32,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+}
+
+fn main() {
+    let event_loop = match EventLoop::new() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("failed to create event loop: {e}");
+            std::process::exit(1);
+        }
+    };
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = App::new();
+    if let Err(e) = event_loop.run_app(&mut app) {
+        eprintln!("event loop error: {e}");
+        std::process::exit(1);
+    }
+}

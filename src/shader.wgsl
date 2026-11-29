@@ -23,12 +23,18 @@ struct Globals {
     _padding: u32,
 };
 
+struct ChunkUniform {
+    offset: vec2<f32>,
+    _padding: vec2<f32>,
+};
+
 @group(0) @binding(0) var<uniform> g: Globals;
 // [primary, secondary] colour per material id.
 @group(0) @binding(1) var<uniform> palette: array<vec4<f32>, 16>;
 @group(0) @binding(2) var layers: texture_2d_array<u32>;
 @group(0) @binding(3) var<uniform> layer_bounds: array<vec4<u32>, 120>;
 @group(0) @binding(4) var<uniform> layer_origins: array<vec4<f32>, 60>;
+@group(0) @binding(5) var<uniform> chunk: ChunkUniform;
 
 // Per-layer origins are uploaded from the shared src/projection.rs implementation.
 struct VsOut {
@@ -77,12 +83,12 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -
     );
     let scale = layer_scale(d);
     let bounds = layer_bounds[layer];
-    let min_world = vec2<f32>(f32(bounds.x), f32(bounds.y));
-    let bounds_size = vec2<f32>(f32(bounds.z), f32(bounds.w));
     if bounds.z == 0u || bounds.w == 0u {
         out.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return out;
     }
+    let min_world = chunk.offset + vec2<f32>(f32(bounds.x), f32(bounds.y));
+    let bounds_size = vec2<f32>(f32(bounds.z), f32(bounds.w));
     let px = layer_origin(layer)
         + min_world * scale
         + corners[vi] * bounds_size * scale;
@@ -96,7 +102,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let d = layer_depth(in.layer);
     let scale = layer_scale(d);
-    let origin = layer_origin(in.layer);
+    let origin = layer_origin(in.layer) + chunk.offset * scale;
 
     // in.pos.xy is the pixel centre (x + 0.5, y + 0.5).
     let texel = vec2<i32>(floor((in.pos.xy - origin) / scale));
@@ -110,7 +116,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if primary.a <= 0.0 {
         discard; // Air: contributes nothing and writes no depth
     }
-    let odd = u32((texel.x + texel.y) & 1) == 1u;
+    // Checkerboard uses world texel coordinates so it stays continuous across
+    // chunk boundaries.
+    let world_texel = texel + vec2<i32>(chunk.offset);
+    let odd = u32((world_texel.x + world_texel.y) & 1) == 1u;
     var color = primary;
     if odd {
         color = palette[material * 2u + 1u];

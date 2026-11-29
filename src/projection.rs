@@ -77,7 +77,7 @@ impl Default for Projection {
             focal: 200.0,
             camera_height: 24.0,
             near: 0.5,
-            layer_height: 0.1,
+            layer_height: 0.13,
         }
     }
 }

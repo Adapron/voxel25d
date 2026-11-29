@@ -100,7 +100,7 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        match pollster::block_on(Renderer::new(window.clone(), world::flat_world)) {
+        match pollster::block_on(Renderer::new(window.clone())) {
             Ok(r) => self.renderer = Some(r),
             Err(e) => {
                 eprintln!("failed to initialise GPU: {e}");

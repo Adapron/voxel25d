@@ -34,7 +34,7 @@ struct ChunkUniform {
 // [primary, secondary] colour per material id.
 @group(0) @binding(1) var<uniform> palette: array<vec4<f32>, 16>;
 @group(0) @binding(2) var layers: texture_2d_array<u32>;
-@group(0) @binding(3) var<uniform> layer_bounds: array<vec4<u32>, 120>;
+@group(0) @binding(3) var<storage, read> layer_bounds: array<vec4<u32>, 120>;
 @group(0) @binding(4) var<uniform> layer_origins: array<vec4<f32>, 60>;
 @group(0) @binding(5) var<uniform> chunk: ChunkUniform;
 
@@ -83,12 +83,12 @@ fn project_vertex(vi: u32, layer: u32) -> VsOut {
     );
     let scale = layer_scale(d);
     let bounds = layer_bounds[layer];
-    if bounds.z == 0u || bounds.w == 0u {
+    if bounds.z <= bounds.x || bounds.w <= bounds.y {
         out.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return out;
     }
     let min_world = chunk.offset + vec2<f32>(f32(bounds.x), f32(bounds.y));
-    let bounds_size = vec2<f32>(f32(bounds.z), f32(bounds.w));
+    let bounds_size = vec2<f32>(f32(bounds.z - bounds.x), f32(bounds.w - bounds.y));
     let px = layer_origin(layer)
         + min_world * scale
         + corners[vi] * bounds_size * scale;

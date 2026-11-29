@@ -31,6 +31,31 @@ const ZOOM_MAX: f32 = 4.0;
 /// Approximate pixels per scroll notch on touchpads.
 const PIXELS_PER_NOTCH: f32 = 40.0;
 
+struct FrameProfiler {
+    seconds: f32,
+    started: Instant,
+    frames: u32,
+    total_secs: f32,
+}
+
+impl FrameProfiler {
+    fn new(seconds: f32) -> Self {
+        Self {
+            seconds,
+            started: Instant::now(),
+            frames: 0,
+            total_secs: 0.0,
+        }
+    }
+
+    fn sample(&mut self, dt: f32) -> Option<f32> {
+        self.frames = self.frames.saturating_add(1);
+        self.total_secs += dt;
+        let elapsed = self.started.elapsed().as_secs_f32();
+        (elapsed >= self.seconds).then_some(self.frames as f32 / elapsed)
+    }
+}
+
 struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
@@ -40,10 +65,12 @@ struct App {
     keys: HashSet<KeyCode>,
     last_frame: Instant,
     fps: f32,
+    profiler: Option<FrameProfiler>,
+    window_size: (u32, u32),
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(profile_seconds: Option<f32>, window_size: (u32, u32)) -> Self {
         // The world is infinite, so start at the centre of chunk (0, 0).
         let centre = Vec2::new(world::CHUNK_SIZE as f32, world::CHUNK_SIZE as f32) * 0.5;
         Self {
@@ -55,6 +82,8 @@ impl App {
             keys: HashSet::new(),
             last_frame: Instant::now(),
             fps: 60.0,
+            profiler: profile_seconds.map(FrameProfiler::new),
+            window_size,
         }
     }
 
@@ -91,7 +120,10 @@ impl ApplicationHandler for App {
         }
         let attrs = Window::default_attributes()
             .with_title("GPU 2.5D voxel renderer")
-            .with_inner_size(LogicalSize::new(1280.0, 720.0));
+            .with_inner_size(LogicalSize::new(
+                self.window_size.0 as f64,
+                self.window_size.1 as f64,
+            ));
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -165,6 +197,22 @@ impl ApplicationHandler for App {
                         self.snap,
                         self.fps.round() as u32,
                     );
+                    if let Some(profiler) = &mut self.profiler
+                        && let Some(average_fps) = profiler.sample(dt)
+                    {
+                        let viewport = r.viewport();
+                        let (loaded, visible) = r.profile_stats();
+                        println!(
+                            "PROFILE {}x{} | {:.1} fps | {} loaded chunks | {} visible chunks | {} active terrain layers",
+                            viewport.x as u32,
+                            viewport.y as u32,
+                            average_fps,
+                            loaded,
+                            visible,
+                            (world::MAX_TERRAIN_HEIGHT + 1).min(world::WORLD_LAYERS),
+                        );
+                        event_loop.exit();
+                    }
                 }
             }
             _ => {}
@@ -179,6 +227,41 @@ impl ApplicationHandler for App {
 }
 
 fn main() {
+    let mut profile_seconds = None;
+    let mut width = 1280u32;
+    let mut height = 720u32;
+    let args = std::env::args().skip(1);
+    for arg in args {
+        if let Some(value) = arg.strip_prefix("--profile=") {
+            match value.parse::<f32>() {
+                Ok(seconds) if seconds > 0.0 => profile_seconds = Some(seconds),
+                _ => {
+                    eprintln!("invalid --profile duration: {value}");
+                    std::process::exit(2);
+                }
+            }
+        } else if let Some(value) = arg.strip_prefix("--width=") {
+            match value.parse::<u32>() {
+                Ok(value) if value > 0 => width = value,
+                _ => {
+                    eprintln!("invalid --width: {value}");
+                    std::process::exit(2);
+                }
+            }
+        } else if let Some(value) = arg.strip_prefix("--height=") {
+            match value.parse::<u32>() {
+                Ok(value) if value > 0 => height = value,
+                _ => {
+                    eprintln!("invalid --height: {value}");
+                    std::process::exit(2);
+                }
+            }
+        } else {
+            eprintln!("unknown argument: {arg}");
+            std::process::exit(2);
+        }
+    }
+
     let event_loop = match EventLoop::new() {
         Ok(l) => l,
         Err(e) => {
@@ -187,7 +270,7 @@ fn main() {
         }
     };
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App::new();
+    let mut app = App::new(profile_seconds, (width, height));
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("event loop error: {e}");
         std::process::exit(1);

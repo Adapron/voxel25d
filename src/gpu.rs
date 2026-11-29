@@ -17,14 +17,6 @@ use voxel25d::world::{self, CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT, WORLD_LAYE
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-
-/// Number of chunks kept loaded in each direction around the camera. The world
-/// is infinite; chunks outside this square are dropped and regenerated if the
-/// camera returns.
-const CHUNK_VIEW_RADIUS: i32 = 3;
-
-/// x/y workgroup size of `cs_fill` in `shaders/terrain.wgsl`; must match its
-/// `@workgroup_size` attribute.
 const FILL_WORKGROUP_SIZE: u32 = 8;
 
 /// Uniform block. Layout mirrors `Globals` in `shaders/opaque.wgsl` and
@@ -88,6 +80,8 @@ pub struct Renderer {
     layer_origins_buffer: wgpu::Buffer,
     depth_view: wgpu::TextureView,
     text_texture: wgpu::Texture,
+    last_text_fps: Option<u32>,
+    visible_chunks: usize,
     chunks: HashMap<ChunkPos, ChunkRender>,
 }
 
@@ -188,7 +182,16 @@ impl Renderer {
                     },
                     count: None,
                 },
-                uniform_entry(3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
                 uniform_entry(4),
                 uniform_entry(5),
             ],
@@ -212,6 +215,16 @@ impl Renderer {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
                             has_dynamic_offset: false,
                             min_binding_size: None,
                         },
@@ -426,6 +439,8 @@ impl Renderer {
             layer_origins_buffer,
             depth_view,
             text_texture,
+            last_text_fps: None,
+            visible_chunks: 0,
             chunks: HashMap::new(),
         })
     }
@@ -444,6 +459,10 @@ impl Renderer {
         Vec2::new(self.config.width as f32, self.config.height as f32)
     }
 
+    pub fn profile_stats(&self) -> (usize, usize) {
+        (self.chunks.len(), self.visible_chunks)
+    }
+
     fn shared(&self) -> ChunkShared<'_> {
         ChunkShared {
             device: &self.device,
@@ -459,15 +478,24 @@ impl Renderer {
 
     /// Loads the chunk square around the camera and frees chunks that left it.
     /// Freed chunks are simply dropped; the generator can regenerate them later.
-    fn sync_chunks(&mut self, camera_pos: Vec2) {
+    fn sync_chunks(&mut self, camera: &Camera, projection: &Projection) {
+        let viewport = self.viewport();
+        let scale = projection
+            .layer_scale(MAX_TERRAIN_HEIGHT as f32, camera.zoom())
+            .unwrap_or(camera.zoom() * projection.focal);
+        let coverage_x = viewport.x / (CHUNK_SIZE as f32 * scale);
+        let coverage_y = viewport.y / (CHUNK_SIZE as f32 * scale);
+        let radius = (coverage_x.max(coverage_y) * 0.5).ceil().clamp(1.0, 3.0) as i32;
+
+        let camera_pos = camera.position;
         let centre = ChunkPos::new(
             (camera_pos.x / CHUNK_SIZE as f32).floor() as i32,
             (camera_pos.y / CHUNK_SIZE as f32).floor() as i32,
         );
-        let x0 = centre.x.saturating_sub(CHUNK_VIEW_RADIUS);
-        let x1 = centre.x.saturating_add(CHUNK_VIEW_RADIUS);
-        let y0 = centre.y.saturating_sub(CHUNK_VIEW_RADIUS);
-        let y1 = centre.y.saturating_add(CHUNK_VIEW_RADIUS);
+        let x0 = centre.x.saturating_sub(radius);
+        let x1 = centre.x.saturating_add(radius);
+        let y0 = centre.y.saturating_sub(radius);
+        let y1 = centre.y.saturating_add(radius);
 
         self.chunks
             .retain(|pos, _| pos.x >= x0 && pos.x <= x1 && pos.y >= y0 && pos.y <= y1);
@@ -481,16 +509,17 @@ impl Renderer {
                 }
             }
         }
+
+        self.visible_chunks = 0;
     }
 
     /// Renders one frame. Recoverable surface problems are handled internally.
     pub fn render(&mut self, camera: &Camera, projection: &Projection, snap: bool, fps: u32) {
-        self.sync_chunks(camera.position);
+        self.sync_chunks(camera, projection);
         let viewport = self.viewport();
-        let active_layer_count = (0..WORLD_LAYERS)
-            .rev()
-            .find(|&z| projection.depth(z as f32).is_some())
-            .map_or(0, |z| z + 1);
+        // Terrain only exists through MAX_TERRAIN_HEIGHT. Empty upper layers add
+        // no drawing and can be excluded entirely.
+        let active_layer_count = (MAX_TERRAIN_HEIGHT + 1).min(WORLD_LAYERS);
         let globals = Globals {
             viewport: viewport.to_array(),
             zoom: camera.zoom(),
@@ -517,7 +546,10 @@ impl Renderer {
         self.queue
             .write_buffer(&self.layer_origins_buffer, 0, bytemuck::bytes_of(&packed));
 
-        update_text_texture(&self.queue, &self.text_texture, fps);
+        if self.last_text_fps != Some(fps) {
+            update_text_texture(&self.queue, &self.text_texture, fps);
+            self.last_text_fps = Some(fps);
+        }
 
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
@@ -566,9 +598,19 @@ impl Renderer {
             });
             pass.set_pipeline(&self.pipeline);
             // One quad (6 vertices) per layer, per chunk; no voxel geometry.
-            for chunk in self.chunks.values() {
-                pass.set_bind_group(0, &chunk.bind_group, &[]);
-                pass.draw(0..6, 0..active_layer_count);
+            for (pos, chunk) in &self.chunks {
+                if chunk_intersects_viewport(
+                    *pos,
+                    camera,
+                    projection,
+                    viewport,
+                    &origins,
+                    active_layer_count,
+                ) {
+                    self.visible_chunks += 1;
+                    pass.set_bind_group(0, &chunk.bind_group, &[]);
+                    pass.draw(0..6, 0..active_layer_count);
+                }
             }
         }
         {
@@ -596,9 +638,18 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.transparent_pipeline);
-            for chunk in self.chunks.values() {
-                pass.set_bind_group(0, &chunk.bind_group, &[]);
-                pass.draw(0..6, 0..active_layer_count);
+            for (pos, chunk) in &self.chunks {
+                if chunk_intersects_viewport(
+                    *pos,
+                    camera,
+                    projection,
+                    viewport,
+                    &origins,
+                    active_layer_count,
+                ) {
+                    pass.set_bind_group(0, &chunk.bind_group, &[]);
+                    pass.draw(0..6, 0..active_layer_count);
+                }
             }
         }
         {
@@ -625,6 +676,34 @@ impl Renderer {
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
     }
+}
+
+fn chunk_intersects_viewport(
+    pos: ChunkPos,
+    camera: &Camera,
+    projection: &Projection,
+    viewport: Vec2,
+    origins: &[Vec2; WORLD_LAYERS as usize],
+    active_layer_count: u32,
+) -> bool {
+    let offset = pos.world_offset();
+    let offset = Vec2::new(offset[0] as f32, offset[1] as f32);
+    let chunk_size = CHUNK_SIZE as f32;
+
+    for (z, &origin) in origins.iter().enumerate().take(active_layer_count as usize) {
+        let Some(scale) = projection.layer_scale(z as f32, camera.zoom()) else {
+            continue;
+        };
+        let origin = origin + offset * scale;
+        let min_x = origin.x;
+        let min_y = origin.y;
+        let max_x = origin.x + chunk_size * scale;
+        let max_y = origin.y + chunk_size * scale;
+        if max_x >= 0.0 && max_y >= 0.0 && min_x <= viewport.x && min_y <= viewport.y {
+            return true;
+        }
+    }
+    false
 }
 
 fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
@@ -666,7 +745,18 @@ fn create_chunk(shared: &ChunkShared<'_>, chunk: ChunkPos) -> ChunkRender {
         .queue
         .write_buffer(&chunk_offset_buffer, 0, bytemuck::bytes_of(&chunk_offset));
 
-    // Fill the material texture with the GPU noise generator.
+    let layer_bounds_buffer = shared.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("chunk layer bounds"),
+        size: (WORLD_LAYERS as u64) * 16,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut initial_bounds = [[0u32; 4]; WORLD_LAYERS as usize];
+    initial_bounds.fill([CHUNK_SIZE, CHUNK_SIZE, 0, 0]);
+    shared
+        .queue
+        .write_buffer(&layer_bounds_buffer, 0, bytemuck::bytes_of(&initial_bounds));
+
     let fill_bind_group = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("chunk fill bind group"),
         layout: shared.compute_bind_layout,
@@ -678,6 +768,10 @@ fn create_chunk(shared: &ChunkShared<'_>, chunk: ChunkPos) -> ChunkRender {
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: chunk_offset_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: layer_bounds_buffer.as_entire_binding(),
             },
         ],
     });
@@ -696,21 +790,10 @@ fn create_chunk(shared: &ChunkShared<'_>, chunk: ChunkPos) -> ChunkRender {
         pass.dispatch_workgroups(
             CHUNK_SIZE.div_ceil(FILL_WORKGROUP_SIZE),
             CHUNK_SIZE.div_ceil(FILL_WORKGROUP_SIZE),
-            WORLD_LAYERS,
+            MAX_TERRAIN_HEIGHT + 1,
         );
     }
     shared.queue.submit(Some(encoder.finish()));
-
-    let layer_bounds = create_chunk_bounds();
-    let layer_bounds_buffer = shared.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("chunk layer bounds"),
-        size: std::mem::size_of_val(&layer_bounds) as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    shared
-        .queue
-        .write_buffer(&layer_bounds_buffer, 0, bytemuck::bytes_of(&layer_bounds));
 
     let bind_group = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("chunk bind group"),
@@ -746,8 +829,6 @@ fn create_chunk(shared: &ChunkShared<'_>, chunk: ChunkPos) -> ChunkRender {
     ChunkRender { bind_group }
 }
 
-/// Creates one chunk's layer texture array (`R32Uint` material ids). The GPU
-/// compute shader fills it; voxel data never touches the CPU.
 fn create_chunk_texture(device: &wgpu::Device) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("voxel chunk layers"),
@@ -767,19 +848,6 @@ fn create_chunk_texture(device: &wgpu::Device) -> wgpu::TextureView {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     })
-}
-
-/// Per-layer bounding box of a chunk's non-Air region, in chunk-local voxels.
-///
-/// Terrain is generated on the GPU, so the CPU cannot compute tight bounds.
-/// Layers up to the maximum terrain height are conservatively full-chunk; the
-/// remaining Air layers collapse to a degenerate quad.
-fn create_chunk_bounds() -> [[u32; 4]; WORLD_LAYERS as usize] {
-    let mut bounds = [[0u32; 4]; WORLD_LAYERS as usize];
-    for z in 0..=MAX_TERRAIN_HEIGHT {
-        bounds[z as usize] = [0, 0, CHUNK_SIZE, CHUNK_SIZE];
-    }
-    bounds
 }
 
 fn create_text_texture(device: &wgpu::Device) -> wgpu::Texture {

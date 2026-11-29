@@ -77,15 +77,29 @@ struct NoiseParams {
 
 @group(0) @binding(0) var chunk_layers: texture_storage_2d_array<r32uint, write>;
 @group(0) @binding(1) var<uniform> params: NoiseParams;
+@group(0) @binding(2) var<storage, read_write> bounds: array<atomic<u32>, 480>; // [minX, minY, maxX, maxY] for 120 layers
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_fill(@builtin(global_invocation_id) gid: vec3<u32>) {
     let size = textureDimensions(chunk_layers);
-    if gid.x >= size.x || gid.y >= size.y || gid.z >= textureNumLayers(chunk_layers) {
+    if gid.z >= textureNumLayers(chunk_layers) {
         return;
     }
+
+    if gid.x >= size.x || gid.y >= size.y {
+        return;
+    }
+
     let world = params.chunk_offset + vec2<f32>(f32(gid.x), f32(gid.y));
     let h = height(world);
     let material = material_at(gid.z, h);
     textureStore(chunk_layers, vec2<i32>(gid.xy), i32(gid.z), vec4<u32>(material, 0u, 0u, 0u));
+
+    if material != 0u {
+        let base = gid.z * 4u;
+        atomicMin(&bounds[base], gid.x);
+        atomicMin(&bounds[base + 1u], gid.y);
+        atomicMax(&bounds[base + 2u], gid.x + 1u);
+        atomicMax(&bounds[base + 3u], gid.y + 1u);
+    }
 }

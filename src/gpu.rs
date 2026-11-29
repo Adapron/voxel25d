@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
@@ -63,6 +64,23 @@ struct ChunkShared<'a> {
     layer_origins_buffer: &'a wgpu::Buffer,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct RenderProfile {
+    pub render_us: u128,
+    pub sync_us: u128,
+    pub upload_us: u128,
+    pub surface_us: u128,
+    pub encoding_us: u128,
+    pub submit_us: u128,
+    pub present_us: u128,
+    pub opaque_draw_calls: usize,
+    pub transparent_draw_calls: usize,
+    pub opaque_instances: u32,
+    pub transparent_instances: u32,
+    pub present_mode: &'static str,
+    pub frame_latency: u32,
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -82,6 +100,8 @@ pub struct Renderer {
     text_texture: wgpu::Texture,
     last_text_fps: Option<u32>,
     visible_chunks: usize,
+    profile: RenderProfile,
+    present_mode_name: &'static str,
     chunks: HashMap<ChunkPos, ChunkRender>,
 }
 
@@ -116,18 +136,20 @@ impl Renderer {
             .find(|f| !f.is_srgb())
             .or_else(|| caps.formats.first().copied())
             .ok_or("surface reports no supported formats")?;
+        let (present_mode, present_mode_name) =
+            if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                (wgpu::PresentMode::Mailbox, "Mailbox")
+            } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+                (wgpu::PresentMode::Immediate, "Immediate")
+            } else {
+                (wgpu::PresentMode::Fifo, "Fifo")
+            };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-                wgpu::PresentMode::Mailbox
-            } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
-                wgpu::PresentMode::Immediate
-            } else {
-                wgpu::PresentMode::Fifo
-            },
+            present_mode,
             desired_maximum_frame_latency: 1,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
@@ -441,6 +463,22 @@ impl Renderer {
             text_texture,
             last_text_fps: None,
             visible_chunks: 0,
+            profile: RenderProfile {
+                render_us: 0,
+                sync_us: 0,
+                upload_us: 0,
+                surface_us: 0,
+                encoding_us: 0,
+                submit_us: 0,
+                present_us: 0,
+                opaque_draw_calls: 0,
+                transparent_draw_calls: 0,
+                opaque_instances: 0,
+                transparent_instances: 0,
+                present_mode: present_mode_name,
+                frame_latency: 1,
+            },
+            present_mode_name,
             chunks: HashMap::new(),
         })
     }
@@ -459,8 +497,8 @@ impl Renderer {
         Vec2::new(self.config.width as f32, self.config.height as f32)
     }
 
-    pub fn profile_stats(&self) -> (usize, usize) {
-        (self.chunks.len(), self.visible_chunks)
+    pub fn profile_stats(&self) -> (usize, usize, RenderProfile) {
+        (self.chunks.len(), self.visible_chunks, self.profile)
     }
 
     fn shared(&self) -> ChunkShared<'_> {
@@ -515,7 +553,12 @@ impl Renderer {
 
     /// Renders one frame. Recoverable surface problems are handled internally.
     pub fn render(&mut self, camera: &Camera, projection: &Projection, snap: bool, fps: u32) {
+        let render_start = Instant::now();
+        let sync_start = Instant::now();
         self.sync_chunks(camera, projection);
+        let sync_us = sync_start.elapsed().as_micros();
+
+        let upload_start = Instant::now();
         let viewport = self.viewport();
         // Terrain only exists through MAX_TERRAIN_HEIGHT. Empty upper layers add
         // no drawing and can be excluded entirely.
@@ -550,7 +593,9 @@ impl Renderer {
             update_text_texture(&self.queue, &self.text_texture, fps);
             self.last_text_fps = Some(fps);
         }
+        let upload_us = upload_start.elapsed().as_micros();
 
+        let surface_start = Instant::now();
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -565,7 +610,13 @@ impl Renderer {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let surface_us = surface_start.elapsed().as_micros();
 
+        let encoding_start = Instant::now();
+        self.profile.opaque_draw_calls = 0;
+        self.profile.transparent_draw_calls = 0;
+        self.profile.opaque_instances = 0;
+        self.profile.transparent_instances = 0;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -608,6 +659,8 @@ impl Renderer {
                     active_layer_count,
                 ) {
                     self.visible_chunks += 1;
+                    self.profile.opaque_draw_calls += 1;
+                    self.profile.opaque_instances += active_layer_count;
                     pass.set_bind_group(0, &chunk.bind_group, &[]);
                     pass.draw(0..6, 0..active_layer_count);
                 }
@@ -647,6 +700,8 @@ impl Renderer {
                     &origins,
                     active_layer_count,
                 ) {
+                    self.profile.transparent_draw_calls += 1;
+                    self.profile.transparent_instances += active_layer_count;
                     pass.set_bind_group(0, &chunk.bind_group, &[]);
                     pass.draw(0..6, 0..active_layer_count);
                 }
@@ -673,8 +728,24 @@ impl Renderer {
             pass.set_bind_group(0, &self.text_bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
+        let encoding_us = encoding_start.elapsed().as_micros();
+
+        let submit_start = Instant::now();
         self.queue.submit(Some(encoder.finish()));
+        let submit_us = submit_start.elapsed().as_micros();
+
+        let present_start = Instant::now();
         self.queue.present(frame);
+        let present_us = present_start.elapsed().as_micros();
+
+        self.profile.render_us = render_start.elapsed().as_micros();
+        self.profile.sync_us = sync_us;
+        self.profile.upload_us = upload_us;
+        self.profile.surface_us = surface_us;
+        self.profile.encoding_us = encoding_us;
+        self.profile.submit_us = submit_us;
+        self.profile.present_us = present_us;
+        self.profile.present_mode = self.present_mode_name;
     }
 }
 

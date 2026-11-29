@@ -13,6 +13,41 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
+### Frame profiling
+
+Run a timed profile with a 1920×1080 client area, then print the average result
+and exit:
+
+```sh
+cargo run -- --profile=10 --width=1920 --height=1080
+```
+
+The width and height are optional and can be used independently. For example:
+
+```sh
+cargo run -- --profile=5 --width=1280 --height=720
+```
+
+The profile line reports:
+
+- observed FPS and the window client size;
+- selected present mode and frame latency;
+- CPU-side timing for chunk sync, uploads, surface acquisition, command encoding,
+  queue submission and presentation;
+- loaded and viewport-visible chunk counts;
+- opaque and transparent draw-call counts and instance counts.
+
+Example:
+
+```text
+PROFILE 1920x1004 | 47.0 fps | mode=Mailbox latency=1 | render=24207us sync=45us upload=248us surface=18925us encode=618us submit=4027us present=339us | chunks=49 loaded/28 visible | draws=28 opaque/28 transparent | instances=1708 opaque/1708 transparent
+```
+
+On Wayland or other desktop environments, the requested outer window height can
+differ from the client viewport height. Use the reported client size for
+comparisons. Without `--profile=<seconds>`, the application keeps running until
+`Esc` or the window is closed.
+
 Needs a recent stable Rust (developed on 1.100) and a Vulkan / Metal / DX12 GPU.
 
 ## Controls

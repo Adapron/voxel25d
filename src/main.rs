@@ -201,15 +201,27 @@ impl ApplicationHandler for App {
                         && let Some(average_fps) = profiler.sample(dt)
                     {
                         let viewport = r.viewport();
-                        let (loaded, visible) = r.profile_stats();
+                        let (loaded, visible, profile) = r.profile_stats();
                         println!(
-                            "PROFILE {}x{} | {:.1} fps | {} loaded chunks | {} visible chunks | {} active terrain layers",
+                            "PROFILE {}x{} | {:.1} fps | mode={} latency={} | render={}us sync={}us upload={}us surface={}us encode={}us submit={}us present={}us | chunks={} loaded/{} visible | draws={} opaque/{} transparent | instances={} opaque/{} transparent",
                             viewport.x as u32,
                             viewport.y as u32,
                             average_fps,
+                            profile.present_mode,
+                            profile.frame_latency,
+                            profile.render_us,
+                            profile.sync_us,
+                            profile.upload_us,
+                            profile.surface_us,
+                            profile.encoding_us,
+                            profile.submit_us,
+                            profile.present_us,
                             loaded,
                             visible,
-                            (world::MAX_TERRAIN_HEIGHT + 1).min(world::WORLD_LAYERS),
+                            profile.opaque_draw_calls,
+                            profile.transparent_draw_calls,
+                            profile.opaque_instances,
+                            profile.transparent_instances,
                         );
                         event_loop.exit();
                     }

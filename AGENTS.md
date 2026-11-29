@@ -9,7 +9,8 @@ Keep this GPU-first 2.5D voxel prototype small, deterministic, and testable. Pre
 - `src/camera.rs`: CPU camera state and zoom/translation behavior.
 - `src/projection.rs`: authoritative CPU projection, pixel snapping, fixed-point helpers, and projection tests.
 - `src/world.rs`: deterministic material and chunk-layout data.
-- `src/objects.rs`: CPU object model (`Object { kind, position }`), per-type precomputed voxel templates and per-layer bounds.
+- `src/objects.rs`: CPU object model (`Object { kind, position }`, `ObjectWorld`) and the object-type registry handle.
+- `src/object_defs.rs`: object type definitions — one template builder per shape plus the `DEFINITIONS` registry map. Add new object types here only.
 - `src/gpu.rs`: wgpu resources, uploads, pipelines, window rendering, and text overlay.
 - `src/shaders/*.wgsl`: per-pass WGSL modules. `opaque.wgsl` and `transparent.wgsl` mirror the projection and layer rendering, `objects.wgsl` draws placed objects, `text.wgsl` draws the overlay, and `terrain.wgsl` generates chunks on the GPU.
 - `src/main.rs`: winit application loop and input integration.
@@ -23,6 +24,7 @@ Keep this GPU-first 2.5D voxel prototype small, deterministic, and testable. Pre
 - Air is material ID 0 and must remain the only non-drawing material (alpha 0). A material with `0 < alpha < 1` is transparent and is rendered by the transparent pass; a material with `alpha == 1` is opaque.
 - Never add a CPU copy of the full voxel grid or GPU readback. Voxel material ids are generated on the GPU by `src/shaders/terrain.wgsl` and never pass through the CPU.
 - Object instances are only a type plus a position on the CPU. Upload one shared texture and bounds table per object type; never upload a texture per instance, and keep the per-frame instance upload O(number of objects). Object projection must use the same layer origins and linear depth as terrain.
+- Object types are data, not code paths: add a builder and a `DEFINITIONS` entry in `src/object_defs.rs`. The renderer must keep deriving names, sizes, layer counts, textures and draws from the registry rather than matching on specific types.
 - Preserve front-to-back opaque drawing and hardware depth occlusion, and back-to-front transparent blending, unless the rendering model is deliberately redesigned.
 
 ## Rules

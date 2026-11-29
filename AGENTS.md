@@ -33,6 +33,16 @@ Keep this GPU-first 2.5D voxel prototype small, deterministic, and testable. Pre
 - Avoid unsafe code and API or dependency upgrades that are unrelated to the task.
 - Never commit credentials, local editor data, screenshots, or build artifacts.
 
+## Build environment
+
+The Rust toolchain and build caches live under `/projects` in the agent sandbox. Source the environment before running any `cargo` command:
+
+```sh
+source /projects/rust-env.sh
+```
+
+This points `cargo` at a persistent toolchain, registry, `sccache`, and target directory so builds stay warm across sessions.
+
 ## Final verification
 
 Run:

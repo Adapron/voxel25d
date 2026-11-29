@@ -17,8 +17,6 @@ struct Globals {
     far: f32,
     layer_count: u32,
     layer_height: f32,
-    world_padding: u32,
-    world_size: vec2<f32>,
     fps: u32,
     _padding: u32,
 };

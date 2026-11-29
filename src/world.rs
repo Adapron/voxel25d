@@ -1,21 +1,12 @@
 //! Materials, chunk layout, and the swappable demo chunk generator.
 //!
-//! The world is never stored on the CPU as a grid. A [`ChunkGenerator`] is a
-//! pure function of a chunk position and in-chunk voxel coordinates; the
-//! renderer evaluates it one layer at a time while uploading to the GPU and
-//! then drops the scratch buffer.
+//! The world is an infinite plane tiled with chunks; it is never stored on the
+//! CPU as a grid. A [`ChunkGenerator`] is a pure function of a chunk position
+//! and in-chunk voxel coordinates; the renderer evaluates it one layer at a
+//! time while uploading to the GPU and then drops the scratch buffer.
 
 /// Voxels per chunk along each horizontal axis.
 pub const CHUNK_SIZE: u32 = 32;
-/// Number of chunks along the x axis.
-pub const CHUNKS_X: u32 = 3;
-/// Number of chunks along the y axis.
-pub const CHUNKS_Y: u32 = 3;
-
-/// Total world width in voxels (x): the chunk grid tiled end to end.
-pub const WORLD_W: u32 = CHUNK_SIZE * CHUNKS_X;
-/// Total world depth in voxels (y): the chunk grid tiled end to end.
-pub const WORLD_H: u32 = CHUNK_SIZE * CHUNKS_Y;
 /// Number of stacked layers (z). Every chunk spans the full layer stack.
 pub const WORLD_LAYERS: u32 = 120;
 
@@ -98,7 +89,7 @@ pub fn palette() -> [[f32; 4]; MATERIAL_SLOTS * 2] {
 ///
 /// A chunk covers `CHUNK_SIZE x CHUNK_SIZE` voxels and spans every layer. Its
 /// world-space voxel origin is `(x * CHUNK_SIZE, y * CHUNK_SIZE)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChunkPos {
     pub x: i32,
     pub y: i32,
@@ -113,19 +104,6 @@ impl ChunkPos {
     pub fn world_offset(self) -> [i32; 2] {
         [self.x * CHUNK_SIZE as i32, self.y * CHUNK_SIZE as i32]
     }
-}
-
-/// Every chunk position that makes up the demo world.
-pub fn chunk_positions() -> [ChunkPos; (CHUNKS_X * CHUNKS_Y) as usize] {
-    let mut positions = [ChunkPos::new(0, 0); (CHUNKS_X * CHUNKS_Y) as usize];
-    let mut i = 0;
-    for cy in 0..CHUNKS_Y as i32 {
-        for cx in 0..CHUNKS_X as i32 {
-            positions[i] = ChunkPos::new(cx, cy);
-            i += 1;
-        }
-    }
-    positions
 }
 
 /// A chunk generator: a pure, deterministic function mapping a chunk position
@@ -195,52 +173,63 @@ mod tests {
     }
 
     #[test]
-    fn chunk_positions_tile_both_axes() {
-        let positions = chunk_positions();
-        assert_eq!(positions.len(), (CHUNKS_X * CHUNKS_Y) as usize);
-        for cx in 0..CHUNKS_X as i32 {
-            for cy in 0..CHUNKS_Y as i32 {
-                assert!(positions.contains(&ChunkPos::new(cx, cy)));
+    fn chunk_world_offset_scales_by_chunk_size() {
+        assert_eq!(ChunkPos::new(0, 0).world_offset(), [0, 0]);
+        assert_eq!(ChunkPos::new(1, 0).world_offset(), [CHUNK_SIZE as i32, 0]);
+        assert_eq!(
+            ChunkPos::new(0, -1).world_offset(),
+            [0, -(CHUNK_SIZE as i32)]
+        );
+        assert_eq!(
+            ChunkPos::new(3, -2).world_offset(),
+            [3 * CHUNK_SIZE as i32, -2 * CHUNK_SIZE as i32]
+        );
+    }
+
+    #[test]
+    fn flat_world_is_independent_of_chunk_position() {
+        let a = ChunkPos::new(0, 0);
+        let b = ChunkPos::new(-7, 11);
+        for z in 0..WORLD_LAYERS {
+            for y in 0..CHUNK_SIZE {
+                for x in 0..CHUNK_SIZE {
+                    assert_eq!(flat_world(a, x, y, z), flat_world(b, x, y, z));
+                }
             }
         }
     }
 
     #[test]
-    fn chunk_world_offsets_tile_without_gaps() {
-        assert_eq!(ChunkPos::new(0, 0).world_offset(), [0, 0]);
-        assert_eq!(ChunkPos::new(1, 0).world_offset(), [CHUNK_SIZE as i32, 0]);
-        assert_eq!(ChunkPos::new(0, 1).world_offset(), [0, CHUNK_SIZE as i32]);
-        assert_eq!(WORLD_W, CHUNK_SIZE * CHUNKS_X);
-        assert_eq!(WORLD_H, CHUNK_SIZE * CHUNKS_Y);
-    }
-
-    #[test]
     fn every_chunk_contains_all_terrain_materials() {
-        for chunk in chunk_positions() {
-            let mut seen = [false; MATERIAL_SLOTS];
-            for z in 0..WORLD_LAYERS {
-                for y in 0..CHUNK_SIZE {
-                    for x in 0..CHUNK_SIZE {
-                        seen[flat_world(chunk, x, y, z).id() as usize] = true;
+        // Sample an infinite region, including negative chunk coordinates.
+        for cy in -2..=2 {
+            for cx in -2..=2 {
+                let chunk = ChunkPos::new(cx, cy);
+                let mut seen = [false; MATERIAL_SLOTS];
+                for z in 0..WORLD_LAYERS {
+                    for y in 0..CHUNK_SIZE {
+                        for x in 0..CHUNK_SIZE {
+                            seen[flat_world(chunk, x, y, z).id() as usize] = true;
+                        }
                     }
                 }
+                assert!(
+                    seen[Material::Stone.id() as usize],
+                    "stone missing in {chunk:?}"
+                );
+                assert!(
+                    seen[Material::Dirt.id() as usize],
+                    "dirt missing in {chunk:?}"
+                );
+                assert!(
+                    seen[Material::Grass.id() as usize],
+                    "grass missing in {chunk:?}"
+                );
+                assert!(
+                    seen[Material::Air.id() as usize],
+                    "air missing in {chunk:?}"
+                );
             }
-            assert!(
-                seen[Material::Stone.id() as usize],
-                "stone missing in {chunk:?}"
-            );
-            assert!(
-                seen[Material::Dirt.id() as usize],
-                "dirt missing in {chunk:?}"
-            );
-            assert!(
-                seen[Material::Grass.id() as usize],
-                "grass missing in {chunk:?}"
-            );
-            assert!(
-                seen[Material::Air.id() as usize],
-                "air missing in {chunk:?}"
-            );
         }
     }
 }

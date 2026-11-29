@@ -44,7 +44,8 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let centre = Vec2::new(world::WORLD_W as f32, world::WORLD_H as f32) * 0.5;
+        // The world is infinite, so start at the centre of chunk (0, 0).
+        let centre = Vec2::new(world::CHUNK_SIZE as f32, world::CHUNK_SIZE as f32) * 0.5;
         Self {
             window: None,
             renderer: None,

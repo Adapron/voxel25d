@@ -3,6 +3,7 @@
 //! This module owns every GPU object. It knows about the camera and projection
 //! only through the plain numbers it uploads each frame.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -11,7 +12,7 @@ use winit::window::Window;
 
 use voxel25d::camera::Camera;
 use voxel25d::projection::{Projection, gpu_layer_origins};
-use voxel25d::world::{self, CHUNK_SIZE, ChunkGenerator, ChunkPos, WORLD_H, WORLD_LAYERS, WORLD_W};
+use voxel25d::world::{self, CHUNK_SIZE, ChunkGenerator, ChunkPos, WORLD_LAYERS};
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 
@@ -22,6 +23,11 @@ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     b: 0.08,
     a: 1.0,
 };
+
+/// Number of chunks kept loaded in each direction around the camera. The world
+/// is infinite; chunks outside this square are dropped and regenerated if the
+/// camera returns.
+const CHUNK_VIEW_RADIUS: i32 = 3;
 
 /// Uniform block. Layout mirrors `Globals` in `shader.wgsl`.
 #[repr(C)]
@@ -35,10 +41,8 @@ struct Globals {
     far: f32,
     layer_count: u32,
     layer_height: f32,
-    _world_padding: u32,
-    world_size: [f32; 2],
     fps: u32,
-    _padding: u32,
+    _padding: [u32; 2],
 }
 
 /// Per-chunk uniform: the chunk's world-space voxel offset. Layout mirrors
@@ -74,11 +78,14 @@ pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     text_pipeline: wgpu::RenderPipeline,
     text_bind_group: wgpu::BindGroup,
+    bind_layout: wgpu::BindGroupLayout,
+    palette_buffer: wgpu::Buffer,
     globals_buffer: wgpu::Buffer,
     layer_origins_buffer: wgpu::Buffer,
+    generator: ChunkGenerator,
     depth_view: wgpu::TextureView,
     text_texture: wgpu::Texture,
-    chunks: Vec<ChunkRender>,
+    chunks: HashMap<ChunkPos, ChunkRender>,
 }
 
 impl Renderer {
@@ -183,19 +190,6 @@ impl Renderer {
                 uniform_entry(5),
             ],
         });
-        let shared = ChunkShared {
-            device: &device,
-            queue: &queue,
-            bind_layout: &bind_layout,
-            globals_buffer: &globals_buffer,
-            palette_buffer: &palette_buffer,
-            layer_origins_buffer: &layer_origins_buffer,
-        };
-        let chunks = world::chunk_positions()
-            .into_iter()
-            .map(|chunk| create_chunk(&shared, chunk, generator))
-            .collect::<Vec<_>>();
-
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
@@ -328,11 +322,14 @@ impl Renderer {
             pipeline,
             text_pipeline,
             text_bind_group,
+            bind_layout,
+            palette_buffer,
             globals_buffer,
             layer_origins_buffer,
+            generator,
             depth_view,
             text_texture,
-            chunks,
+            chunks: HashMap::new(),
         })
     }
 
@@ -350,8 +347,46 @@ impl Renderer {
         Vec2::new(self.config.width as f32, self.config.height as f32)
     }
 
+    fn shared(&self) -> ChunkShared<'_> {
+        ChunkShared {
+            device: &self.device,
+            queue: &self.queue,
+            bind_layout: &self.bind_layout,
+            globals_buffer: &self.globals_buffer,
+            palette_buffer: &self.palette_buffer,
+            layer_origins_buffer: &self.layer_origins_buffer,
+        }
+    }
+
+    /// Loads the chunk square around the camera and frees chunks that left it.
+    /// Freed chunks are simply dropped; the generator can regenerate them later.
+    fn sync_chunks(&mut self, camera_pos: Vec2) {
+        let centre = ChunkPos::new(
+            (camera_pos.x / CHUNK_SIZE as f32).floor() as i32,
+            (camera_pos.y / CHUNK_SIZE as f32).floor() as i32,
+        );
+        let x0 = centre.x.saturating_sub(CHUNK_VIEW_RADIUS);
+        let x1 = centre.x.saturating_add(CHUNK_VIEW_RADIUS);
+        let y0 = centre.y.saturating_sub(CHUNK_VIEW_RADIUS);
+        let y1 = centre.y.saturating_add(CHUNK_VIEW_RADIUS);
+
+        self.chunks
+            .retain(|pos, _| pos.x >= x0 && pos.x <= x1 && pos.y >= y0 && pos.y <= y1);
+
+        for cy in y0..=y1 {
+            for cx in x0..=x1 {
+                let pos = ChunkPos::new(cx, cy);
+                if !self.chunks.contains_key(&pos) {
+                    let chunk = create_chunk(&self.shared(), pos, self.generator);
+                    self.chunks.insert(pos, chunk);
+                }
+            }
+        }
+    }
+
     /// Renders one frame. Recoverable surface problems are handled internally.
     pub fn render(&mut self, camera: &Camera, projection: &Projection, snap: bool, fps: u32) {
+        self.sync_chunks(camera.position);
         let viewport = self.viewport();
         let active_layer_count = (0..WORLD_LAYERS)
             .rev()
@@ -366,10 +401,8 @@ impl Renderer {
             far: projection.far(),
             layer_count: active_layer_count,
             layer_height: projection.layer_height,
-            _world_padding: 0,
-            world_size: [WORLD_W as f32, WORLD_H as f32],
             fps,
-            _padding: 0,
+            _padding: [0; 2],
         };
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
@@ -433,7 +466,7 @@ impl Renderer {
             });
             pass.set_pipeline(&self.pipeline);
             // One quad (6 vertices) per layer, per chunk; no voxel geometry.
-            for chunk in &self.chunks {
+            for chunk in self.chunks.values() {
                 pass.set_bind_group(0, &chunk.bind_group, &[]);
                 pass.draw(0..6, 0..active_layer_count);
             }

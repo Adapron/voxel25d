@@ -56,6 +56,7 @@ Needs a recent stable Rust (developed on 1.100) and a Vulkan / Metal / DX12 GPU.
 |-------------------|-----------------------------------------------------|
 | `W A S D`/arrows  | Move camera (constant on-screen speed at any zoom)  |
 | Mouse wheel       | Zoom (limits 0.4x to 4x)                            |
+| `E` / `Q`         | Raise / lower the demo sphere by one layer          |
 | `P`               | Toggle pixel snapping (on by default), for comparing shimmer |
 | `Esc`             | Quit                                                |
 
@@ -106,10 +107,36 @@ through the CPU. Chunks are generated at runtime as the camera moves: a
 leave it are dropped (regenerated if the camera returns). Swap `height` and/or
 `material_at` in `shaders/terrain.wgsl` to change the world.
 
+## Objects
+
+A placed object is only its type and a world position: `Object { kind, position }`
+in `src/objects.rs`. `position.xy` is the object's minimum corner in world voxel
+coordinates and `position.z` is its base layer. The CPU keeps no per-instance
+voxels.
+
+Each object type has a small, immutable template that is **precomputed once on
+the CPU and uploaded once**:
+
+- voxel material ids for every local layer (`R32Uint` `texture_2d_array`),
+- a tight per-layer `[min_x, min_y, max_x, max_y]` box so each layer's quad
+  only covers the occupied region,
+- the local footprint and layer count.
+
+Every instance of a type shares that one texture and bounds table. Per frame the
+renderer uploads only one small record per placed object (origin + base layer)
+and draws **one instanced call per type**; `instance_index / layer_count` picks
+the object and `% layer_count` picks its local layer. `src/shaders/objects.wgsl`
+projects each local layer exactly like a terrain layer, samples the shared
+object texture, `discard`s Air, and writes the same linear depth. The sphere
+demo (`ObjectType::Sphere`, radius 5, `Orb` material) is one such type; `E`/`Q`
+move its base layer up/down, letting the depth buffer occlude it against the
+terrain as it is lowered into the ground.
+
 ## Projection
 
 Defined in `src/projection.rs` (CPU reference, unit-tested) and mirrored
-line for line in `src/shaders/opaque.wgsl` and `src/shaders/transparent.wgsl`:
+line for line in `src/shaders/opaque.wgsl`, `src/shaders/transparent.wgsl` and
+`src/shaders/objects.wgsl`:
 
 ```
 d        = camera_height - layer_z               (valid only if d > near)
@@ -126,15 +153,17 @@ fields/constants. All layers share one vanishing point at the screen centre
 
 ## Occlusion and transparency
 
-Rendering is split into two voxel passes sharing one depth buffer
-(`Less`, `Depth32Float`):
+Rendering shares one depth buffer (`Depth32Float`):
 
-1. **Opaque pass** draws fully opaque materials front to back (highest layer
-   first) so early-Z can reject hidden fragments cheaply. The fragment shader
-   looks up the texel and `discard`s Air and any translucent material, then
-   writes the colour and the layer's linear depth. This stores the nearest
+1. **Opaque pass** draws fully opaque terrain materials front to back (highest
+   layer first) so early-Z can reject hidden fragments cheaply. The fragment
+   shader looks up the texel and `discard`s Air and any translucent material,
+   then writes the colour and the layer's linear depth. This stores the nearest
    opaque surface per pixel in the depth buffer.
-2. **Transparent pass** draws translucent materials (`0 < alpha < 1`) back to
+2. **Object pass** draws opaque objects with `LessEqual` and a tiny shader depth
+   bias, so an object wins a same-layer tie against terrain but is still
+   occluded by any nearer layer. Objects write depth for the transparent pass.
+3. **Transparent pass** draws translucent materials (`0 < alpha < 1`) back to
    front (lowest layer first), which is the correct order for alpha "over"
    compositing. It tests against the stored opaque depth (`Less`) but never
    writes depth, so a translucent voxel is only blended where it is in front of
@@ -175,3 +204,6 @@ other or with the screen. Strategy:
   no persistent chunk cache and no runtime editing.
 - One draw per chunk covers all its layers; fully hidden layers are still
   rasterised (early-Z rejects most of the work, but there is no culling).
+- Objects are opaque only: `objects.wgsl` discards translucent materials, and
+  object layers cannot be edited at runtime. Object hit-testing and collision
+  are out of scope.

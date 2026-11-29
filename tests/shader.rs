@@ -29,6 +29,13 @@ fn transparent_pass_parses_and_validates() {
 }
 
 #[test]
+fn object_pass_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/objects.wgsl"));
+    assert!(entry_points.contains(&"vs_objects".to_string()));
+    assert!(entry_points.contains(&"fs_objects".to_string()));
+}
+
+#[test]
 fn text_pass_parses_and_validates() {
     let entry_points = validate(include_str!("../src/shaders/text.wgsl"));
     assert!(entry_points.contains(&"vs_text".to_string()));
@@ -48,9 +55,19 @@ fn rust_and_wgsl_agree_on_palette_size() {
     for source in [
         include_str!("../src/shaders/opaque.wgsl"),
         include_str!("../src/shaders/transparent.wgsl"),
+        include_str!("../src/shaders/objects.wgsl"),
     ] {
         assert!(source.contains(&expected));
     }
+}
+
+#[test]
+fn object_shader_layer_stack_matches_rust() {
+    let expected = format!(
+        "const WORLD_LAYERS: u32 = {}u;",
+        voxel25d::world::WORLD_LAYERS
+    );
+    assert!(include_str!("../src/shaders/objects.wgsl").contains(&expected));
 }
 
 #[test]

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
@@ -19,6 +19,7 @@ use winit::window::{Window, WindowId};
 
 use gpu::Renderer;
 use voxel25d::camera::Camera;
+use voxel25d::objects::{Object, ObjectType, ObjectWorld};
 use voxel25d::projection::Projection;
 use voxel25d::world;
 
@@ -30,6 +31,9 @@ const ZOOM_MIN: f32 = 0.4;
 const ZOOM_MAX: f32 = 4.0;
 /// Approximate pixels per scroll notch on touchpads.
 const PIXELS_PER_NOTCH: f32 = 40.0;
+/// Base layer of the demo sphere. Above `MAX_TERRAIN_HEIGHT`, so it starts
+/// floating and `Q` can lower it into the terrain to show depth occlusion.
+const DEMO_SPHERE_BASE_LAYER: u32 = 64;
 
 struct FrameProfiler {
     seconds: f32,
@@ -61,6 +65,7 @@ struct App {
     renderer: Option<Renderer>,
     camera: Camera,
     projection: Projection,
+    objects: ObjectWorld,
     snap: bool,
     keys: HashSet<KeyCode>,
     last_frame: Instant,
@@ -73,11 +78,23 @@ impl App {
     fn new(profile_seconds: Option<f32>, window_size: (u32, u32)) -> Self {
         // The world is infinite, so start at the centre of chunk (0, 0).
         let centre = Vec2::new(world::CHUNK_SIZE as f32, world::CHUNK_SIZE as f32) * 0.5;
+        let sphere = ObjectType::Sphere;
+        let [sphere_w, sphere_h, _] = sphere.dimensions();
+        let mut objects = ObjectWorld::new();
+        objects.add(Object::new(
+            sphere,
+            Vec3::new(
+                centre.x - (sphere_w / 2) as f32,
+                centre.y - (sphere_h / 2) as f32,
+                DEMO_SPHERE_BASE_LAYER as f32,
+            ),
+        ));
         Self {
             window: None,
             renderer: None,
             camera: Camera::new(centre, 1.0, ZOOM_MIN, ZOOM_MAX),
             projection: Projection::default(),
+            objects,
             snap: true,
             keys: HashSet::new(),
             last_frame: Instant::now(),
@@ -168,6 +185,10 @@ impl ApplicationHandler for App {
                                     ));
                                 }
                             }
+                            if code == KeyCode::KeyE || code == KeyCode::KeyQ {
+                                let delta = if code == KeyCode::KeyE { 1 } else { -1 };
+                                self.objects.nudge_layer(0, delta);
+                            }
                             self.keys.insert(code);
                         }
                         ElementState::Released => {
@@ -196,6 +217,7 @@ impl ApplicationHandler for App {
                         &self.projection,
                         self.snap,
                         self.fps.round() as u32,
+                        &self.objects,
                     );
                     if let Some(profiler) = &mut self.profiler
                         && let Some(average_fps) = profiler.sample(dt)

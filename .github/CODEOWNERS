@@ -1,0 +1,10 @@
+# Placeholder ownership: replace @adapron with the repository's real team when configured.
+* @adapron
+
+/src/camera.rs @adapron
+/src/projection.rs @adapron
+/src/world.rs @adapron
+/src/gpu.rs @adapron
+/src/main.rs @adapron
+/src/shader.wgsl @adapron
+/tests/ @adapron

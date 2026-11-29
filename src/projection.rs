@@ -374,7 +374,6 @@ mod tests {
             }
         }
     }
-
 }
 
 /// Snapped per-layer offsets used by the shared CPU/GPU origin table.

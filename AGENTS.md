@@ -32,6 +32,7 @@ Keep this GPU-first 2.5D voxel prototype small, deterministic, and testable. Pre
 - Use `cargo fmt`, `cargo test`, and `cargo clippy --all-targets -- -D warnings` before completion.
 - Avoid unsafe code and API or dependency upgrades that are unrelated to the task.
 - Never commit credentials, local editor data, screenshots, or build artifacts.
+- If you find a bug or an inconsistency you were not instructed to fix DO NOT TOUCH IT, rather open an issue with exact description and anything that could be useful to fix it
 
 ## Build environment
 

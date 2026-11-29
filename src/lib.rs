@@ -2,5 +2,6 @@
 //! reference implementation and the demo world definition.
 
 pub mod camera;
+pub mod objects;
 pub mod projection;
 pub mod world;

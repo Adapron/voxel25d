@@ -33,6 +33,7 @@ pub enum Material {
     Dirt = 2,
     Stone = 3,
     Water = 4,
+    Orb = 5,
 }
 
 /// Deterministic display properties of a material.
@@ -45,12 +46,13 @@ pub struct Display {
 }
 
 impl Material {
-    pub const ALL: [Material; 5] = [
+    pub const ALL: [Material; 6] = [
         Material::Air,
         Material::Grass,
         Material::Dirt,
         Material::Stone,
         Material::Water,
+        Material::Orb,
     ];
 
     pub fn id(self) -> u8 {
@@ -77,6 +79,7 @@ impl Material {
                 primary: [0.10, 0.30, 0.85, WATER_ALPHA],
                 secondary: [0.10, 0.30, 0.85, WATER_ALPHA],
             },
+            Material::Orb => solid([0.96, 0.76, 0.28], [0.86, 0.64, 0.20]),
         }
     }
 
@@ -138,7 +141,12 @@ mod tests {
         assert_eq!(alpha, WATER_ALPHA);
         assert!(Material::Water.is_transparent());
 
-        for m in [Material::Grass, Material::Dirt, Material::Stone] {
+        for m in [
+            Material::Grass,
+            Material::Dirt,
+            Material::Stone,
+            Material::Orb,
+        ] {
             assert_eq!(m.display().primary[3], 1.0);
             assert!(!m.is_transparent());
         }

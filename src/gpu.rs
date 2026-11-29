@@ -12,6 +12,7 @@ use glam::Vec2;
 use winit::window::Window;
 
 use voxel25d::camera::Camera;
+use voxel25d::objects::{ObjectType, ObjectWorld};
 use voxel25d::projection::{Projection, gpu_layer_origins};
 use voxel25d::world::{self, CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
 
@@ -20,9 +21,10 @@ use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const FILL_WORKGROUP_SIZE: u32 = 8;
 const SCENE_RESOLUTION_SCALE: f32 = 0.5;
+const INITIAL_OBJECT_CAPACITY: usize = 16;
 
-/// Uniform block. Layout mirrors `Globals` in `shaders/opaque.wgsl` and
-/// `shaders/transparent.wgsl`.
+/// Uniform block. Layout mirrors `Globals` in `shaders/opaque.wgsl`,
+/// `shaders/transparent.wgsl` and `shaders/objects.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Globals {
@@ -45,6 +47,33 @@ struct Globals {
 struct ChunkUniform {
     offset: [f32; 2],
     _padding: [f32; 2],
+}
+
+/// One placed object as uploaded each frame. Layout mirrors `ObjectInstance` in
+/// `shaders/objects.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ObjectInstanceGpu {
+    origin: [f32; 2],
+    base_layer: u32,
+    _padding: u32,
+}
+
+/// Per-object-type constants. Layout mirrors `ObjectType` in
+/// `shaders/objects.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ObjectTypeUniform {
+    object_start: u32,
+    layer_count: u32,
+    size: [u32; 2],
+}
+
+/// One object type's shared GPU data: voxel layers, per-layer bounds and the
+/// bind group that references them. Every instance of the type reuses these.
+struct ObjectTypeGpu {
+    bind_group: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
 }
 
 /// One chunk's GPU resources. The bind group keeps the chunk's texture and
@@ -94,6 +123,12 @@ pub struct Renderer {
     bind_layout: wgpu::BindGroupLayout,
     compute_bind_layout: wgpu::BindGroupLayout,
     compute_pipeline: wgpu::ComputePipeline,
+    object_pipeline: wgpu::RenderPipeline,
+    object_bind_layout: wgpu::BindGroupLayout,
+    object_globals_bind_group: wgpu::BindGroup,
+    object_instances_buffer: wgpu::Buffer,
+    object_instance_capacity: usize,
+    object_types: HashMap<ObjectType, ObjectTypeGpu>,
     palette_buffer: wgpu::Buffer,
     globals_buffer: wgpu::Buffer,
     layer_origins_buffer: wgpu::Buffer,
@@ -259,6 +294,90 @@ impl Renderer {
                     },
                 ],
             });
+        // Object pass group 0: the per-frame data shared by every object.
+        let object_bind_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("object bind layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        // Object pass group 1: one entry per object type, shared by instances.
+        let object_type_bind_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("object type bind layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
         // One shader module per render pass, plus the compute module for chunk
         // generation. WGSL has no `#include`, so each module is self-contained.
         let opaque_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -280,6 +399,10 @@ impl Renderer {
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("blit shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/blit.wgsl").into()),
+        });
+        let object_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("object shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/objects.wgsl").into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pipeline layout"),
@@ -372,6 +495,66 @@ impl Renderer {
             compilation_options: Default::default(),
             cache: None,
         });
+
+        let object_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("object pipeline layout"),
+                bind_group_layouts: &[Some(&object_bind_layout), Some(&object_type_bind_layout)],
+                immediate_size: 0,
+            });
+        let object_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("object pipeline"),
+            layout: Some(&object_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &object_shader,
+                entry_point: Some("vs_objects"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &object_shader,
+                entry_point: Some("fs_objects"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None, // opaque objects only; translucent ones are discarded
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            // Objects are drawn after terrain. `LessEqual` plus the shader's tiny
+            // depth bias lets an object win a same-layer tie against terrain while
+            // still being occluded by any nearer layer.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let object_instances_buffer =
+            create_object_instance_buffer(&device, INITIAL_OBJECT_CAPACITY);
+        let object_globals_bind_group = create_object_globals_bind_group(
+            &device,
+            &object_bind_layout,
+            &globals_buffer,
+            &palette_buffer,
+            &layer_origins_buffer,
+            &object_instances_buffer,
+        );
+        let mut object_types = HashMap::new();
+        for kind in ObjectType::ALL {
+            let resources = create_object_type_gpu(&device, &queue, &object_type_bind_layout, kind);
+            object_types.insert(kind, resources);
+        }
 
         let text_texture = create_text_texture(&device);
         let text_view = text_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -561,6 +744,12 @@ impl Renderer {
             bind_layout,
             compute_bind_layout,
             compute_pipeline,
+            object_pipeline,
+            object_bind_layout,
+            object_globals_bind_group,
+            object_instances_buffer,
+            object_instance_capacity: INITIAL_OBJECT_CAPACITY,
+            object_types,
             palette_buffer,
             globals_buffer,
             layer_origins_buffer,
@@ -699,8 +888,70 @@ impl Renderer {
         self.visible_chunks = 0;
     }
 
+    /// Grows the per-frame object instance buffer and rebuilds the bind group
+    /// that references it. Type textures and bounds are untouched.
+    fn ensure_object_capacity(&mut self, needed: usize) {
+        if needed <= self.object_instance_capacity {
+            return;
+        }
+        let capacity = needed.next_power_of_two().max(INITIAL_OBJECT_CAPACITY);
+        self.object_instances_buffer = create_object_instance_buffer(&self.device, capacity);
+        self.object_instance_capacity = capacity;
+        self.object_globals_bind_group = create_object_globals_bind_group(
+            &self.device,
+            &self.object_bind_layout,
+            &self.globals_buffer,
+            &self.palette_buffer,
+            &self.layer_origins_buffer,
+            &self.object_instances_buffer,
+        );
+    }
+
+    /// Uploads one small record per placed object plus each type's starting
+    /// index. The type's voxel texture is already resident and is not re-sent.
+    fn sync_objects(&mut self, objects: &ObjectWorld) {
+        self.ensure_object_capacity(objects.len());
+
+        let mut instances = Vec::with_capacity(objects.len());
+        for kind in ObjectType::ALL {
+            let start = instances.len() as u32;
+            for object in objects.objects().iter().filter(|o| o.kind == kind) {
+                instances.push(ObjectInstanceGpu {
+                    origin: [object.position.x, object.position.y],
+                    base_layer: object.base_layer(),
+                    _padding: 0,
+                });
+            }
+            let dims = kind.dimensions();
+            let uniform = ObjectTypeUniform {
+                object_start: start,
+                layer_count: kind.layer_count(),
+                size: [dims[0], dims[1]],
+            };
+            if let Some(gpu) = self.object_types.get(&kind) {
+                self.queue
+                    .write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&uniform));
+            }
+        }
+
+        if !instances.is_empty() {
+            self.queue.write_buffer(
+                &self.object_instances_buffer,
+                0,
+                bytemuck::cast_slice(&instances),
+            );
+        }
+    }
+
     /// Renders one frame. Recoverable surface problems are handled internally.
-    pub fn render(&mut self, camera: &Camera, projection: &Projection, snap: bool, fps: u32) {
+    pub fn render(
+        &mut self,
+        camera: &Camera,
+        projection: &Projection,
+        snap: bool,
+        fps: u32,
+        objects: &ObjectWorld,
+    ) {
         let render_start = Instant::now();
         let sync_start = Instant::now();
         self.sync_chunks(camera, projection);
@@ -745,6 +996,7 @@ impl Renderer {
             update_text_texture(&self.queue, &self.text_texture, fps);
             self.last_text_fps = Some(fps);
         }
+        self.sync_objects(objects);
         let upload_us = upload_start.elapsed().as_micros();
 
         let surface_start = Instant::now();
@@ -816,6 +1068,47 @@ impl Renderer {
                     pass.set_bind_group(0, &chunk.bind_group, &[]);
                     pass.draw(0..6, 0..active_layer_count);
                 }
+            }
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("opaque objects"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.scene_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.object_pipeline);
+            pass.set_bind_group(0, &self.object_globals_bind_group, &[]);
+            // One draw per object type; each instance contributes one quad per
+            // local layer, and all instances share the type's texture.
+            for kind in ObjectType::ALL {
+                let count = objects.count_of(kind);
+                if count == 0 {
+                    continue;
+                }
+                let Some(gpu) = self.object_types.get(&kind) else {
+                    continue;
+                };
+                pass.set_bind_group(1, &gpu.bind_group, &[]);
+                let instances = (count as u32) * kind.layer_count();
+                pass.draw(0..6, 0..instances);
             }
         }
         {
@@ -967,6 +1260,158 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
             view_formats: &[],
         })
         .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn create_object_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("object instances"),
+        size: (capacity * std::mem::size_of::<ObjectInstanceGpu>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_object_globals_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    globals: &wgpu::Buffer,
+    palette: &wgpu::Buffer,
+    layer_origins: &wgpu::Buffer,
+    instances: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("object globals bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: palette.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: layer_origins.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: instances.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+/// Builds one object type's GPU resources. The voxel template and per-layer
+/// bounds are computed once on the CPU and uploaded once; every instance of
+/// this type reuses them.
+fn create_object_type_gpu(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    kind: ObjectType,
+) -> ObjectTypeGpu {
+    let template = kind.template();
+    let [width, height, layers] = template.size;
+
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("object type layers"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: layers,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+
+    // Copy rows into 256-byte-aligned staging memory before uploading.
+    const ROW_ALIGN: u32 = 256;
+    let row_bytes = width * 4;
+    let padded_row_bytes = row_bytes.div_ceil(ROW_ALIGN) * ROW_ALIGN;
+    let mut data = vec![0u8; (padded_row_bytes * height * layers) as usize];
+    for layer in 0..layers {
+        for y in 0..height {
+            let src_start = ((layer * height + y) * width) as usize;
+            let src = &template.voxels[src_start..src_start + width as usize];
+            let dst_start = ((layer * height + y) * padded_row_bytes) as usize;
+            data[dst_start..dst_start + row_bytes as usize]
+                .copy_from_slice(bytemuck::cast_slice(src));
+        }
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded_row_bytes),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: layers,
+        },
+    );
+
+    let bounds_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("object layer bounds"),
+        size: (layers as u64) * std::mem::size_of::<[u32; 4]>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&bounds_buffer, 0, bytemuck::cast_slice(&template.bounds));
+
+    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("object type uniform"),
+        size: std::mem::size_of::<ObjectTypeUniform>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let initial = ObjectTypeUniform {
+        object_start: 0,
+        layer_count: layers,
+        size: [width, height],
+    };
+    queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&initial));
+
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("object type bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: bounds_buffer.as_entire_binding(),
+            },
+        ],
+    });
+
+    ObjectTypeGpu {
+        bind_group,
+        uniform,
+    }
 }
 
 /// Creates one chunk's storage texture, fills it on the GPU with the Perlin

@@ -1,17 +1,14 @@
-// Layered 2.5D voxel renderer.
+// Transparent layer render pass.
 //
-// One instanced quad per layer, per chunk. The quad only bounds the layer on
-// screen. Per-voxel work happens in the fragment shader: look up the material,
-// discard Air, otherwise write colour + the layer's depth. The hardware depth
-// test then resolves per-pixel occlusion between layers. There is no voxel
-// geometry.
+// Translucent materials (0 < alpha < 1) are drawn after the opaque pass,
+// farthest (lowest) layer first so alpha "over" blending composites correctly
+// back-to-front. They test against the opaque depth buffer but never write
+// depth, so a translucent voxel can only blend over the opaque surface and can
+// never hide it. Air and opaque materials are discarded here.
 //
-// Opaque materials are drawn front-to-back with depth writes (vs_main/fs_main).
-// Transparent materials (0 < alpha < 1) are drawn afterwards, back-to-front,
-// testing but never writing depth and alpha-blending over the opaque surface
-// (vs_transparent/fs_transparent). Air is discarded by both passes.
-//
-// The projection mirrors src/projection.rs exactly.
+// The projection mirrors src/projection.rs exactly. The Globals/ChunkUniform
+// layouts and the projection/sampling helpers below are duplicated from
+// opaque.wgsl because WGSL has no `#include`.
 
 struct Globals {
     viewport: vec2<f32>,
@@ -99,19 +96,6 @@ fn project_vertex(vi: u32, layer: u32) -> VsOut {
     return out;
 }
 
-// Opaque pass: nearest (highest) layer first, for early depth rejection.
-@vertex
-fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VsOut {
-    return project_vertex(vi, g.layer_count - 1u - inst);
-}
-
-// Transparent pass: farthest (lowest) layer first so alpha "over" blending
-// composites correctly back-to-front.
-@vertex
-fn vs_transparent(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VsOut {
-    return project_vertex(vi, inst);
-}
-
 // The material id and checkerboard parity of the voxel under a pixel.
 struct Voxel {
     material: u32,
@@ -149,13 +133,11 @@ fn voxel_color(v: Voxel) -> vec4<f32> {
     return color;
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let color = voxel_color(sample_voxel(in));
-    if color.a < 1.0 {
-        discard; // Air and transparent materials go through the transparent pass
-    }
-    return vec4<f32>(color.rgb, 1.0);
+// Transparent pass: farthest (lowest) layer first so alpha "over" blending
+// composites correctly back-to-front.
+@vertex
+fn vs_transparent(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VsOut {
+    return project_vertex(vi, inst);
 }
 
 @fragment
@@ -165,46 +147,4 @@ fn fs_transparent(in: VsOut) -> @location(0) vec4<f32> {
         discard; // Air and opaque materials
     }
     return color; // straight alpha; blended by the transparent pipeline
-}
-
-@vertex
-fn vs_overlay(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-    var positions = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 3.0, -1.0),
-        vec2<f32>(-1.0,  3.0),
-    );
-    return vec4<f32>(positions[vi], 0.0, 1.0);
-}
-
-@vertex
-fn vs_text(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-    var positions = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 3.0, -1.0),
-        vec2<f32>(-1.0,  3.0),
-    );
-    return vec4<f32>(positions[vi], 0.0, 1.0);
-}
-
-@group(0) @binding(0) var text_atlas: texture_2d<f32>;
-@group(0) @binding(1) var text_sampler: sampler;
-
-@fragment
-fn fs_text(@builtin(position) in: vec4<f32>) -> @location(0) vec4<f32> {
-    let px = u32(clamp(in.x, 0.0, 1279.0));
-    let py = u32(clamp(in.y, 0.0, 719.0));
-
-    if px >= 6u && px <= 198u && py >= 6u && py <= 38u {
-        var panel = vec4<f32>(0.02, 0.03, 0.06, 0.78);
-        if px >= 14u && px < 198u && py >= 6u && py < 38u {
-            let uv = vec2<f32>(f32(px - 14u) / 184.0, f32(py - 6u) / 32.0);
-            let coverage = textureSample(text_atlas, text_sampler, uv).r;
-            if coverage > 0.05 {
-                panel = vec4<f32>(0.95, 0.98, 1.0, coverage);
-            }
-        }
-        return panel;
-    }
-    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
 }

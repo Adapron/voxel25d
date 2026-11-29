@@ -5,7 +5,7 @@ applyTo: "**/*.wgsl,tests/shader.rs"
 
 # WGSL and Shader Layout Guidelines
 
-- `src/projection.rs` is the CPU source of truth for origins and projection math; mirror formulas exactly in `src/shader.wgsl`.
+- `src/projection.rs` is the CPU source of truth for origins and projection math; mirror formulas exactly in `src/shaders/opaque.wgsl` and `src/shaders/transparent.wgsl`.
 - Keep Rust `repr(C)` uniform layouts aligned with WGSL declaration sizes and binding indices.
 - Preserve nearest-neighbour texel lookup and pixel-centre semantics unless sampling behavior is intentionally changed.
 - Preserve the `Less` depth test for occlusion. Opaque non-Air materials write depth; transparent materials (`0 < alpha < 1`) are drawn in a separate back-to-front pass that tests depth without writing it and alpha-blends over the opaque surface.

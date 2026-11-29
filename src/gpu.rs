@@ -12,7 +12,7 @@ use winit::window::Window;
 
 use voxel25d::camera::Camera;
 use voxel25d::projection::{Projection, gpu_layer_origins};
-use voxel25d::world::{self, CHUNK_SIZE, ChunkGenerator, ChunkPos, WORLD_LAYERS};
+use voxel25d::world::{self, CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 
@@ -23,7 +23,12 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// camera returns.
 const CHUNK_VIEW_RADIUS: i32 = 3;
 
-/// Uniform block. Layout mirrors `Globals` in `shader.wgsl`.
+/// x/y workgroup size of `cs_fill` in `shaders/terrain.wgsl`; must match its
+/// `@workgroup_size` attribute.
+const FILL_WORKGROUP_SIZE: u32 = 8;
+
+/// Uniform block. Layout mirrors `Globals` in `shaders/opaque.wgsl` and
+/// `shaders/transparent.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Globals {
@@ -40,7 +45,7 @@ struct Globals {
 }
 
 /// Per-chunk uniform: the chunk's world-space voxel offset. Layout mirrors
-/// `ChunkUniform` in `shader.wgsl`.
+/// `ChunkUniform` in `shaders/opaque.wgsl` and `shaders/transparent.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ChunkUniform {
@@ -59,6 +64,8 @@ struct ChunkShared<'a> {
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
     bind_layout: &'a wgpu::BindGroupLayout,
+    compute_bind_layout: &'a wgpu::BindGroupLayout,
+    compute_pipeline: &'a wgpu::ComputePipeline,
     globals_buffer: &'a wgpu::Buffer,
     palette_buffer: &'a wgpu::Buffer,
     layer_origins_buffer: &'a wgpu::Buffer,
@@ -74,17 +81,18 @@ pub struct Renderer {
     text_pipeline: wgpu::RenderPipeline,
     text_bind_group: wgpu::BindGroup,
     bind_layout: wgpu::BindGroupLayout,
+    compute_bind_layout: wgpu::BindGroupLayout,
+    compute_pipeline: wgpu::ComputePipeline,
     palette_buffer: wgpu::Buffer,
     globals_buffer: wgpu::Buffer,
     layer_origins_buffer: wgpu::Buffer,
-    generator: ChunkGenerator,
     depth_view: wgpu::TextureView,
     text_texture: wgpu::Texture,
     chunks: HashMap<ChunkPos, ChunkRender>,
 }
 
 impl Renderer {
-    pub async fn new(window: Arc<Window>, generator: ChunkGenerator) -> Result<Self, String> {
+    pub async fn new(window: Arc<Window>) -> Result<Self, String> {
         let size = window.inner_size();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance
@@ -185,9 +193,49 @@ impl Renderer {
                 uniform_entry(5),
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        let compute_bind_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("compute bind layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::R32Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        // One shader module per render pass, plus the compute module for chunk
+        // generation. WGSL has no `#include`, so each module is self-contained.
+        let opaque_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("opaque shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/opaque.wgsl").into()),
+        });
+        let transparent_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("transparent shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/transparent.wgsl").into()),
+        });
+        let text_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("text shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/text.wgsl").into()),
+        });
+        let terrain_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("terrain shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/terrain.wgsl").into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pipeline layout"),
@@ -198,13 +246,13 @@ impl Renderer {
             label: Some("layer pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &opaque_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &opaque_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -233,13 +281,13 @@ impl Renderer {
             label: Some("transparent layer pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &transparent_shader,
                 entry_point: Some("vs_transparent"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &transparent_shader,
                 entry_point: Some("fs_transparent"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -263,6 +311,21 @@ impl Renderer {
             }),
             multisample: Default::default(),
             multiview_mask: None,
+            cache: None,
+        });
+
+        let compute_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("compute pipeline layout"),
+                bind_group_layouts: &[Some(&compute_bind_layout)],
+                immediate_size: 0,
+            });
+        let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fill chunk pipeline"),
+            layout: Some(&compute_pipeline_layout),
+            module: &terrain_shader,
+            entry_point: Some("cs_fill"),
+            compilation_options: Default::default(),
             cache: None,
         });
 
@@ -320,13 +383,13 @@ impl Renderer {
             label: Some("text pipeline"),
             layout: Some(&text_pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &text_shader,
                 entry_point: Some("vs_text"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &text_shader,
                 entry_point: Some("fs_text"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -356,10 +419,11 @@ impl Renderer {
             text_pipeline,
             text_bind_group,
             bind_layout,
+            compute_bind_layout,
+            compute_pipeline,
             palette_buffer,
             globals_buffer,
             layer_origins_buffer,
-            generator,
             depth_view,
             text_texture,
             chunks: HashMap::new(),
@@ -385,6 +449,8 @@ impl Renderer {
             device: &self.device,
             queue: &self.queue,
             bind_layout: &self.bind_layout,
+            compute_bind_layout: &self.compute_bind_layout,
+            compute_pipeline: &self.compute_pipeline,
             globals_buffer: &self.globals_buffer,
             palette_buffer: &self.palette_buffer,
             layer_origins_buffer: &self.layer_origins_buffer,
@@ -410,7 +476,7 @@ impl Renderer {
             for cx in x0..=x1 {
                 let pos = ChunkPos::new(cx, cy);
                 if !self.chunks.contains_key(&pos) {
-                    let chunk = create_chunk(&self.shared(), pos, self.generator);
+                    let chunk = create_chunk(&self.shared(), pos);
                     self.chunks.insert(pos, chunk);
                 }
             }
@@ -580,24 +646,10 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
         .create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-/// Creates one chunk's texture, bounds and offset uniforms, and bind group.
-fn create_chunk(
-    shared: &ChunkShared<'_>,
-    chunk: ChunkPos,
-    generator: ChunkGenerator,
-) -> ChunkRender {
-    let layer_view = create_chunk_texture(shared.device, shared.queue, chunk, generator);
-
-    let layer_bounds = create_chunk_bounds(chunk, generator);
-    let layer_bounds_buffer = shared.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("chunk layer bounds"),
-        size: std::mem::size_of_val(&layer_bounds) as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    shared
-        .queue
-        .write_buffer(&layer_bounds_buffer, 0, bytemuck::bytes_of(&layer_bounds));
+/// Creates one chunk's storage texture, fills it on the GPU with the Perlin
+/// generator, and builds the render bind group.
+fn create_chunk(shared: &ChunkShared<'_>, chunk: ChunkPos) -> ChunkRender {
+    let layer_view = create_chunk_texture(shared.device);
 
     let offset = chunk.world_offset();
     let chunk_offset = ChunkUniform {
@@ -613,6 +665,52 @@ fn create_chunk(
     shared
         .queue
         .write_buffer(&chunk_offset_buffer, 0, bytemuck::bytes_of(&chunk_offset));
+
+    // Fill the material texture with the GPU noise generator.
+    let fill_bind_group = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("chunk fill bind group"),
+        layout: shared.compute_bind_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&layer_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: chunk_offset_buffer.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = shared
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("fill chunk"),
+        });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("fill chunk pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(shared.compute_pipeline);
+        pass.set_bind_group(0, &fill_bind_group, &[]);
+        pass.dispatch_workgroups(
+            CHUNK_SIZE.div_ceil(FILL_WORKGROUP_SIZE),
+            CHUNK_SIZE.div_ceil(FILL_WORKGROUP_SIZE),
+            WORLD_LAYERS,
+        );
+    }
+    shared.queue.submit(Some(encoder.finish()));
+
+    let layer_bounds = create_chunk_bounds();
+    let layer_bounds_buffer = shared.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("chunk layer bounds"),
+        size: std::mem::size_of_val(&layer_bounds) as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    shared
+        .queue
+        .write_buffer(&layer_bounds_buffer, 0, bytemuck::bytes_of(&layer_bounds));
 
     let bind_group = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("chunk bind group"),
@@ -648,58 +746,23 @@ fn create_chunk(
     ChunkRender { bind_group }
 }
 
-/// Creates one chunk's layer texture array (R8Uint material ids) and fills it
-/// from the generator one layer at a time. Only a single-layer scratch buffer
-/// exists on the CPU, and it is dropped before this function returns.
-fn create_chunk_texture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    chunk: ChunkPos,
-    generator: ChunkGenerator,
-) -> wgpu::TextureView {
-    let extent = wgpu::Extent3d {
-        width: CHUNK_SIZE,
-        height: CHUNK_SIZE,
-        depth_or_array_layers: WORLD_LAYERS,
-    };
+/// Creates one chunk's layer texture array (`R32Uint` material ids). The GPU
+/// compute shader fills it; voxel data never touches the CPU.
+fn create_chunk_texture(device: &wgpu::Device) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("voxel chunk layers"),
-        size: extent,
+        size: wgpu::Extent3d {
+            width: CHUNK_SIZE,
+            height: CHUNK_SIZE,
+            depth_or_array_layers: WORLD_LAYERS,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Uint,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        format: wgpu::TextureFormat::R32Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
         view_formats: &[],
     });
-
-    let mut scratch = vec![0u8; (CHUNK_SIZE * CHUNK_SIZE) as usize];
-    for z in 0..WORLD_LAYERS {
-        for y in 0..CHUNK_SIZE {
-            for x in 0..CHUNK_SIZE {
-                scratch[(y * CHUNK_SIZE + x) as usize] = generator(chunk, x, y, z).id();
-            }
-        }
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: 0, y: 0, z },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &scratch,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(CHUNK_SIZE),
-                rows_per_image: Some(CHUNK_SIZE),
-            },
-            wgpu::Extent3d {
-                width: CHUNK_SIZE,
-                height: CHUNK_SIZE,
-                depth_or_array_layers: 1,
-            },
-        );
-    }
     texture.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
@@ -707,29 +770,14 @@ fn create_chunk_texture(
 }
 
 /// Per-layer bounding box of a chunk's non-Air region, in chunk-local voxels.
-fn create_chunk_bounds(
-    chunk: ChunkPos,
-    generator: ChunkGenerator,
-) -> [[u32; 4]; WORLD_LAYERS as usize] {
+///
+/// Terrain is generated on the GPU, so the CPU cannot compute tight bounds.
+/// Layers up to the maximum terrain height are conservatively full-chunk; the
+/// remaining Air layers collapse to a degenerate quad.
+fn create_chunk_bounds() -> [[u32; 4]; WORLD_LAYERS as usize] {
     let mut bounds = [[0u32; 4]; WORLD_LAYERS as usize];
-    for z in 0..WORLD_LAYERS {
-        let mut min_x = CHUNK_SIZE;
-        let mut min_y = CHUNK_SIZE;
-        let mut max_x = 0u32;
-        let mut max_y = 0u32;
-        for y in 0..CHUNK_SIZE {
-            for x in 0..CHUNK_SIZE {
-                if generator(chunk, x, y, z) != world::Material::Air {
-                    min_x = min_x.min(x);
-                    min_y = min_y.min(y);
-                    max_x = max_x.max(x + 1);
-                    max_y = max_y.max(y + 1);
-                }
-            }
-        }
-        if max_x > min_x && max_y > min_y {
-            bounds[z as usize] = [min_x, min_y, max_x - min_x, max_y - min_y];
-        }
+    for z in 0..=MAX_TERRAIN_HEIGHT {
+        bounds[z as usize] = [0, 0, CHUNK_SIZE, CHUNK_SIZE];
     }
     bounds
 }

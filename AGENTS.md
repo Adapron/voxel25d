@@ -19,7 +19,7 @@ Keep this GPU-first 2.5D voxel prototype small, deterministic, and testable. Pre
 
 - CPU projection in `src/projection.rs` and GPU projection in `src/shader.wgsl` must remain identical. Update both and add or update tests for projection, snapping, or depth changes.
 - The palette, material IDs, texture dimensions, layer count, and uniform layouts must agree across Rust and WGSL.
-- Air is material ID 0 and must remain the only transparent/non-drawing material.
+- Air is material ID 0 and must remain the only non-drawing material (alpha 0). A material with `0 < alpha < 1` is transparent and is rendered by the transparent pass; a material with `alpha == 1` is opaque.
 - Never add a CPU copy of the full voxel grid or GPU readback. The demo world remains a pure function and GPU uploads remain scratch-buffer based.
 - Preserve front-to-back drawing and hardware depth occlusion unless the rendering model is deliberately redesigned.
 

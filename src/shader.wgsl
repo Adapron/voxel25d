@@ -1,10 +1,15 @@
 // Layered 2.5D voxel renderer.
 //
-// One instanced quad per layer, drawn front to back. The quad only bounds the
-// layer on screen. Per-voxel work happens in the fragment shader: look up the
-// material, discard Air, otherwise write colour + the layer's depth. The
-// hardware depth test then resolves per-pixel occlusion between layers.
-// There is no voxel geometry.
+// One instanced quad per layer, per chunk. The quad only bounds the layer on
+// screen. Per-voxel work happens in the fragment shader: look up the material,
+// discard Air, otherwise write colour + the layer's depth. The hardware depth
+// test then resolves per-pixel occlusion between layers. There is no voxel
+// geometry.
+//
+// Opaque materials are drawn front-to-back with depth writes (vs_main/fs_main).
+// Transparent materials (0 < alpha < 1) are drawn afterwards, back-to-front,
+// testing but never writing depth and alpha-blending over the opaque surface
+// (vs_transparent/fs_transparent). Air is discarded by both passes.
 //
 // The projection mirrors src/projection.rs exactly.
 
@@ -62,11 +67,9 @@ fn layer_origin(layer: u32) -> vec2<f32> {
     return packed_origin.zw;
 }
 
-@vertex
-fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VsOut {
+// Shared per-layer vertex projection. `layer` is the world layer to project.
+fn project_vertex(vi: u32, layer: u32) -> VsOut {
     var out: VsOut;
-    // Front to back: nearest (highest) layer first, for early depth rejection.
-    let layer = g.layer_count - 1u - inst;
     out.layer = layer;
 
     let d = layer_depth(layer);
@@ -96,8 +99,28 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -
     return out;
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+// Opaque pass: nearest (highest) layer first, for early depth rejection.
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VsOut {
+    return project_vertex(vi, g.layer_count - 1u - inst);
+}
+
+// Transparent pass: farthest (lowest) layer first so alpha "over" blending
+// composites correctly back-to-front.
+@vertex
+fn vs_transparent(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VsOut {
+    return project_vertex(vi, inst);
+}
+
+// The material id and checkerboard parity of the voxel under a pixel.
+struct Voxel {
+    material: u32,
+    checker: bool,
+}
+
+// Samples the chunk texture for the pixel covered by `in`. Discards out-of-bounds
+// pixels (which are outside the chunk's non-Air bounds and should not draw).
+fn sample_voxel(in: VsOut) -> Voxel {
     let d = layer_depth(in.layer);
     let scale = layer_scale(d);
     let origin = layer_origin(in.layer) + chunk.offset * scale;
@@ -110,19 +133,38 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let material = textureLoad(layers, texel, i32(in.layer), 0).r;
-    let primary = palette[material * 2u];
-    if primary.a <= 0.0 {
-        discard; // Air: contributes nothing and writes no depth
-    }
     // Checkerboard uses world texel coordinates so it stays continuous across
     // chunk boundaries.
     let world_texel = texel + vec2<i32>(chunk.offset);
-    let odd = u32((world_texel.x + world_texel.y) & 1) == 1u;
-    var color = primary;
-    if odd {
-        color = palette[material * 2u + 1u];
+    let checker = u32((world_texel.x + world_texel.y) & 1) == 1u;
+    return Voxel(material, checker);
+}
+
+// Resolves the palette colour (with checkerboard) for a sampled voxel.
+fn voxel_color(v: Voxel) -> vec4<f32> {
+    var color = palette[v.material * 2u];
+    if v.checker {
+        color = palette[v.material * 2u + 1u];
+    }
+    return color;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let color = voxel_color(sample_voxel(in));
+    if color.a < 1.0 {
+        discard; // Air and transparent materials go through the transparent pass
     }
     return vec4<f32>(color.rgb, 1.0);
+}
+
+@fragment
+fn fs_transparent(in: VsOut) -> @location(0) vec4<f32> {
+    let color = voxel_color(sample_voxel(in));
+    if color.a <= 0.0 || color.a >= 1.0 {
+        discard; // Air and opaque materials
+    }
+    return color; // straight alpha; blended by the transparent pipeline
 }
 
 @vertex

@@ -13,6 +13,10 @@ pub const WORLD_LAYERS: u32 = 120;
 /// Number of material slots in the GPU palette.
 pub const MATERIAL_SLOTS: usize = 8;
 
+/// Opacity of the water surface. Between 0 (Air) and 1 (opaque), which marks it
+/// as a transparent material rendered in the transparent pass.
+pub const WATER_ALPHA: f32 = 0.6;
+
 /// Material identifiers. These are stored in the GPU layer textures as `u8`.
 ///
 /// They are plain indices: colours live in the palette ([`Material::display`]),
@@ -49,8 +53,9 @@ impl Material {
         self as u8
     }
 
-    /// Display properties. Every non-Air material, Water included, is fully
-    /// opaque (alpha 1), which keeps hardware depth testing valid.
+    /// Display properties. Air has alpha 0 and draws nothing; Water has
+    /// `WATER_ALPHA` (translucent) and is rendered in the transparent pass; every
+    /// other material is fully opaque.
     pub fn display(self) -> Display {
         let solid = |a: [f32; 3], b: [f32; 3]| Display {
             primary: [a[0], a[1], a[2], 1.0],
@@ -64,9 +69,18 @@ impl Material {
             Material::Grass => solid([0.30, 0.65, 0.22], [0.26, 0.58, 0.19]),
             Material::Dirt => solid([0.50, 0.33, 0.18], [0.45, 0.29, 0.15]),
             Material::Stone => solid([0.55, 0.56, 0.60], [0.48, 0.49, 0.53]),
-            // Placeholder: flat, fully opaque blue.
-            Material::Water => solid([0.10, 0.30, 0.85], [0.10, 0.30, 0.85]),
+            Material::Water => Display {
+                primary: [0.10, 0.30, 0.85, WATER_ALPHA],
+                secondary: [0.10, 0.30, 0.85, WATER_ALPHA],
+            },
         }
+    }
+
+    /// Whether this material is translucent (`0 < alpha < 1`) and therefore goes
+    /// through the transparent pass instead of the opaque pass.
+    pub fn is_transparent(self) -> bool {
+        let alpha = self.display().primary[3];
+        alpha > 0.0 && alpha < 1.0
     }
 }
 
@@ -126,6 +140,32 @@ pub fn flat_world(_chunk: ChunkPos, _x: u32, _y: u32, z: u32) -> Material {
     }
 }
 
+/// Layer the demo lake's water surface sits on, one above the grass surface.
+pub const WATER_LAYER: u32 = 4;
+/// World-space centre of the lake (the middle of the starting chunk).
+const LAKE_CENTRE: [i32; 2] = [CHUNK_SIZE as i32 / 2, CHUNK_SIZE as i32 / 2];
+/// Radius (in voxels) of the circular lake.
+const LAKE_RADIUS: i32 = 18;
+
+/// Demo generator: the flat terrain plus a shallow circular lake of translucent
+/// water centred on the world origin, so the transparent pass has something to
+/// render.
+pub fn demo_world(chunk: ChunkPos, x: u32, y: u32, z: u32) -> Material {
+    let base = flat_world(chunk, x, y, z);
+    if base != Material::Air {
+        return base;
+    }
+    if z == WATER_LAYER {
+        let [ox, oy] = chunk.world_offset();
+        let dx = ox + x as i32 - LAKE_CENTRE[0];
+        let dy = oy + y as i32 - LAKE_CENTRE[1];
+        if dx * dx + dy * dy <= LAKE_RADIUS * LAKE_RADIUS {
+            return Material::Water;
+        }
+    }
+    Material::Air
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,12 +193,19 @@ mod tests {
     }
 
     #[test]
-    fn air_is_the_only_transparent_material() {
-        for m in Material::ALL {
-            let alpha = m.display().primary[3];
-            assert_eq!(alpha == 0.0, m == Material::Air, "{m:?}");
+    fn air_draws_nothing_and_water_is_translucent() {
+        assert_eq!(Material::Air.display().primary[3], 0.0);
+        assert!(!Material::Air.is_transparent());
+
+        let alpha = Material::Water.display().primary[3];
+        assert!(alpha > 0.0 && alpha < 1.0, "{alpha}");
+        assert_eq!(alpha, WATER_ALPHA);
+        assert!(Material::Water.is_transparent());
+
+        for m in [Material::Grass, Material::Dirt, Material::Stone] {
+            assert_eq!(m.display().primary[3], 1.0);
+            assert!(!m.is_transparent());
         }
-        assert_eq!(Material::Water.display().primary[3], 1.0);
     }
 
     #[test]
@@ -229,6 +276,50 @@ mod tests {
                     seen[Material::Air.id() as usize],
                     "air missing in {chunk:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn demo_world_matches_flat_world_except_water_layer() {
+        let chunk = ChunkPos::new(0, 0);
+        for z in 0..WORLD_LAYERS {
+            if z == WATER_LAYER {
+                continue;
+            }
+            for y in (0..CHUNK_SIZE).step_by(3) {
+                for x in (0..CHUNK_SIZE).step_by(2) {
+                    assert_eq!(demo_world(chunk, x, y, z), flat_world(chunk, x, y, z));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn demo_world_lake_is_circular_and_centred() {
+        let origin = ChunkPos::new(0, 0);
+        // The lake centre (world 16,16) is water, one layer above the grass.
+        assert_eq!(demo_world(origin, 16, 16, WATER_LAYER), Material::Water);
+        assert_eq!(demo_world(origin, 16, 16, WATER_LAYER - 1), Material::Grass);
+
+        // Near the centre is water; the far corner of the chunk is outside the
+        // radius and stays Air.
+        assert_eq!(demo_world(origin, 8, 16, WATER_LAYER), Material::Water);
+        assert_eq!(demo_world(origin, 0, 0, WATER_LAYER), Material::Air);
+
+        // The lake is localised: far-away chunks have no water.
+        let far = ChunkPos::new(10, 10);
+        assert_eq!(demo_world(far, 16, 16, WATER_LAYER), Material::Air);
+    }
+
+    #[test]
+    fn demo_world_is_deterministic() {
+        let chunk = ChunkPos::new(-3, 7);
+        for z in 0..WORLD_LAYERS {
+            for y in (0..CHUNK_SIZE).step_by(5) {
+                for x in (0..CHUNK_SIZE).step_by(4) {
+                    assert_eq!(demo_world(chunk, x, y, z), demo_world(chunk, x, y, z));
+                }
             }
         }
     }

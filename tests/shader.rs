@@ -17,6 +17,8 @@ fn shader_parses_and_validates() {
         .collect();
     assert!(entry_points.contains(&"vs_main"));
     assert!(entry_points.contains(&"fs_main"));
+    assert!(entry_points.contains(&"vs_transparent"));
+    assert!(entry_points.contains(&"fs_transparent"));
 }
 
 #[test]

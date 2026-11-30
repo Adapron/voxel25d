@@ -8,6 +8,7 @@ pub mod normals;
 pub mod object_defs;
 pub mod objects;
 pub mod projection;
+pub mod shadows;
 pub mod sun;
 pub mod textures;
 pub mod world;

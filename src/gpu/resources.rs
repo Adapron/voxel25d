@@ -1,11 +1,42 @@
 use voxel25d::normals;
 use voxel25d::objects::ObjectType;
+use voxel25d::shadows::{SHADOW_GRID_MAX_DIM, SHADOW_GRID_SECTIONS};
 use voxel25d::textures::TextureSet;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
 
 use super::types::{
-    ChunkUniform, CurveVoxelGpu, VolumeGpu, VolumeShared, VolumeUniform, VoxelInstanceGpu,
+    ChunkUniform, CurveVoxelGpu, ShadowParams, VolumeGpu, VolumeShared, VolumeUniform,
+    VoxelInstanceGpu,
 };
+
+/// Storage for the dense shadow bitmask: two sections (casters and shadow
+/// result) of one maximum-sized grid. The shader only reads the live sub-grid,
+/// so the allocation never has to be resized when the camera moves.
+pub fn shadow_scene_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    let max_bits = SHADOW_GRID_MAX_DIM * SHADOW_GRID_MAX_DIM * WORLD_LAYERS;
+    let words = max_bits.div_ceil(voxel25d::shadows::SHADOW_BITS_PER_WORD);
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("shadow scene"),
+        size: (u64::from(words) * u64::from(SHADOW_GRID_SECTIONS) * 4),
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
+}
+
+pub fn shadow_params_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    params: ShadowParams,
+) -> wgpu::Buffer {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("shadow params"),
+        size: std::mem::size_of::<ShadowParams>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buffer, 0, bytemuck::bytes_of(&params));
+    buffer
+}
 
 /// Uploads the per-material 3D albedo blocks as one stacked `texture_3d`.
 pub fn material_texture(
@@ -86,6 +117,7 @@ pub fn curve_voxel_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffe
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn curve_globals_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -94,6 +126,8 @@ pub fn curve_globals_bind_group(
     origins: &wgpu::Buffer,
     voxels: &wgpu::Buffer,
     material_textures: &wgpu::TextureView,
+    shadow_scene: &wgpu::Buffer,
+    shadow_params: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("curve globals bind group"),
@@ -119,10 +153,19 @@ pub fn curve_globals_bind_group(
                 binding: 4,
                 resource: wgpu::BindingResource::TextureView(material_textures),
             },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: shadow_scene.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: shadow_params.as_entire_binding(),
+            },
         ],
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn voxel_globals_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -131,6 +174,8 @@ pub fn voxel_globals_bind_group(
     origins: &wgpu::Buffer,
     instances: &wgpu::Buffer,
     material_textures: &wgpu::TextureView,
+    shadow_scene: &wgpu::Buffer,
+    shadow_params: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("voxel globals bind group"),
@@ -155,6 +200,82 @@ pub fn voxel_globals_bind_group(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: wgpu::BindingResource::TextureView(material_textures),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: shadow_scene.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: shadow_params.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+/// Group 0 of every shadow compute entry point.
+pub fn shadow_compute_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    scene: &wgpu::Buffer,
+    params: &wgpu::Buffer,
+    curve_voxels: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("shadow compute bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: scene.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: curve_voxels.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+/// Group 1 of the object scatter entry point: the shared instance array.
+pub fn shadow_instances_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    instances: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("shadow instances bind group"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: instances.as_entire_binding(),
+        }],
+    })
+}
+
+/// Group 2 of the object scatter entry point: one object type's voxel texture
+/// and volume uniform.
+pub fn shadow_object_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    layers: &wgpu::TextureView,
+    uniform: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("shadow object bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(layers),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: uniform.as_entire_binding(),
             },
         ],
     })
@@ -197,6 +318,7 @@ pub fn object_volume(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     layout: &wgpu::BindGroupLayout,
+    shadow_layout: &wgpu::BindGroupLayout,
     kind: ObjectType,
 ) -> VolumeGpu {
     let template = kind.template();
@@ -272,8 +394,15 @@ pub fn object_volume(
     });
     queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&info));
     let bind_group = volume_bind_group(device, layout, &view, &uniform, &bounds, &normal_view);
+    let shadow_bind_group = Some(shadow_object_bind_group(
+        device,
+        shadow_layout,
+        &view,
+        &uniform,
+    ));
     VolumeGpu {
         bind_group,
+        shadow_bind_group,
         uniform,
         info,
         instances: 0,
@@ -377,6 +506,7 @@ pub fn chunk_volume(shared: &VolumeShared<'_>, chunk: ChunkPos) -> VolumeGpu {
     );
     VolumeGpu {
         bind_group,
+        shadow_bind_group: None,
         uniform,
         info,
         instances: 1,

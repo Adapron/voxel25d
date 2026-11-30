@@ -46,6 +46,15 @@ struct Globals {
     _pad1: f32,
 };
 
+// Mirrors `ShadowParams` in src/gpu/types.rs. The grid maps a world voxel to a
+// bit in the shared per-voxel shadow mask.
+struct ShadowParams {
+    origin: vec2<i32>,
+    size: vec2<u32>,
+    sun_direction: vec3<f32>,
+    _padding: f32,
+};
+
 // One drawn instance of a volume: a chunk (snapped to its world offset) or a
 // placed object. Layout mirrors `VoxelInstanceGpu` in src/gpu/types.rs.
 struct VoxelInstance {
@@ -75,6 +84,9 @@ struct VolumeInfo {
 @group(0) @binding(3) var<storage, read> instances: array<VoxelInstance>;
 // One cubic albedo block per material, stacked along the depth axis.
 @group(0) @binding(4) var material_textures: texture_3d<f32>;
+// Per-voxel hard shadow mask, computed once per visible voxel by shadows.wgsl.
+@group(0) @binding(5) var<storage, read> shadow_scene: array<u32>;
+@group(0) @binding(6) var<uniform> shadow_params: ShadowParams;
 
 // Group 1 is the volume currently being drawn: its material layers, uniform,
 // per-layer bounds and surface normals.
@@ -133,15 +145,37 @@ fn material_color(material: u32, world: vec3<i32>) -> vec4<f32> {
     return vec4<f32>(textureLoad(material_textures, coord, 0).rgb, palette[material].a);
 }
 
+// Whether the per-voxel shadow pass left this world voxel unlit. The mask is
+// indexed by world voxel, so every pixel covering the voxel reuses one bit.
+// Voxels outside the grid are treated as lit.
+fn shadowed(world: vec3<i32>) -> bool {
+    if world.z < 0 || world.z >= i32(WORLD_LAYERS) {
+        return false;
+    }
+    let lx = world.x - shadow_params.origin.x;
+    let ly = world.y - shadow_params.origin.y;
+    if lx < 0 || ly < 0 || u32(lx) >= shadow_params.size.x || u32(ly) >= shadow_params.size.y {
+        return false;
+    }
+    let bits = shadow_params.size.x * shadow_params.size.y * WORLD_LAYERS;
+    let section_words = (bits + 31u) / 32u;
+    let index = (u32(world.z) * shadow_params.size.y + u32(ly)) * shadow_params.size.x
+        + u32(lx);
+    // The bit is set when the voxel can see the sun.
+    let word = shadow_scene[section_words + index / 32u];
+    return (word & (1u << (index % 32u))) == 0u;
+}
+
 // Directional shading from the voxel normal. The normal overlay replaces the
 // shaded albedo with the classic RGB normal encoding so the whole field can be
-// inspected.
-fn shade(normal: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
+// inspected. A hard shadow removes the sun term but keeps ambient light.
+fn shade(normal: vec3<f32>, albedo: vec3<f32>, world: vec3<i32>) -> vec3<f32> {
     if g.show_normals != 0u {
         return normal * 0.5 + vec3<f32>(0.5);
     }
     let diffuse = max(dot(normal, g.sun_direction), 0.0);
-    return albedo * (AMBIENT + (1.0 - AMBIENT) * diffuse);
+    let sun_visibility = select(1.0, 0.0, shadowed(world));
+    return albedo * (AMBIENT + (1.0 - AMBIENT) * diffuse * sun_visibility);
 }
 
 // Opaque pass: nearest (highest) local layer first, for early depth rejection.
@@ -206,5 +240,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // World texel coordinates keep the texture continuous across volumes.
     let world_xy = vec2<i32>(round(in.origin)) + local;
     let world = vec3<i32>(world_xy.x, world_xy.y, i32(in.layer));
-    return vec4<f32>(shade(normal, material_color(material, world).rgb), 1.0);
+    return vec4<f32>(shade(normal, material_color(material, world).rgb, world), 1.0);
 }

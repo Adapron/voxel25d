@@ -286,3 +286,107 @@ fn chunk_intersects_viewport(
     }
     false
 }
+
+/// Compute state for the per-voxel shadow passes. `bind_group` is group 0
+/// (scene bitmask, grid parameters, curve voxels) shared by every entry point.
+pub struct ShadowPassContext<'a> {
+    pub bind_group: &'a wgpu::BindGroup,
+    /// Words per bitmask section (casters or shadow result).
+    pub words_per_section: u32,
+    pub curve_voxel_count: usize,
+    pub object_types: &'a HashMap<ObjectType, VolumeGpu>,
+    /// Group 1 of the object scatter entry point.
+    pub instances_bind_group: &'a wgpu::BindGroup,
+    /// Grid extent in columns, for the terrain build dispatch.
+    pub size: [u32; 2],
+}
+
+/// Clears the caster and shadow bitmask sections. Runs before any scattering so
+/// a scatter cannot race the clear.
+pub fn shadow_clear(
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::ComputePipeline,
+    ctx: &ShadowPassContext,
+) {
+    let words = ctx.words_per_section * 2;
+    let groups = words.div_ceil(64);
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("shadow clear"),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, ctx.bind_group, &[]);
+    pass.dispatch_workgroups(groups, 1, 1);
+}
+
+/// Clears only the shadow-result section before re-tracing rays for a new sun
+/// direction. The caster bitmask is left intact.
+pub fn shadow_clear_result(
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::ComputePipeline,
+    bind_group: &wgpu::BindGroup,
+    words_per_section: u32,
+) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("shadow clear result"),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bind_group, &[]);
+    pass.dispatch_workgroups(words_per_section.div_ceil(64), 1, 1);
+}
+
+/// Fills the caster section with analytic terrain and scatters opaque curve and
+/// object voxels. All three are independent atomic-OR writes, so they share one
+/// pass; the following ray pass sees the complete scene.
+pub fn shadow_build_scene(
+    encoder: &mut wgpu::CommandEncoder,
+    terrain_pipeline: &wgpu::ComputePipeline,
+    curve_pipeline: &wgpu::ComputePipeline,
+    object_pipeline: &wgpu::ComputePipeline,
+    ctx: &ShadowPassContext,
+) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("shadow build scene"),
+        timestamp_writes: None,
+    });
+    pass.set_bind_group(0, ctx.bind_group, &[]);
+    pass.set_pipeline(terrain_pipeline);
+    pass.dispatch_workgroups(ctx.size[0].div_ceil(8), ctx.size[1].div_ceil(8), 1);
+    if ctx.curve_voxel_count > 0 {
+        pass.set_pipeline(curve_pipeline);
+        let groups = (ctx.curve_voxel_count as u32).div_ceil(64);
+        pass.dispatch_workgroups(groups, 1, 1);
+    }
+    pass.set_pipeline(object_pipeline);
+    pass.set_bind_group(1, ctx.instances_bind_group, &[]);
+    for volume in ctx.object_types.values() {
+        let Some(bind_group) = &volume.shadow_bind_group else {
+            continue;
+        };
+        if volume.instances == 0 {
+            continue;
+        }
+        let columns = volume.info.size[0] * volume.info.size[1];
+        let voxels = columns * volume.info.layer_count;
+        let groups = voxels.div_ceil(64);
+        pass.set_bind_group(2, bind_group, &[]);
+        pass.dispatch_workgroups(groups, volume.instances, 1);
+    }
+}
+
+/// Casts one sun ray per grid column after the caster section is complete.
+pub fn shadow_rays(
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::ComputePipeline,
+    bind_group: &wgpu::BindGroup,
+    size: [u32; 2],
+) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("shadow rays"),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bind_group, &[]);
+    pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+}

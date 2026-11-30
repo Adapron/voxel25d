@@ -146,3 +146,81 @@ fn terrain_generator_writes_normals() {
     );
     assert!(source.contains(&expected));
 }
+
+#[test]
+fn shadow_pass_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/shadows.wgsl"));
+    assert!(entry_points.contains(&"cs_clear_scene".to_string()));
+    assert!(entry_points.contains(&"cs_clear_shadow".to_string()));
+    assert!(entry_points.contains(&"cs_build_terrain".to_string()));
+    assert!(entry_points.contains(&"cs_scatter_curves".to_string()));
+    assert!(entry_points.contains(&"cs_shadow".to_string()));
+}
+
+#[test]
+fn shadow_object_scatter_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/shadows_objects.wgsl"));
+    assert!(entry_points.contains(&"cs_scatter_objects".to_string()));
+}
+
+#[test]
+fn shadow_shaders_agree_with_rust_constants() {
+    let expected_layers = format!(
+        "const WORLD_LAYERS: u32 = {}u;",
+        voxel25d::world::WORLD_LAYERS
+    );
+    assert!(include_str!("../src/shaders/shadows.wgsl").contains(&expected_layers));
+    assert!(include_str!("../src/shaders/shadows_objects.wgsl").contains(&expected_layers));
+
+    let source = include_str!("../src/shaders/shadows.wgsl");
+    assert!(source.contains(&format!(
+        "const MAX_HEIGHT: f32 = {:.1};",
+        voxel25d::world::MAX_TERRAIN_HEIGHT as f32
+    )));
+    assert!(source.contains(&format!(
+        "const GENERATED_LAYERS: u32 = {}u;",
+        voxel25d::world::MAX_TERRAIN_HEIGHT + 1
+    )));
+    assert!(source.contains(&format!(
+        "const BITS_PER_WORD: u32 = {}u;",
+        voxel25d::shadows::SHADOW_BITS_PER_WORD
+    )));
+    // Both terrain shaders define the water level as `MAX_HEIGHT / 3`.
+    assert!(source.contains("const WATER_LEVEL: f32 = MAX_HEIGHT / 3.0;"));
+    assert!(source.contains(&format!(
+        "const MAX_DISTANCE: f32 = {:.1};",
+        voxel25d::shadows::SHADOW_MAX_DISTANCE
+    )));
+}
+
+#[test]
+fn render_passes_sample_the_per_voxel_shadow_mask() {
+    // The mask is computed once per visible voxel, so both opaque passes have to
+    // sample the same one-per-voxel result rather than tracing per fragment.
+    for source in [
+        include_str!("../src/shaders/opaque.wgsl"),
+        include_str!("../src/shaders/curves.wgsl"),
+    ] {
+        assert!(source.contains("var<storage, read> shadow_scene: array<u32>;"));
+        assert!(source.contains("var<uniform> shadow_params: ShadowParams;"));
+        assert!(source.contains("fn shadowed(world: vec3<i32>) -> bool"));
+        assert!(
+            source.contains("fn shade(normal: vec3<f32>, albedo: vec3<f32>, world: vec3<i32>)")
+        );
+    }
+}
+
+#[test]
+fn shadow_rays_are_traced_against_terrain_and_object_bits() {
+    let source = include_str!("../src/shaders/shadows.wgsl");
+    // DDA step and both caster sources must be present.
+    assert!(source.contains("fn sun_blocked(start: vec3<f32>) -> bool"));
+    assert!(source.contains("fn terrain_occludes("));
+    assert!(source.contains("caster_bit("));
+    // Terrain constants must match the generator.
+    let terrain = include_str!("../src/shaders/terrain.wgsl");
+    assert!(terrain.contains("const MAX_HEIGHT: f32 = 60.0;"));
+    assert!(source.contains("const MAX_HEIGHT: f32 = 60.0;"));
+    assert!(terrain.contains("const NOISE_FREQUENCY: f32 = 0.025;"));
+    assert!(source.contains("const NOISE_FREQUENCY: f32 = 0.025;"));
+}

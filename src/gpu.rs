@@ -14,6 +14,7 @@ use voxel25d::camera::Camera;
 use voxel25d::curves::CurveWorld;
 use voxel25d::objects::{ObjectType, ObjectWorld};
 use voxel25d::projection::{Projection, gpu_layer_origins};
+use voxel25d::shadows::ShadowGrid;
 use voxel25d::textures;
 use voxel25d::world::{self, CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
 
@@ -52,6 +53,42 @@ fn unit_or_up(direction: Vec3) -> [f32; 3] {
     [0.0, 0.0, 1.0]
 }
 
+/// Accumulates the world-space AABB of everything the shadow grid must cover.
+#[derive(Default)]
+struct SceneBounds {
+    min: [i32; 2],
+    max: [i32; 2],
+    any: bool,
+}
+
+impl SceneBounds {
+    fn include(&mut self, min_x: i32, min_y: i32, max_x: i32, max_y: i32) {
+        if !self.any {
+            self.min = [min_x, min_y];
+            self.max = [max_x, max_y];
+            self.any = true;
+            return;
+        }
+        self.min[0] = self.min[0].min(min_x);
+        self.min[1] = self.min[1].min(min_y);
+        self.max[0] = self.max[0].max(max_x);
+        self.max[1] = self.max[1].max(max_y);
+    }
+}
+
+/// Hull of the rasterised curve voxels, `[min_x, min_y, max_x + 1, max_y + 1]`.
+fn curve_voxel_bounds(voxels: &[voxel25d::curves::CurveVoxel]) -> Option<[i32; 4]> {
+    let first = voxels.first()?;
+    let mut bounds = [first.x, first.y, first.x + 1, first.y + 1];
+    for voxel in &voxels[1..] {
+        bounds[0] = bounds[0].min(voxel.x);
+        bounds[1] = bounds[1].min(voxel.y);
+        bounds[2] = bounds[2].max(voxel.x + 1);
+        bounds[3] = bounds[3].max(voxel.y + 1);
+    }
+    Some(bounds)
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -79,6 +116,26 @@ pub struct Renderer {
     curve_voxel_capacity: usize,
     curve_voxel_count: usize,
     curve_revision: u64,
+    // World-space AABB of the rasterised curve voxels, or `None` when empty.
+    curve_bounds: Option<[i32; 4]>,
+    // Per-voxel hard shadows: one DDA ray per vertical opaque run, cached until
+    // the scene, grid bounds or sun direction change.
+    shadow_bind_layout: wgpu::BindGroupLayout,
+    shadow_instances_layout: wgpu::BindGroupLayout,
+    shadow_clear_pipeline: wgpu::ComputePipeline,
+    shadow_build_terrain_pipeline: wgpu::ComputePipeline,
+    shadow_clear_result_pipeline: wgpu::ComputePipeline,
+    shadow_scatter_curves_pipeline: wgpu::ComputePipeline,
+    shadow_scatter_objects_pipeline: wgpu::ComputePipeline,
+    shadow_rays_pipeline: wgpu::ComputePipeline,
+    shadow_scene_buffer: wgpu::Buffer,
+    shadow_params_buffer: wgpu::Buffer,
+    shadow_compute_bind_group: wgpu::BindGroup,
+    shadow_instances_bind_group: wgpu::BindGroup,
+    shadow_grid: Option<ShadowGrid>,
+    shadow_scene_revision: Option<(u64, u64)>,
+    shadow_sun: [f32; 3],
+    shadow_params: ShadowParams,
     palette_buffer: wgpu::Buffer,
     // Owns the texture that `material_texture_view` views.
     _material_texture: wgpu::Texture,
@@ -281,6 +338,26 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         // Voxel pass group 1: one entry per volume (chunk or object type).
@@ -385,6 +462,26 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         // One shader module per render pass, plus the compute module for chunk
@@ -413,6 +510,165 @@ impl Renderer {
             label: Some("curve shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/curves.wgsl").into()),
         });
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shadow shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/shadows.wgsl").into()),
+        });
+        let shadow_objects_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shadow objects shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/shadows_objects.wgsl").into()),
+        });
+
+        // Group 0 of every shadow compute entry point: the scene bitmask, its
+        // grid parameters and the rasterised curve voxels.
+        let shadow_bind_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("shadow bind layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        // Group 1 of the object scatter entry point: the shared instance array.
+        let shadow_instances_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("shadow instances layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        // Group 2 of the object scatter entry point: one object type's volume.
+        let shadow_object_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("shadow object layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let shadow_only_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow only pipeline layout"),
+            bind_group_layouts: &[Some(&shadow_bind_layout)],
+            immediate_size: 0,
+        });
+        let shadow_clear_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("shadow clear pipeline"),
+                layout: Some(&shadow_only_layout),
+                module: &shadow_shader,
+                entry_point: Some("cs_clear_scene"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let shadow_clear_result_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("shadow clear result pipeline"),
+                layout: Some(&shadow_only_layout),
+                module: &shadow_shader,
+                entry_point: Some("cs_clear_shadow"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let shadow_build_terrain_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("shadow build terrain pipeline"),
+                layout: Some(&shadow_only_layout),
+                module: &shadow_shader,
+                entry_point: Some("cs_build_terrain"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let shadow_scatter_curves_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("shadow scatter curves pipeline"),
+                layout: Some(&shadow_only_layout),
+                module: &shadow_shader,
+                entry_point: Some("cs_scatter_curves"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let shadow_rays_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("shadow rays pipeline"),
+                layout: Some(&shadow_only_layout),
+                module: &shadow_shader,
+                entry_point: Some("cs_shadow"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let shadow_objects_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("shadow objects pipeline layout"),
+                bind_group_layouts: &[
+                    Some(&shadow_bind_layout),
+                    Some(&shadow_instances_layout),
+                    Some(&shadow_object_layout),
+                ],
+                immediate_size: 0,
+            });
+        let shadow_scatter_objects_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("shadow scatter objects pipeline"),
+                layout: Some(&shadow_objects_layout),
+                module: &shadow_objects_shader,
+                entry_point: Some("cs_scatter_objects"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+
         // Both the opaque and transparent voxel pipelines share one layout:
         // group 0 is per-frame data, group 1 is the volume being drawn.
         let voxel_pipeline_layout =
@@ -514,6 +770,20 @@ impl Renderer {
 
         let voxel_instances_buffer =
             resources::voxel_instance_buffer(&device, INITIAL_INSTANCE_CAPACITY);
+        let initial_shadow_params = ShadowParams {
+            origin: [0, 0],
+            size: [0, 0],
+            sun_direction: [0.0, 0.0, 1.0],
+            _padding: 0.0,
+        };
+        let shadow_scene_buffer = resources::shadow_scene_buffer(&device);
+        let shadow_params_buffer =
+            resources::shadow_params_buffer(&device, &queue, initial_shadow_params);
+        let shadow_instances_bind_group = resources::shadow_instances_bind_group(
+            &device,
+            &shadow_instances_layout,
+            &voxel_instances_buffer,
+        );
         let voxel_globals_bind_group = resources::voxel_globals_bind_group(
             &device,
             &voxel_bind_layout,
@@ -522,10 +792,18 @@ impl Renderer {
             &layer_origins_buffer,
             &voxel_instances_buffer,
             &material_texture_view,
+            &shadow_scene_buffer,
+            &shadow_params_buffer,
         );
         let mut object_types = HashMap::new();
         for kind in ObjectType::all() {
-            let resources = resources::object_volume(&device, &queue, &volume_bind_layout, kind);
+            let resources = resources::object_volume(
+                &device,
+                &queue,
+                &volume_bind_layout,
+                &shadow_object_layout,
+                kind,
+            );
             object_types.insert(kind, resources);
         }
 
@@ -582,6 +860,15 @@ impl Renderer {
             &layer_origins_buffer,
             &curve_voxels_buffer,
             &material_texture_view,
+            &shadow_scene_buffer,
+            &shadow_params_buffer,
+        );
+        let shadow_compute_bind_group = resources::shadow_compute_bind_group(
+            &device,
+            &shadow_bind_layout,
+            &shadow_scene_buffer,
+            &shadow_params_buffer,
+            &curve_voxels_buffer,
         );
 
         let text_texture = text::create_texture(&device);
@@ -784,6 +1071,23 @@ impl Renderer {
             curve_voxel_capacity: INITIAL_CURVE_VOXEL_CAPACITY,
             curve_voxel_count: 0,
             curve_revision: u64::MAX,
+            curve_bounds: None,
+            shadow_bind_layout,
+            shadow_instances_layout,
+            shadow_clear_pipeline,
+            shadow_build_terrain_pipeline,
+            shadow_clear_result_pipeline,
+            shadow_scatter_curves_pipeline,
+            shadow_scatter_objects_pipeline,
+            shadow_rays_pipeline,
+            shadow_scene_buffer,
+            shadow_params_buffer,
+            shadow_compute_bind_group,
+            shadow_instances_bind_group,
+            shadow_grid: None,
+            shadow_scene_revision: None,
+            shadow_sun: [0.0, 0.0, 1.0],
+            shadow_params: initial_shadow_params,
             palette_buffer,
             _material_texture: material_texture,
             material_texture_view,
@@ -945,6 +1249,13 @@ impl Renderer {
             &self.layer_origins_buffer,
             &self.voxel_instances_buffer,
             &self.material_texture_view,
+            &self.shadow_scene_buffer,
+            &self.shadow_params_buffer,
+        );
+        self.shadow_instances_bind_group = resources::shadow_instances_bind_group(
+            &self.device,
+            &self.shadow_instances_layout,
+            &self.voxel_instances_buffer,
         );
     }
 
@@ -1023,6 +1334,15 @@ impl Renderer {
             &self.layer_origins_buffer,
             &self.curve_voxels_buffer,
             &self.material_texture_view,
+            &self.shadow_scene_buffer,
+            &self.shadow_params_buffer,
+        );
+        self.shadow_compute_bind_group = resources::shadow_compute_bind_group(
+            &self.device,
+            &self.shadow_bind_layout,
+            &self.shadow_scene_buffer,
+            &self.shadow_params_buffer,
+            &self.curve_voxels_buffer,
         );
     }
 
@@ -1036,6 +1356,7 @@ impl Renderer {
         self.curve_revision = revision;
         let voxels = curves.voxels();
         self.curve_voxel_count = voxels.len();
+        self.curve_bounds = curve_voxel_bounds(voxels);
         if voxels.is_empty() {
             return;
         }
@@ -1053,6 +1374,120 @@ impl Renderer {
             .collect();
         self.queue
             .write_buffer(&self.curve_voxels_buffer, 0, bytemuck::cast_slice(&gpu));
+    }
+
+    /// World-aligned grid covering every loaded terrain chunk, placed object and
+    /// rasterised curve voxel. Terrain casters are analytic, but the grid still
+    /// has to contain every rendered column so the shadow result can be looked
+    /// up from the fragment shaders.
+    fn shadow_grid_geometry(&self, objects: &ObjectWorld) -> Option<ShadowGrid> {
+        let mut bounds = SceneBounds::default();
+        let chunk = CHUNK_SIZE as i32;
+        for pos in &self.chunk_order {
+            let offset = pos.world_offset();
+            bounds.include(offset[0], offset[1], offset[0] + chunk, offset[1] + chunk);
+        }
+        for object in objects.objects() {
+            let [width, height, _] = object.kind.dimensions();
+            let x = object.position.x.round() as i32;
+            let y = object.position.y.round() as i32;
+            bounds.include(x, y, x + width as i32, y + height as i32);
+        }
+        if let Some([min_x, min_y, max_x, max_y]) = self.curve_bounds {
+            bounds.include(min_x, min_y, max_x, max_y);
+        }
+        if !bounds.any {
+            return None;
+        }
+        ShadowGrid::covering(bounds.min, bounds.max)
+    }
+
+    /// Recomputes the per-visible-voxel shadow mask when the scene, grid bounds
+    /// or sun direction changed. Clears and scatters casters only when the
+    /// geometry changed; a pure sun rotation just re-traces the rays.
+    fn sync_shadow(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        objects: &ObjectWorld,
+        sun_direction: Vec3,
+    ) {
+        let grid = self.shadow_grid_geometry(objects);
+        let sun = unit_or_up(sun_direction);
+        let scene_revision = (objects.revision(), self.curve_revision);
+
+        let scene_changed =
+            grid != self.shadow_grid || Some(scene_revision) != self.shadow_scene_revision;
+        let sun_changed = sun != self.shadow_sun;
+
+        let params = match grid {
+            Some(grid) => {
+                let origin = grid.origin();
+                let size = grid.size();
+                ShadowParams {
+                    origin,
+                    size,
+                    sun_direction: sun,
+                    _padding: 0.0,
+                }
+            }
+            None => ShadowParams {
+                origin: [0, 0],
+                size: [0, 0],
+                sun_direction: sun,
+                _padding: 0.0,
+            },
+        };
+        if params != self.shadow_params {
+            self.queue
+                .write_buffer(&self.shadow_params_buffer, 0, bytemuck::bytes_of(&params));
+            self.shadow_params = params;
+        }
+
+        if !scene_changed && !sun_changed {
+            return;
+        }
+        let Some(grid) = grid else {
+            self.shadow_grid = None;
+            self.shadow_scene_revision = Some(scene_revision);
+            self.shadow_sun = sun;
+            return;
+        };
+
+        if scene_changed {
+            let ctx = passes::ShadowPassContext {
+                bind_group: &self.shadow_compute_bind_group,
+                words_per_section: grid.words_per_section(),
+                curve_voxel_count: self.curve_voxel_count,
+                object_types: &self.object_types,
+                instances_bind_group: &self.shadow_instances_bind_group,
+                size: grid.size(),
+            };
+            passes::shadow_clear(encoder, &self.shadow_clear_pipeline, &ctx);
+            passes::shadow_build_scene(
+                encoder,
+                &self.shadow_build_terrain_pipeline,
+                &self.shadow_scatter_curves_pipeline,
+                &self.shadow_scatter_objects_pipeline,
+                &ctx,
+            );
+        } else {
+            passes::shadow_clear_result(
+                encoder,
+                &self.shadow_clear_result_pipeline,
+                &self.shadow_compute_bind_group,
+                grid.words_per_section(),
+            );
+        }
+        passes::shadow_rays(
+            encoder,
+            &self.shadow_rays_pipeline,
+            &self.shadow_compute_bind_group,
+            grid.size(),
+        );
+
+        self.shadow_grid = Some(grid);
+        self.shadow_scene_revision = Some(scene_revision);
+        self.shadow_sun = sun;
     }
 
     /// Renders one frame. Recoverable surface problems are handled internally.
@@ -1148,6 +1583,11 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
+
+        // Resolve per-visible-voxel shadows before any render pass. The compute
+        // work is skipped when neither the scene, the grid bounds nor the sun
+        // changed, so a static frame reuses the previous mask.
+        self.sync_shadow(&mut encoder, objects, sun_direction);
 
         let curve_count = self.curve_voxel_count;
         let (visible_chunks, opaque_draw_calls, opaque_instances);

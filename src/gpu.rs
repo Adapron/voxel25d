@@ -1193,7 +1193,7 @@ impl Renderer {
 
     /// Loads the chunk square around the camera and frees chunks that left it.
     /// Freed chunks are simply dropped; the generator can regenerate them later.
-    fn sync_chunks(&mut self, camera: &Camera, projection: &Projection) {
+    fn sync_chunks(&mut self, camera: &Camera, projection: &Projection, encoder: &mut wgpu::CommandEncoder) {
         let viewport = self.viewport();
         let scale = projection
             .layer_scale(MAX_TERRAIN_HEIGHT as f32, camera.zoom())
@@ -1215,14 +1215,13 @@ impl Renderer {
         self.chunks
             .retain(|pos, _| pos.x >= x0 && pos.x <= x1 && pos.y >= y0 && pos.y <= y1);
 
-        for cy in y0..=y1 {
-            for cx in x0..=x1 {
-                let pos = ChunkPos::new(cx, cy);
-                if !self.chunks.contains_key(&pos) {
-                    let chunk = resources::chunk_volume(&self.shared(), pos);
-                    self.chunks.insert(pos, chunk);
-                }
-            }
+        let missing = missing_chunk_positions(&self.chunks, centre, x0, x1, y0, y1);
+        for pos in missing
+            .into_iter()
+            .take(CHUNK_GENERATIONS_PER_FRAME)
+        {
+            let chunk = resources::chunk_volume(&self.shared(), pos, encoder);
+            self.chunks.insert(pos, chunk);
         }
 
         // Keep a deterministic order so chunk instance indices (and therefore
@@ -1505,7 +1504,12 @@ impl Renderer {
     ) {
         let render_start = Instant::now();
         let sync_start = Instant::now();
-        self.sync_chunks(camera, projection);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("frame"),
+            });
+        self.sync_chunks(camera, projection, &mut encoder);
         let sync_us = sync_start.elapsed().as_micros();
 
         let upload_start = Instant::now();
@@ -1578,11 +1582,7 @@ impl Renderer {
         self.profile.transparent_instances = 0;
         self.profile.curve_draw_calls = 0;
         self.profile.curve_instances = 0;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("frame"),
-            });
+        
 
         // Resolve per-visible-voxel shadows before any render pass. The compute
         // work is skipped when neither the scene, the grid bounds nor the sun
@@ -1662,5 +1662,50 @@ impl Renderer {
         self.profile.submit_us = submit_us;
         self.profile.present_us = present_us;
         self.profile.present_mode = self.present_mode_name;
+    }
+}
+
+const CHUNK_GENERATIONS_PER_FRAME: usize = 1;
+
+fn missing_chunk_positions(
+    chunks: &HashMap<ChunkPos, VolumeGpu>,
+    centre: ChunkPos,
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+) -> Vec<ChunkPos> {
+    let mut missing = Vec::new();
+    for cy in y0..=y1 {
+        for cx in x0..=x1 {
+            let pos = ChunkPos::new(cx, cy);
+            if !chunks.contains_key(&pos) {
+                missing.push(pos);
+            }
+        }
+    }
+    missing.sort_unstable_by_key(|pos| {
+        let dx = i64::from(pos.x - centre.x);
+        let dy = i64::from(pos.y - centre.y);
+        (dx * dx + dy * dy, pos.y, pos.x)
+    });
+    missing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_chunks_are_nearest_first_and_deterministic() {
+        let centre = ChunkPos::new(0, 0);
+        let chunks = HashMap::<ChunkPos, VolumeGpu>::new();
+
+        let missing = missing_chunk_positions(&chunks, centre, -1, 1, -1, 1);
+
+        assert_eq!(missing[0], ChunkPos::new(0, 0));
+        assert_eq!(missing[1].x.abs().max(missing[1].y.abs()), 1);
+        assert_eq!(CHUNK_GENERATIONS_PER_FRAME, 2);
+        assert_eq!(missing.len(), 9);
     }
 }

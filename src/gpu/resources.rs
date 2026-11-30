@@ -412,7 +412,11 @@ pub fn object_volume(
 /// Builds a terrain chunk volume. Chunk generation is a compute pass that fills
 /// the layer and normal textures and accumulates the per-layer bounds; the
 /// resulting volume has a single instance snapped to the chunk's world offset.
-pub fn chunk_volume(shared: &VolumeShared<'_>, chunk: ChunkPos) -> VolumeGpu {
+pub fn chunk_volume(
+    shared: &VolumeShared<'_>,
+    chunk: ChunkPos,
+    encoder: &mut wgpu::CommandEncoder,
+) -> VolumeGpu {
     let layer_view = chunk_texture(shared.device);
     let normal_view = chunk_normal_texture(shared.device);
     let offset = chunk.world_offset();
@@ -462,11 +466,6 @@ pub fn chunk_volume(shared: &VolumeShared<'_>, chunk: ChunkPos) -> VolumeGpu {
             },
         ],
     });
-    let mut encoder = shared
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("fill chunk"),
-        });
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("fill chunk pass"),
@@ -481,7 +480,6 @@ pub fn chunk_volume(shared: &VolumeShared<'_>, chunk: ChunkPos) -> VolumeGpu {
             1,
         );
     }
-    shared.queue.submit(Some(encoder.finish()));
     let info = VolumeUniform {
         instance_start: 0,
         layer_count: (MAX_TERRAIN_HEIGHT + 1).min(WORLD_LAYERS),

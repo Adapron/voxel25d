@@ -203,9 +203,10 @@ pub fn transparent_terrain(
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth_view,
+                // Keep the depth buffer alive for the SSAO pass.
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Discard,
+                    store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
             }),
@@ -231,6 +232,36 @@ pub fn transparent_terrain(
         }
     }
     (draw_calls, instances)
+}
+
+/// Composites screen-space ambient occlusion from the depth buffer into
+/// `ao_view`. Runs after the transparent pass (which preserves depth) and before
+/// the blit that reads `ao_view`.
+pub fn ssao(
+    encoder: &mut wgpu::CommandEncoder,
+    ao_view: &wgpu::TextureView,
+    pipeline: &wgpu::RenderPipeline,
+    bind_group: &wgpu::BindGroup,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("ssao"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: ao_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bind_group, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 pub fn blit(

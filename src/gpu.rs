@@ -13,7 +13,7 @@ use winit::window::Window;
 use voxel25d::camera::Camera;
 use voxel25d::curves::CurveWorld;
 use voxel25d::objects::{ObjectType, ObjectWorld};
-use voxel25d::projection::{Projection, gpu_layer_origins};
+use voxel25d::projection::{Projection, SNAP_SHEAR_PX_PER_DEPTH, gpu_layer_origins};
 use voxel25d::textures;
 use voxel25d::world::{self, CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
 
@@ -84,7 +84,14 @@ pub struct Renderer {
     blit_pipeline: wgpu::RenderPipeline,
     blit_bind_layout: wgpu::BindGroupLayout,
     blit_bind_group: wgpu::BindGroup,
+    blit_ao_bind_group: wgpu::BindGroup,
     scene_view: wgpu::TextureView,
+    ao_view: wgpu::TextureView,
+    ssao_bind_layout: wgpu::BindGroupLayout,
+    ssao_bind_group: wgpu::BindGroup,
+    ssao_pipeline: wgpu::RenderPipeline,
+    ssao_uniform: wgpu::Buffer,
+    ssao_enabled: bool,
 }
 
 impl Renderer {
@@ -434,6 +441,10 @@ impl Renderer {
             label: Some("curve shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/curves.wgsl").into()),
         });
+        let ssao_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ssao shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/ssao.wgsl").into()),
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pipeline layout"),
             bind_group_layouts: &[Some(&bind_layout)],
@@ -643,6 +654,82 @@ impl Renderer {
             &material_texture_view,
         );
 
+        // SSAO composite: depth + scene in, ambient-occluded scene out.
+        let ssao_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ssao bind layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let ssao_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ssao params"),
+            size: std::mem::size_of::<SsaoUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ssao_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ssao pipeline layout"),
+            bind_group_layouts: &[Some(&ssao_bind_layout)],
+            immediate_size: 0,
+        });
+        let ssao_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ssao pipeline"),
+            layout: Some(&ssao_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &ssao_shader,
+                entry_point: Some("vs_ssao"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &ssao_shader,
+                entry_point: Some("fs_ssao"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let text_texture = text::create_texture(&device);
         let text_view = text_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let text_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -724,21 +811,15 @@ impl Renderer {
 
         let scene_width = ((config.width as f32 * SCENE_RESOLUTION_SCALE).round() as u32).max(1);
         let scene_height = ((config.height as f32 * SCENE_RESOLUTION_SCALE).round() as u32).max(1);
-        let scene_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("half-resolution scene"),
-            size: wgpu::Extent3d {
-                width: scene_width,
-                height: scene_height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+        let scene_view = resources::color_target(
+            &device,
+            "half-resolution scene",
+            scene_width,
+            scene_height,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let scene_view = scene_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        );
+        let ao_view =
+            resources::color_target(&device, "ssao scene", scene_width, scene_height, format);
 
         let blit_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blit bind layout"),
@@ -768,20 +849,10 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("blit bind group"),
-            layout: &blit_bind_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&scene_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&blit_sampler),
-                },
-            ],
-        });
+        let blit_bind_group =
+            resources::scene_bind_group(&device, &blit_bind_layout, &scene_view, &blit_sampler);
+        let blit_ao_bind_group =
+            resources::scene_bind_group(&device, &blit_bind_layout, &ao_view, &blit_sampler);
 
         let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("blit pipeline layout"),
@@ -818,6 +889,13 @@ impl Renderer {
         });
 
         let depth_view = resources::depth_view(&device, scene_width, scene_height);
+        let ssao_bind_group = resources::ssao_bind_group(
+            &device,
+            &ssao_bind_layout,
+            &depth_view,
+            &scene_view,
+            &ssao_uniform,
+        );
 
         Ok(Self {
             surface,
@@ -875,7 +953,14 @@ impl Renderer {
             blit_pipeline,
             blit_bind_layout,
             blit_bind_group,
+            blit_ao_bind_group,
             scene_view,
+            ao_view,
+            ssao_bind_layout,
+            ssao_bind_group,
+            ssao_pipeline,
+            ssao_uniform,
+            ssao_enabled: true,
         })
     }
 
@@ -889,21 +974,20 @@ impl Renderer {
 
         let scene_width = ((width as f32 * SCENE_RESOLUTION_SCALE).round() as u32).max(1);
         let scene_height = ((height as f32 * SCENE_RESOLUTION_SCALE).round() as u32).max(1);
-        let scene_texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("half-resolution scene"),
-            size: wgpu::Extent3d {
-                width: scene_width,
-                height: scene_height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.config.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        self.scene_view = scene_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.scene_view = resources::color_target(
+            &self.device,
+            "half-resolution scene",
+            scene_width,
+            scene_height,
+            self.config.format,
+        );
+        self.ao_view = resources::color_target(
+            &self.device,
+            "ssao scene",
+            scene_width,
+            scene_height,
+            self.config.format,
+        );
         let blit_sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nearest scene sampler"),
             mag_filter: wgpu::FilterMode::Nearest,
@@ -911,21 +995,31 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        self.blit_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("blit bind group"),
-            layout: &self.blit_bind_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&self.scene_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&blit_sampler),
-                },
-            ],
-        });
+        self.blit_bind_group = resources::scene_bind_group(
+            &self.device,
+            &self.blit_bind_layout,
+            &self.scene_view,
+            &blit_sampler,
+        );
+        self.blit_ao_bind_group = resources::scene_bind_group(
+            &self.device,
+            &self.blit_bind_layout,
+            &self.ao_view,
+            &blit_sampler,
+        );
         self.depth_view = resources::depth_view(&self.device, scene_width, scene_height);
+        self.ssao_bind_group = resources::ssao_bind_group(
+            &self.device,
+            &self.ssao_bind_layout,
+            &self.depth_view,
+            &self.scene_view,
+            &self.ssao_uniform,
+        );
+    }
+
+    /// Enables or disables the SSAO composite pass.
+    pub fn set_ssao(&mut self, enabled: bool) {
+        self.ssao_enabled = enabled;
     }
 
     pub fn viewport(&self) -> Vec2 {
@@ -958,7 +1052,7 @@ impl Renderer {
             .layer_scale(MAX_TERRAIN_HEIGHT as f32, camera.zoom())
             .unwrap_or(camera.zoom() * projection.focal);
         let coverage_x = viewport.x / (CHUNK_SIZE as f32 * scale);
-        let coverage_y = (viewport.y) / (CHUNK_SIZE as f32 * scale); 
+        let coverage_y = (viewport.y) / (CHUNK_SIZE as f32 * scale);
         let radius = (coverage_x.max(coverage_y) * 0.5).ceil().clamp(1.0, 4.0) as i32;
 
         let camera_pos = camera.position;
@@ -1139,6 +1233,30 @@ impl Renderer {
         self.queue
             .write_buffer(&self.layer_origins_buffer, 0, bytemuck::bytes_of(&packed));
 
+        // The shear zero point only exists when at least one layer is valid.
+        let top_depth = projection.top_depth();
+        let ssao = SsaoUniform {
+            viewport: scene_viewport.to_array(),
+            near: projection.near.max(1e-6),
+            far: projection.far(),
+            zoom: camera.zoom(),
+            focal: projection.focal,
+            camera_height: projection.camera_height,
+            layer_height: projection.layer_height,
+            camera_xy: camera.position.to_array(),
+            top_depth: top_depth.unwrap_or(projection.camera_height),
+            shear_px_per_depth: match (snap, top_depth) {
+                (true, Some(_)) => SNAP_SHEAR_PX_PER_DEPTH,
+                _ => 0.0,
+            },
+            radius: SSAO_RADIUS,
+            strength: SSAO_STRENGTH,
+            bias: SSAO_BIAS,
+            _padding: 0.0,
+        };
+        self.queue
+            .write_buffer(&self.ssao_uniform, 0, bytemuck::bytes_of(&ssao));
+
         if self.last_text_fps != Some(fps) {
             text::update(&self.queue, &self.text_texture, fps);
             self.last_text_fps = Some(fps);
@@ -1221,12 +1339,25 @@ impl Renderer {
         self.profile.transparent_draw_calls = transparent_draw_calls;
         self.profile.transparent_instances = transparent_instances;
 
+        if self.ssao_enabled {
+            passes::ssao(
+                &mut encoder,
+                &self.ao_view,
+                &self.ssao_pipeline,
+                &self.ssao_bind_group,
+            );
+        }
+        let blit_bind_group = if self.ssao_enabled {
+            &self.blit_ao_bind_group
+        } else {
+            &self.blit_bind_group
+        };
         passes::blit(
             &mut encoder,
             &view,
             &self.scene_view,
             &self.blit_pipeline,
-            &self.blit_bind_group,
+            blit_bind_group,
         );
         passes::text_overlay(
             &mut encoder,

@@ -1,7 +1,7 @@
 //! GPU-first 2.5D voxel renderer prototype.
 //!
 //! Controls: WASD / arrows move, mouse wheel zooms, P toggles pixel snapping,
-//! Esc quits.
+//! O toggles screen-space ambient occlusion, Esc quits.
 
 mod gpu;
 
@@ -122,6 +122,7 @@ struct App {
     demo_curve: usize,
     demo_curve_point: usize,
     snap: bool,
+    ssao: bool,
     keys: HashSet<KeyCode>,
     last_frame: Instant,
     fps: f32,
@@ -169,6 +170,7 @@ impl App {
             demo_curve,
             demo_curve_point,
             snap: true,
+            ssao: true,
             keys: HashSet::new(),
             last_frame: Instant::now(),
             fps: 60.0,
@@ -179,6 +181,16 @@ impl App {
 
     fn held(&self, codes: &[KeyCode]) -> bool {
         codes.iter().any(|c| self.keys.contains(c))
+    }
+
+    fn refresh_title(&self) {
+        if let Some(w) = &self.window {
+            let snap = if self.snap { "on" } else { "off" };
+            let ssao = if self.ssao { "on" } else { "off" };
+            w.set_title(&format!(
+                "GPU 2.5D voxel renderer - pixel snapping {snap} | ssao {ssao}"
+            ));
+        }
     }
 
     fn update(&mut self, dt: f32) {
@@ -223,7 +235,10 @@ impl ApplicationHandler for App {
             }
         };
         match pollster::block_on(Renderer::new(window.clone())) {
-            Ok(r) => self.renderer = Some(r),
+            Ok(mut r) => {
+                r.set_ssao(self.ssao);
+                self.renderer = Some(r);
+            }
             Err(e) => {
                 eprintln!("failed to initialise GPU: {e}");
                 event_loop.exit();
@@ -231,6 +246,7 @@ impl ApplicationHandler for App {
             }
         }
         self.window = Some(window);
+        self.refresh_title();
         self.last_frame = Instant::now();
     }
 
@@ -251,12 +267,14 @@ impl ApplicationHandler for App {
                             }
                             if code == KeyCode::KeyP && !event.repeat {
                                 self.snap = !self.snap;
-                                if let Some(w) = &self.window {
-                                    let mode = if self.snap { "on" } else { "off" };
-                                    w.set_title(&format!(
-                                        "GPU 2.5D voxel renderer - pixel snapping {mode}"
-                                    ));
+                                self.refresh_title();
+                            }
+                            if code == KeyCode::KeyO && !event.repeat {
+                                self.ssao = !self.ssao;
+                                if let Some(r) = &mut self.renderer {
+                                    r.set_ssao(self.ssao);
                                 }
+                                self.refresh_title();
                             }
                             if code == KeyCode::KeyE || code == KeyCode::KeyQ {
                                 let delta = if code == KeyCode::KeyE { 1 } else { -1 };

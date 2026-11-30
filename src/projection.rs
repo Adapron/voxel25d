@@ -32,6 +32,11 @@ pub const FP_SCALE: i64 = 1i64 << FP_BITS;
 const GPU_FRAC_BITS: u32 = 32;
 const GPU_FIXED_ONE: f64 = (1u64 << GPU_FRAC_BITS) as f64;
 
+/// Vertical shear applied to layer origins, in pixels per unit of depth, when
+/// pixel snapping is enabled. Lower (farther) layers are pushed down so the
+/// stack reads as an angled view. Mirrors the `20.0` in [`gpu_snapped_offsets`].
+pub const SNAP_SHEAR_PX_PER_DEPTH: f32 = 20.0;
+
 /// Convert a positive ratio to the project's 16.16 fixed-point representation.
 pub fn fixed_ratio(ratio: f32) -> i32 {
     if !ratio.is_finite() {
@@ -174,6 +179,67 @@ impl Projection {
     pub fn ndc_depth(&self, depth: f32) -> f32 {
         ((depth - self.near) / (self.far() - self.near)).clamp(0.0, 1.0)
     }
+
+    /// Depth of the topmost valid layer. This is the zero point of the snapped
+    /// vertical shear applied by [`gpu_snapped_offsets`].
+    pub fn top_depth(&self) -> Option<f32> {
+        (0..WORLD_LAYERS).rev().find_map(|z| self.depth(z as f32))
+    }
+
+    /// Pixels a layer at view depth `depth` is shifted down by in snapped mode.
+    pub fn depth_shear(&self, depth: f32, snap: bool) -> f32 {
+        if !snap {
+            return 0.0;
+        }
+        self.top_depth()
+            .map_or(0.0, |top| (depth - top) * SNAP_SHEAR_PX_PER_DEPTH)
+    }
+
+    /// World position reconstructed from a linear depth-buffer value at
+    /// `pixel` (pixel-centre coordinates).
+    ///
+    /// This is the inverse of [`project_depth`](Self::project_depth) and the CPU
+    /// reference for `world_from_screen` in `src/shaders/ssao.wgsl`. The
+    /// sub-pixel fixed-point snapping offsets of the origin table are ignored
+    /// (they stay within a couple of pixels); the depth-dependent shear is
+    /// included because it reaches tens of pixels. Returns `None` for
+    /// non-finite or out-of-range depths.
+    pub fn unproject_depth(
+        &self,
+        pixel: Vec2,
+        buffer_depth: f32,
+        camera: &Camera,
+        viewport: Vec2,
+        snap: bool,
+    ) -> Option<Vec3> {
+        if !buffer_depth.is_finite() {
+            return None;
+        }
+        let d = self.near + buffer_depth.clamp(0.0, 1.0) * (self.far() - self.near);
+        let scale = self.scale_at_depth(d, camera.zoom())?;
+        let rel = pixel - viewport * 0.5;
+        let shear = self.depth_shear(d, snap);
+        let world_xy = camera.position + Vec2::new(rel.x, rel.y - shear) / scale;
+        let z = (self.camera_height - d) / self.layer_height;
+        (world_xy.is_finite() && z.is_finite()).then_some(Vec3::new(world_xy.x, world_xy.y, z))
+    }
+
+    /// Screen pixel (pixel-centre coordinates) of an arbitrary world position,
+    /// including the snapped shear. Inverse of
+    /// [`unproject_depth`](Self::unproject_depth). Returns `None` for positions
+    /// at an invalid depth.
+    pub fn project_depth(
+        &self,
+        world: Vec3,
+        camera: &Camera,
+        viewport: Vec2,
+        snap: bool,
+    ) -> Option<Vec2> {
+        let d = self.depth(world.z)?;
+        let scale = self.scale_at_depth(d, camera.zoom())?;
+        let shear = self.depth_shear(d, snap);
+        Some(viewport * 0.5 + (world.truncate() - camera.position) * scale + Vec2::new(0.0, shear))
+    }
 }
 
 /// Snapped per-layer offsets used by the shared CPU/GPU origin table.
@@ -219,7 +285,8 @@ pub fn gpu_snapped_offsets(
         off_y[z] = gpu_to_i32(top_y.saturating_sub(cur_y));
         // add y offset to each layer to move higher layers up on the screen to "angle" the view
 
-        off_y[z] += gpu_to_i32(((depth - top_depth) * 20.0).round() as i64);
+        off_y[z] +=
+            gpu_to_i32(((depth - top_depth) * SNAP_SHEAR_PX_PER_DEPTH as f64).round() as i64);
         prev_depth = depth;
     }
 
@@ -492,5 +559,85 @@ mod tests {
                 last = n;
             }
         }
+    }
+
+    #[test]
+    fn depth_unprojection_round_trips_through_projection() {
+        let p = proj();
+        let c = cam(12.0, -3.0, 1.7);
+        for snap in [false, true] {
+            for raw in [0.05, 0.25, 0.5, 0.75, 0.95] {
+                for pixel in [
+                    Vec2::new(0.5, 0.5),
+                    Vec2::new(640.0, 360.0),
+                    Vec2::new(1279.5, 719.5),
+                ] {
+                    let world = p.unproject_depth(pixel, raw, &c, VIEW, snap).unwrap();
+                    let back = p.project_depth(world, &c, VIEW, snap).unwrap();
+                    assert!(close(back, pixel), "snap={snap} raw={raw} {back:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn depth_unprojection_matches_layer_plane_projection() {
+        let p = proj();
+        let c = cam(7.0, 4.0, 1.3);
+        for snap in [false, true] {
+            for z in [0.0, 4.0, 11.0, 19.0] {
+                let d = p.depth(z).unwrap();
+                let raw = p.ndc_depth(d);
+                let pixel = Vec2::new(830.5, 410.5);
+                let world = p.unproject_depth(pixel, raw, &c, VIEW, snap).unwrap();
+                assert!((world.z - z).abs() < 1e-3, "z={} -> {}", z, world.z);
+
+                // `project` is exact and unsheared; the continuous projection
+                // differs only by the snapped vertical shear.
+                let shear = Vec2::new(0.0, p.depth_shear(d, snap));
+                let expected = p.project(world, &c, VIEW).unwrap() + shear;
+                let back = p.project_depth(world, &c, VIEW, snap).unwrap();
+                assert!(close(back, expected), "snap={snap} z={z}");
+
+                // Round-tripping the pixel through unproject/project removes the
+                // shear again. The residual is the ignored sub-pixel snapping.
+                let residual = p.project(world, &c, VIEW).unwrap() - pixel;
+                assert!(
+                    (residual + shear).abs().max_element() < 4.0,
+                    "snap={snap} z={z} residual={residual:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snap_shear_is_zero_at_top_layer_and_grows_with_depth() {
+        let p = proj();
+        let top = p.top_depth().unwrap();
+        assert!((p.depth_shear(top, true)).abs() < 1e-6);
+        assert_eq!(p.depth_shear(top, false), 0.0);
+        let low = p.depth(0.0).unwrap();
+        let expected = (low - top) * SNAP_SHEAR_PX_PER_DEPTH;
+        assert!((p.depth_shear(low, true) - expected).abs() < 1e-3);
+        assert!(p.depth_shear(low, true) > 0.0);
+    }
+
+    #[test]
+    fn depth_unprojection_rejects_non_finite_input() {
+        let p = proj();
+        let c = cam(0.0, 0.0, 1.0);
+        assert!(
+            p.unproject_depth(Vec2::ZERO, f32::NAN, &c, VIEW, true)
+                .is_none()
+        );
+        assert!(
+            p.unproject_depth(Vec2::ZERO, f32::INFINITY, &c, VIEW, true)
+                .is_none()
+        );
+        // An arbitrary world position above the layer stack has no valid depth.
+        assert!(
+            p.project_depth(Vec3::new(0.0, 0.0, 20.0), &c, VIEW, true)
+                .is_none()
+        );
     }
 }

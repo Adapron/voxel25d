@@ -58,8 +58,9 @@ The GPU implementation is split into focused modules under `src/gpu/`:
 - `src/gpu.rs` owns the `Renderer`, window/surface state, resize handling, frame
   synchronization, uploads, and profiling. It coordinates the other modules;
   it does not contain individual render-pass definitions.
-- `src/gpu/passes.rs` records terrain, object, curve, transparent, scene-blit,
-  and text render passes. This is the place to add or change a frame pass.
+- `src/gpu/passes.rs` records terrain, object, curve, transparent, SSAO,
+  scene-blit, and text render passes. This is the place to add or change a frame
+  pass.
 - `src/gpu/resources.rs` creates and rebuilds GPU buffers, textures, bind groups,
   object resources, and chunk resources.
 - `src/gpu/text.rs` owns text-atlas creation and FPS text rasterization.
@@ -78,6 +79,7 @@ render-pass encoding, and keep shared GPU layout definitions in `types.rs`.
 | `E` / `Q`         | Raise / lower the demo sphere by one layer          |
 | `Z` / `X`         | Raise / lower a demo curve control point (runtime mutation) |
 | `P`               | Toggle pixel snapping (on by default), for comparing shimmer |
+| `O`               | Toggle screen-space ambient occlusion (on by default) |
 | `Esc`             | Quit                                                |
 
 ## Rendering concept
@@ -97,6 +99,21 @@ To reduce fragment workload at 1080p and above, the world and depth are rendered
 at 50% resolution, then upsampled with nearest-neighbour sampling before the full-
 resolution text overlay is drawn. This is most effective because each projected
 voxel is already much larger than a pixel in the common zoom range.
+
+### Screen-space ambient occlusion
+
+After the transparent pass, the half-resolution depth buffer is retained
+(`StoreOp::Store`) and handed to an SSAO composite pass (`src/shaders/ssao.wgsl`)
+that runs before the upsample. The pass reconstructs each pixel's world position
+from its linear depth with the same per-layer projection used by the scene passes
+(including the depth-dependent shear of pixel-snapped mode), samples a small
+hemisphere kernel around that position in world space, projects the samples back
+to the screen, and darkens pixels whose neighbourhood contains nearer geometry.
+Its result is written to a second half-resolution colour target that the blit
+reads instead of the scene when SSAO is enabled. `O` toggles the pass at runtime.
+
+The reconstruction mirrors `Projection::unproject_depth` / `project_depth` in
+`src/projection.rs`; keep both in sync if the projection changes.
 
 ## GPU-side data
 

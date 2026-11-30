@@ -105,6 +105,17 @@ fn curve_shader_layer_stack_matches_rust() {
 }
 
 #[test]
+fn ssao_pass_parses_and_validates() {
+    let source = include_str!("../src/shaders/ssao.wgsl");
+    let entry_points = validate(source);
+    assert!(entry_points.contains(&"vs_ssao".to_string()));
+    assert!(entry_points.contains(&"fs_ssao".to_string()));
+    // The composite reads the stored depth buffer directly, without a sampler.
+    assert!(source.contains("texture_depth_2d"));
+    assert!(source.contains("struct SsaoParams"));
+}
+
+#[test]
 fn blit_pass_parses_and_validates() {
     let entry_points = validate(include_str!("../src/shaders/blit.wgsl"));
     assert!(entry_points.contains(&"vs_blit".to_string()));

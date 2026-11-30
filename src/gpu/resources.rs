@@ -1,11 +1,10 @@
 use voxel25d::normals;
 use voxel25d::objects::ObjectType;
 use voxel25d::textures::TextureSet;
-use voxel25d::world::{CHUNK_SIZE, ChunkPos, WORLD_LAYERS};
+use voxel25d::world::{CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
 
 use super::types::{
-    ChunkRender, ChunkShared, ChunkUniform, CurveVoxelGpu, ObjectInstanceGpu, ObjectTypeGpu,
-    ObjectTypeUniform,
+    ChunkUniform, CurveVoxelGpu, VolumeGpu, VolumeShared, VolumeUniform, VoxelInstanceGpu,
 };
 
 /// Uploads the per-material 3D albedo blocks as one stacked `texture_3d`.
@@ -69,10 +68,10 @@ pub fn depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Textu
         .create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-pub fn object_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+pub fn voxel_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("object instances"),
-        size: (capacity * std::mem::size_of::<ObjectInstanceGpu>()) as u64,
+        label: Some("voxel instances"),
+        size: (capacity * std::mem::size_of::<VoxelInstanceGpu>()) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
@@ -124,7 +123,7 @@ pub fn curve_globals_bind_group(
     })
 }
 
-pub fn object_globals_bind_group(
+pub fn voxel_globals_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     globals: &wgpu::Buffer,
@@ -134,7 +133,7 @@ pub fn object_globals_bind_group(
     material_textures: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("object globals bind group"),
+        label: Some("voxel globals bind group"),
         layout,
         entries: &[
             wgpu::BindGroupEntry {
@@ -161,12 +160,45 @@ pub fn object_globals_bind_group(
     })
 }
 
-pub fn object_type_gpu(
+/// Builds the group 1 bind group shared by every volume (chunk or object type).
+fn volume_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    layers: &wgpu::TextureView,
+    uniform: &wgpu::Buffer,
+    bounds: &wgpu::Buffer,
+    normals: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("volume bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(layers),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: bounds.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(normals),
+            },
+        ],
+    })
+}
+
+pub fn object_volume(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     layout: &wgpu::BindGroupLayout,
     kind: ObjectType,
-) -> ObjectTypeGpu {
+) -> VolumeGpu {
     let template = kind.template();
     let [width, height, layers] = template.size;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -227,50 +259,31 @@ pub fn object_type_gpu(
         mapped_at_creation: false,
     });
     queue.write_buffer(&bounds, 0, bytemuck::cast_slice(&template.bounds));
+    let info = VolumeUniform {
+        instance_start: 0,
+        layer_count: layers,
+        size: [width, height],
+    };
     let uniform = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("object type uniform"),
-        size: std::mem::size_of::<ObjectTypeUniform>() as u64,
+        size: std::mem::size_of::<VolumeUniform>() as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    queue.write_buffer(
-        &uniform,
-        0,
-        bytemuck::bytes_of(&ObjectTypeUniform {
-            object_start: 0,
-            layer_count: layers,
-            size: [width, height],
-        }),
-    );
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("object type bind group"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: uniform.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: bounds.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(&normal_view),
-            },
-        ],
-    });
-    ObjectTypeGpu {
+    queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&info));
+    let bind_group = volume_bind_group(device, layout, &view, &uniform, &bounds, &normal_view);
+    VolumeGpu {
         bind_group,
         uniform,
+        info,
+        instances: 0,
     }
 }
 
-pub fn chunk(shared: &ChunkShared<'_>, chunk: ChunkPos) -> ChunkRender {
+/// Builds a terrain chunk volume. Chunk generation is a compute pass that fills
+/// the layer and normal textures and accumulates the per-layer bounds; the
+/// resulting volume has a single instance snapped to the chunk's world offset.
+pub fn chunk_volume(shared: &VolumeShared<'_>, chunk: ChunkPos) -> VolumeGpu {
     let layer_view = chunk_texture(shared.device);
     let normal_view = chunk_normal_texture(shared.device);
     let offset = chunk.world_offset();
@@ -340,45 +353,34 @@ pub fn chunk(shared: &ChunkShared<'_>, chunk: ChunkPos) -> ChunkRender {
         );
     }
     shared.queue.submit(Some(encoder.finish()));
-    let bind_group = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("chunk bind group"),
-        layout: shared.bind_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: shared.globals_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: shared.palette_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(&layer_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: layer_bounds.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: shared.layer_origins_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: chunk_offset_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: wgpu::BindingResource::TextureView(shared.material_texture_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: wgpu::BindingResource::TextureView(&normal_view),
-            },
-        ],
+    let info = VolumeUniform {
+        instance_start: 0,
+        layer_count: (MAX_TERRAIN_HEIGHT + 1).min(WORLD_LAYERS),
+        size: [CHUNK_SIZE, CHUNK_SIZE],
+    };
+    let uniform = shared.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("chunk volume uniform"),
+        size: std::mem::size_of::<VolumeUniform>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
     });
-    ChunkRender { bind_group }
+    shared
+        .queue
+        .write_buffer(&uniform, 0, bytemuck::bytes_of(&info));
+    let bind_group = volume_bind_group(
+        shared.device,
+        shared.volume_layout,
+        &layer_view,
+        &uniform,
+        &layer_bounds,
+        &normal_view,
+    );
+    VolumeGpu {
+        bind_group,
+        uniform,
+        info,
+        instances: 1,
+    }
 }
 
 fn chunk_texture(device: &wgpu::Device) -> wgpu::TextureView {

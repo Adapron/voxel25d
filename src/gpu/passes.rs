@@ -2,16 +2,25 @@ use std::collections::HashMap;
 
 use glam::Vec2;
 use voxel25d::camera::Camera;
-use voxel25d::objects::{ObjectType, ObjectWorld};
+use voxel25d::objects::ObjectType;
 use voxel25d::projection::Projection;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos, WORLD_LAYERS};
 
-use super::types::{ChunkRender, ObjectTypeGpu};
+use super::types::VolumeGpu;
 
-pub struct TerrainPassContext<'a> {
+/// Everything the opaque and transparent voxel passes need. Chunks and object
+/// types are both [`VolumeGpu`]s: the opaque pass draws both into one render
+/// pass; the transparent pass draws only the chunks (objects are opaque-only).
+pub struct VoxelPassContext<'a> {
     pub scene_view: &'a wgpu::TextureView,
     pub depth_view: &'a wgpu::TextureView,
-    pub chunks: &'a HashMap<ChunkPos, ChunkRender>,
+    pub chunks: &'a HashMap<ChunkPos, VolumeGpu>,
+    /// Deterministic chunk draw order; also the order chunks are laid out in the
+    /// shared instance array, so draws and volumes stay in sync.
+    pub chunk_order: &'a [ChunkPos],
+    pub object_types: &'a HashMap<ObjectType, VolumeGpu>,
+    /// Group 0: globals, palette, layer origins, instances, material textures.
+    pub globals_bind_group: &'a wgpu::BindGroup,
     pub camera: &'a Camera,
     pub projection: &'a Projection,
     pub viewport: Vec2,
@@ -19,28 +28,22 @@ pub struct TerrainPassContext<'a> {
     pub active_layer_count: u32,
 }
 
-pub fn opaque_terrain(
+/// Draws every opaque voxel volume (terrain chunks then object types) into a
+/// single render pass, clearing colour and depth first. Returns the visible
+/// chunk count, draw-call count and total instance count.
+pub fn opaque_voxels(
     encoder: &mut wgpu::CommandEncoder,
-    ctx: &TerrainPassContext,
+    ctx: &VoxelPassContext,
     pipeline: &wgpu::RenderPipeline,
 ) -> (usize, usize, u32) {
-    let chunks = ctx.chunks;
-    let camera = ctx.camera;
-    let projection = ctx.projection;
-    let viewport = ctx.viewport;
-    let origins = ctx.origins;
-    let active_layer_count = ctx.active_layer_count;
-    let scene_view = ctx.scene_view;
-    let depth_view = ctx.depth_view;
-
     let mut visible_chunks = 0;
     let mut draw_calls = 0;
     let mut instances = 0;
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("opaque layers"),
+            label: Some("opaque voxels"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: scene_view,
+                view: ctx.scene_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -49,7 +52,7 @@ pub fn opaque_terrain(
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth_view,
+                view: ctx.depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Store,
@@ -61,41 +64,63 @@ pub fn opaque_terrain(
             multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
-        for (pos, chunk) in chunks {
-            if chunk_intersects_viewport(
-                *pos,
-                camera,
-                projection,
-                viewport,
-                origins,
-                active_layer_count,
+        pass.set_bind_group(0, ctx.globals_bind_group, &[]);
+
+        // Terrain chunks first, front-to-back within each volume. Object types
+        // are drawn afterwards, so the depth bias lets an object win a same-layer
+        // tie against terrain while still losing to any nearer layer.
+        for &pos in ctx.chunk_order {
+            let Some(volume) = ctx.chunks.get(&pos) else {
+                continue;
+            };
+            if !chunk_intersects_viewport(
+                pos,
+                ctx.camera,
+                ctx.projection,
+                ctx.viewport,
+                ctx.origins,
+                ctx.active_layer_count,
             ) {
-                visible_chunks += 1;
-                draw_calls += 1;
-                instances += active_layer_count;
-                pass.set_bind_group(0, &chunk.bind_group, &[]);
-                pass.draw(0..6, 0..active_layer_count);
+                continue;
             }
+            visible_chunks += 1;
+            draw_calls += 1;
+            instances += volume.quad_instances();
+            pass.set_bind_group(1, &volume.bind_group, &[]);
+            pass.draw(0..6, 0..volume.quad_instances());
+        }
+
+        for kind in ObjectType::all() {
+            let Some(volume) = ctx.object_types.get(&kind) else {
+                continue;
+            };
+            if volume.instances == 0 {
+                continue;
+            }
+            draw_calls += 1;
+            instances += volume.quad_instances();
+            pass.set_bind_group(1, &volume.bind_group, &[]);
+            pass.draw(0..6, 0..volume.quad_instances());
         }
     }
     (visible_chunks, draw_calls, instances)
 }
 
-pub fn opaque_objects(
+/// Draws the translucent materials of every visible chunk, back-to-front, into
+/// the depth buffer left by [`opaque_voxels`]. Objects are opaque-only, so only
+/// chunk volumes are drawn here.
+pub fn transparent_voxels(
     encoder: &mut wgpu::CommandEncoder,
-    scene_view: &wgpu::TextureView,
-    depth_view: &wgpu::TextureView,
+    ctx: &VoxelPassContext,
     pipeline: &wgpu::RenderPipeline,
-    globals_bind_group: &wgpu::BindGroup,
-    object_types: &std::collections::HashMap<ObjectType, ObjectTypeGpu>,
-    objects: &ObjectWorld,
-) -> u32 {
+) -> (usize, u32) {
+    let mut draw_calls = 0;
     let mut instances = 0;
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("opaque objects"),
+            label: Some("transparent voxels"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: scene_view,
+                view: ctx.scene_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -104,10 +129,10 @@ pub fn opaque_objects(
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth_view,
+                view: ctx.depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
+                    store: wgpu::StoreOp::Discard,
                 }),
                 stencil_ops: None,
             }),
@@ -116,22 +141,28 @@ pub fn opaque_objects(
             multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, globals_bind_group, &[]);
-        for kind in ObjectType::all() {
-            let count = objects.count_of(kind);
-            if count == 0 {
-                continue;
-            }
-            let Some(gpu) = object_types.get(&kind) else {
+        pass.set_bind_group(0, ctx.globals_bind_group, &[]);
+        for &pos in ctx.chunk_order {
+            let Some(volume) = ctx.chunks.get(&pos) else {
                 continue;
             };
-            pass.set_bind_group(1, &gpu.bind_group, &[]);
-            let type_instances = (count as u32) * kind.layer_count();
-            instances += type_instances;
-            pass.draw(0..6, 0..type_instances);
+            if !chunk_intersects_viewport(
+                pos,
+                ctx.camera,
+                ctx.projection,
+                ctx.viewport,
+                ctx.origins,
+                ctx.active_layer_count,
+            ) {
+                continue;
+            }
+            draw_calls += 1;
+            instances += volume.quad_instances();
+            pass.set_bind_group(1, &volume.bind_group, &[]);
+            pass.draw(0..6, 0..volume.quad_instances());
         }
     }
-    instances
+    (draw_calls, instances)
 }
 
 pub fn opaque_curves(
@@ -171,66 +202,6 @@ pub fn opaque_curves(
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, globals_bind_group, &[]);
     pass.draw(0..6, 0..voxel_count as u32);
-}
-
-pub fn transparent_terrain(
-    encoder: &mut wgpu::CommandEncoder,
-    ctx: &TerrainPassContext,
-    pipeline: &wgpu::RenderPipeline,
-) -> (usize, u32) {
-    let chunks = ctx.chunks;
-    let camera = ctx.camera;
-    let projection = ctx.projection;
-    let viewport = ctx.viewport;
-    let origins = ctx.origins;
-    let active_layer_count = ctx.active_layer_count;
-    let scene_view = ctx.scene_view;
-    let depth_view = ctx.depth_view;
-
-    let mut draw_calls = 0;
-    let mut instances = 0;
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("transparent layers"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: scene_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Discard,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(pipeline);
-        for (pos, chunk) in chunks {
-            if chunk_intersects_viewport(
-                *pos,
-                camera,
-                projection,
-                viewport,
-                origins,
-                active_layer_count,
-            ) {
-                draw_calls += 1;
-                instances += active_layer_count;
-                pass.set_bind_group(0, &chunk.bind_group, &[]);
-                pass.draw(0..6, 0..active_layer_count);
-            }
-        }
-    }
-    (draw_calls, instances)
 }
 
 pub fn blit(

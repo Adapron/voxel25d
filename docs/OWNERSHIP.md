@@ -8,7 +8,7 @@ This is a small single-maintainer prototype unless maintainers are later added t
 | Camera and projection | Owners of `src/camera.rs` and `src/projection.rs` |
 | Demo world and materials | Owners of `src/world.rs` and `src/textures.rs` |
 | Material 3D texture assets | Owners of `assets/textures/` and `tools/generate_textures.py` |
-| Placed objects and object templates | Owners of `src/objects.rs`, `src/object_defs.rs` and `src/shaders/objects.wgsl` |
+| Placed objects and object templates | Owners of `src/objects.rs`, `src/object_defs.rs` and `src/shaders/opaque.wgsl` |
 | Curves and spline rasterisation | Owners of `src/curves.rs` and `src/shaders/curves.wgsl` |
 | GPU window lifecycle, synchronization, and public renderer API | Owners of `src/gpu.rs` and `src/main.rs` |
 | GPU render-pass encoding | Owners of `src/gpu/passes.rs` |

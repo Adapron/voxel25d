@@ -1,16 +1,18 @@
 //! CPU-side curves: control-point polylines rendered as voxels.
 //!
-//! A [`Curve`] is a sequence of 3D control points, each carrying a material,
-//! evaluated as a clamped **uniform cubic B-spline**. The spline is rasterised
-//! onto the existing voxel lattice: every sample is snapped to the nearest
-//! whole voxel on its layer, and each resulting voxel takes the material of the
-//! control point nearest to that snapped voxel. Transparent materials are never
+//! A [`Curve`] is a sequence of 3D control points, each carrying a material and
+//! a width, evaluated as a clamped **uniform cubic B-spline**. The spline is
+//! rasterised onto the existing voxel lattice: every sample is snapped to the
+//! nearest whole voxel on its layer, and each resulting voxel takes the material
+//! of the control point nearest to that snapped voxel. The sample's width is
+//! lerped between the two control points bracketing it and stamped as a voxel
+//! disc, giving the curve a smooth thickness. Transparent materials are never
 //! emitted, so a curve only ever draws opaque voxels.
 //!
 //! The renderer uploads the rasterised voxels and draws them with the same
-//! per-layer projection and pixel snapping as terrain and objects. Control
-//! point positions are mutable at runtime; [`CurveWorld`] caches the rasterised
-//! voxels and only rebuilds them when a curve changes.
+//! per-layer projection and pixel snapping as terrain and objects. Control point
+//! positions and widths are mutable at runtime; [`CurveWorld`] caches the
+//! rasterised voxels and only rebuilds them when a curve changes.
 
 use std::collections::HashSet;
 
@@ -22,19 +24,49 @@ use crate::world::{Material, WORLD_LAYERS};
 /// make the snapped chain smoother; eight is plenty at voxel resolution.
 const SAMPLES_PER_SEGMENT: u32 = 8;
 
-/// A curve control point: a world position and the material the curve uses
-/// around it.
+/// Default control-point width in voxels. Below `1.0` the disc only covers the
+/// snapped voxel itself, so a curve with default widths stays a one-voxel line.
+pub const DEFAULT_WIDTH: f32 = 0.5;
+
+/// Upper bound on a control-point width, so a stray value cannot make
+/// rasterisation scan an unbounded area.
+pub const MAX_WIDTH: f32 = 32.0;
+
+/// Clamps a width into `[0, MAX_WIDTH]`; non-finite widths become `0`.
+pub fn sanitise_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(0.0, MAX_WIDTH)
+    } else {
+        0.0
+    }
+}
+
+/// A curve control point: a world position, the material the curve uses around
+/// it, and the width (radius in voxels) of the voxel disc the curve draws there.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CurvePoint {
     /// World position in voxels. `z` is a world layer (fractional layers are
     /// snapped when rasterising).
     pub position: Vec3,
     pub material: Material,
+    /// Radius in voxels of the disc drawn around the snapped voxel. Widths are
+    /// lerped between neighbouring control points along the curve.
+    pub width: f32,
 }
 
 impl CurvePoint {
     pub fn new(position: Vec3, material: Material) -> Self {
-        Self { position, material }
+        Self {
+            position,
+            material,
+            width: DEFAULT_WIDTH,
+        }
+    }
+
+    /// Sets the width (radius in voxels), sanitised into `[0, MAX_WIDTH]`.
+    pub fn with_width(mut self, width: f32) -> Self {
+        self.width = sanitise_width(width);
+        self
     }
 }
 
@@ -53,6 +85,13 @@ pub struct CurveVoxel {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Curve {
     points: Vec<CurvePoint>,
+}
+
+/// One evaluated spline sample: position plus the width interpolated there.
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    position: Vec3,
+    width: f32,
 }
 
 impl Curve {
@@ -101,6 +140,37 @@ impl Curve {
         self.set_position(index, point.position + delta)
     }
 
+    /// Sets a control point's width (radius in voxels), sanitised into
+    /// `[0, MAX_WIDTH]`. Returns `false` for an out-of-range index.
+    pub fn set_width(&mut self, index: usize, width: f32) -> bool {
+        match self.points.get_mut(index) {
+            Some(point) => {
+                point.width = sanitise_width(width);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Width (radius in voxels) at a normalised curve parameter `t` in `[0, 1]`,
+    /// linearly interpolated between the two control points that bracket `t`.
+    pub fn width_at(&self, t: f32) -> f32 {
+        let count = self.points.len();
+        if count == 0 {
+            return 0.0;
+        }
+        if count == 1 {
+            return sanitise_width(self.points[0].width);
+        }
+        // Map the curve parameter onto the control-point sequence [0, count-1].
+        let scaled = t.clamp(0.0, 1.0) * (count - 1) as f32;
+        let index = (scaled.floor() as usize).min(count - 2);
+        let local = (scaled - index as f32).clamp(0.0, 1.0);
+        let a = sanitise_width(self.points[index].width);
+        let b = sanitise_width(self.points[index + 1].width);
+        a + (b - a) * local
+    }
+
     /// Evaluates the clamped uniform cubic B-spline at `segments`/`t`.
     ///
     /// The returned point is in world space. The curve is only defined for
@@ -121,8 +191,10 @@ impl Curve {
 
     /// Rasterises the curve onto whole voxels.
     ///
-    /// The result is sorted by `(layer, x, y)` and contains no duplicates and no
-    /// transparent or Air materials.
+    /// Each spline sample is snapped to the nearest voxel and stamped as a disc
+    /// whose radius is the width interpolated between the surrounding control
+    /// points. The result is sorted by `(layer, x, y)`, contains no duplicates,
+    /// and contains no transparent or Air materials.
     pub fn rasterize(&self) -> Vec<CurveVoxel> {
         if self.points.is_empty() {
             return Vec::new();
@@ -130,7 +202,12 @@ impl Curve {
         if self.points.len() == 1 {
             let mut voxels = Vec::new();
             let mut seen = HashSet::new();
-            self.emit_voxel(self.points[0].position, &mut seen, &mut voxels);
+            self.emit_disc(
+                self.points[0].position,
+                self.points[0].width,
+                &mut seen,
+                &mut voxels,
+            );
             return voxels;
         }
 
@@ -140,12 +217,17 @@ impl Curve {
         };
 
         // Sample the spline densely. Consecutive samples are then walked across
-        // layers so a steep segment still fills every layer it crosses.
+        // layers so a steep segment still fills every layer it crosses. Each
+        // sample also carries the width lerped between its two control points.
         let mut samples = Vec::with_capacity(segments * (SAMPLES_PER_SEGMENT as usize + 1));
         for segment in 0..segments {
             for step in 0..=SAMPLES_PER_SEGMENT {
                 let t = step as f32 / SAMPLES_PER_SEGMENT as f32;
-                samples.push(bspline_point(&control, segment, t));
+                let global = (segment as f32 + t) / segments as f32;
+                samples.push(Sample {
+                    position: bspline_point(&control, segment, t),
+                    width: self.width_at(global),
+                });
             }
         }
 
@@ -177,65 +259,86 @@ impl Curve {
     }
 
     /// Emits the voxels between two consecutive spline samples, interpolating
-    /// `(x, y)` at every whole layer the segment crosses.
+    /// position and width at every whole layer the segment crosses.
     fn emit_between(
         &self,
-        a: Vec3,
-        b: Vec3,
+        a: Sample,
+        b: Sample,
         seen: &mut HashSet<(i32, i32, u32)>,
         voxels: &mut Vec<CurveVoxel>,
     ) {
-        if !a.is_finite() || !b.is_finite() {
+        if !a.position.is_finite() || !b.position.is_finite() {
             return;
         }
-        let lo = a.z.round().min(b.z.round()).max(0.0);
-        let hi = a.z.round().max(b.z.round()).min((WORLD_LAYERS - 1) as f32);
+        let lo = a.position.z.round().min(b.position.z.round()).max(0.0);
+        let hi = a
+            .position
+            .z
+            .round()
+            .max(b.position.z.round())
+            .min((WORLD_LAYERS - 1) as f32);
         if lo > hi {
             return;
         }
-        let dz = b.z - a.z;
+        let dz = b.position.z - a.position.z;
         for layer in lo as i32..=hi as i32 {
             let t = if dz.abs() > f32::EPSILON {
-                (layer as f32 - a.z) / dz
+                (layer as f32 - a.position.z) / dz
             } else {
                 0.0
             }
             .clamp(0.0, 1.0);
-            let point = a.lerp(b, t);
-            self.emit_voxel(point, seen, voxels);
+            let point = a.position.lerp(b.position, t);
+            let width = a.width + (b.width - a.width) * t;
+            self.emit_disc(point, width, seen, voxels);
         }
     }
 
-    /// Snaps a world position to the nearest whole voxel and records it if it is
-    /// new and its material is opaque.
-    fn emit_voxel(
+    /// Snaps a world position to the nearest whole voxel and stamps a voxel disc
+    /// of the given radius (width) around it on that layer. Each voxel takes the
+    /// material of the nearest control point and is skipped when Air or
+    /// translucent.
+    fn emit_disc(
         &self,
         point: Vec3,
+        width: f32,
         seen: &mut HashSet<(i32, i32, u32)>,
         voxels: &mut Vec<CurveVoxel>,
     ) {
         if !point.is_finite() {
             return;
         }
-        let x = point.x.round() as i32;
-        let y = point.y.round() as i32;
+        let cx = point.x.round() as i32;
+        let cy = point.y.round() as i32;
         let layer = point.z.round().clamp(0.0, (WORLD_LAYERS - 1) as f32) as u32;
 
-        if !seen.insert((x, y, layer)) {
-            return;
+        let width = sanitise_width(width);
+        let radius = width.floor() as i32;
+        let width_sq = width * width;
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                // Always include the snapped voxel, even for tiny widths.
+                if !(dx == 0 && dy == 0) && (dx * dx + dy * dy) as f32 > width_sq {
+                    continue;
+                }
+                let x = cx + dx;
+                let y = cy + dy;
+                if !seen.insert((x, y, layer)) {
+                    continue;
+                }
+                let material =
+                    self.nearest_material(Vec3::new(x as f32 + 0.5, y as f32 + 0.5, layer as f32));
+                if material == Material::Air || material.is_transparent() {
+                    continue;
+                }
+                voxels.push(CurveVoxel {
+                    x,
+                    y,
+                    layer,
+                    material,
+                });
+            }
         }
-
-        let material =
-            self.nearest_material(Vec3::new(x as f32 + 0.5, y as f32 + 0.5, layer as f32));
-        if material == Material::Air || material.is_transparent() {
-            return;
-        }
-        voxels.push(CurveVoxel {
-            x,
-            y,
-            layer,
-            material,
-        });
     }
 
     /// Material of the control point nearest to a snapped voxel centre.
@@ -320,6 +423,14 @@ impl CurveWorld {
         self.curves
             .get_mut(curve)
             .is_some_and(|c| c.translate_point(point, delta))
+    }
+
+    /// Sets a control point width of curve `curve`. Marks the cache dirty.
+    pub fn set_width(&mut self, curve: usize, point: usize, width: f32) -> bool {
+        self.mark_dirty();
+        self.curves
+            .get_mut(curve)
+            .is_some_and(|c| c.set_width(point, width))
     }
 
     pub fn len(&self) -> usize {
@@ -572,5 +683,107 @@ mod tests {
 
         assert!(world.translate_point(index, 0, Vec3::new(1.0, 0.0, 0.0)));
         assert_eq!(world.revision(), 2);
+    }
+
+    #[test]
+    fn default_width_stays_a_single_voxel() {
+        let voxels = Curve::new(vec![point(4.2, 6.7, 30.0, Material::Orb)]).rasterize();
+        assert_eq!(voxels.len(), 1);
+        assert_eq!(
+            voxels[0],
+            CurveVoxel {
+                x: 4,
+                y: 7,
+                layer: 30,
+                material: Material::Orb
+            }
+        );
+    }
+
+    #[test]
+    fn width_is_lerped_between_control_points() {
+        // Two points -> a single linear span between them.
+        let linear = Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Orb).with_width(0.0),
+            point(40.0, 0.0, 20.0, Material::Orb).with_width(4.0),
+        ]);
+        assert!((linear.width_at(0.0) - 0.0).abs() < 1e-5);
+        assert!((linear.width_at(0.5) - 2.0).abs() < 1e-5);
+        assert!((linear.width_at(1.0) - 4.0).abs() < 1e-5);
+
+        // Three points -> two spans, each lerping between its own endpoints.
+        let piecewise = Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Orb).with_width(0.0),
+            point(20.0, 0.0, 20.0, Material::Orb).with_width(4.0),
+            point(40.0, 0.0, 20.0, Material::Orb).with_width(0.0),
+        ]);
+        assert!((piecewise.width_at(0.0) - 0.0).abs() < 1e-5);
+        assert!((piecewise.width_at(0.25) - 2.0).abs() < 1e-5);
+        assert!((piecewise.width_at(0.5) - 4.0).abs() < 1e-5);
+        assert!((piecewise.width_at(0.75) - 2.0).abs() < 1e-5);
+        assert!((piecewise.width_at(1.0) - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn wide_curve_stamps_a_symmetric_disc() {
+        let curve = Curve::new(vec![point(10.0, 10.0, 20.0, Material::Orb).with_width(2.0)]);
+        let voxels = curve.rasterize();
+        // Radius 2 -> 13 voxels (centre, 4 at distance 1, 4 diagonals, 4 axis-aligned at 2).
+        assert_eq!(voxels.len(), 13);
+
+        let has = |x: i32, y: i32| voxels.iter().any(|v| v.x == x && v.y == y && v.layer == 20);
+        assert!(has(10, 10));
+        assert!(has(9, 10) && has(11, 10) && has(10, 9) && has(10, 11));
+        assert!(has(9, 9) && has(11, 11) && has(9, 11) && has(11, 9));
+        assert!(has(8, 10) && has(12, 10) && has(10, 8) && has(10, 12));
+        assert!(!has(13, 10), "outside the disc radius");
+    }
+
+    #[test]
+    fn wider_curve_emits_more_voxels() {
+        let narrow = Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Orb).with_width(0.0),
+            point(20.0, 0.0, 20.0, Material::Orb).with_width(0.0),
+        ])
+        .rasterize();
+        let wide = Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Orb).with_width(3.0),
+            point(20.0, 0.0, 20.0, Material::Orb).with_width(3.0),
+        ])
+        .rasterize();
+        assert!(wide.len() > narrow.len());
+        // A wide, tapering curve still fills every layer it spans.
+        let layers: HashSet<u32> = wide.iter().map(|v| v.layer).collect();
+        assert_eq!(layers, HashSet::from([20]));
+    }
+
+    #[test]
+    fn width_is_sanitised() {
+        let base = CurvePoint::new(Vec3::ZERO, Material::Orb);
+        assert_eq!(base.width, DEFAULT_WIDTH);
+        assert_eq!(base.with_width(-3.0).width, 0.0);
+        assert_eq!(base.with_width(f32::NAN).width, 0.0);
+        assert_eq!(base.with_width(1.0e9).width, MAX_WIDTH);
+
+        let mut curve = Curve::new(vec![base]);
+        assert!(curve.set_width(0, 3.0));
+        assert_eq!(curve.points()[0].width, 3.0);
+        assert!(!curve.set_width(5, 3.0));
+        assert_eq!(Curve::new(Vec::new()).width_at(0.5), 0.0);
+    }
+
+    #[test]
+    fn width_mutation_through_world_marks_dirty() {
+        let mut world = CurveWorld::new();
+        let index = world.add(Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Orb),
+            point(10.0, 0.0, 20.0, Material::Orb),
+        ]));
+        let before = world.voxels().len();
+        let revision = world.revision();
+        assert!(world.set_width(index, 0, 4.0));
+        assert_eq!(world.revision(), revision + 1);
+        assert!(world.voxels().len() > before);
+        assert!(!world.set_width(99, 0, 4.0));
     }
 }

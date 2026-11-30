@@ -40,25 +40,30 @@ const DEMO_SPHERE_BASE_LAYER: u32 = 64;
 /// Builds the demo curves and returns the world plus the index of the curve whose
 /// middle control point `Z`/`X` move at runtime.
 fn demo_curves(centre: Vec2) -> (CurveWorld, usize) {
-    // A rising helix whose control points alternate materials, so each voxel
-    // takes the material of the nearest control point.
+    // A rising helix whose control points alternate materials and widths, so
+    // each voxel takes the nearest control point's material and the width lerps
+    // along the curve.
     let materials = [Material::Orb, Material::Stone, Material::Grass];
     let mut helix = Vec::with_capacity(14);
     for i in 0..14 {
         let t = i as f32 / 13.0;
         let angle = t * std::f32::consts::TAU * 2.0;
         let radius = 11.0 + 3.0 * (t * std::f32::consts::TAU).sin();
-        helix.push(CurvePoint::new(
-            Vec3::new(
-                centre.x + radius * angle.cos(),
-                centre.y + radius * angle.sin(),
-                46.0 + t * 46.0,
-            ),
-            materials[i % materials.len()],
-        ));
+        let width = 0.5 + 3.0 * (0.5 + 0.5 * (t * std::f32::consts::TAU).sin());
+        helix.push(
+            CurvePoint::new(
+                Vec3::new(
+                    centre.x + radius * angle.cos(),
+                    centre.y + radius * angle.sin(),
+                    46.0 + t * 46.0,
+                ),
+                materials[i % materials.len()],
+            )
+            .with_width(width),
+        );
     }
 
-    // A sweeping arc off to one side.
+    // A sweeping arc off to one side that tapers from thin to thick.
     let arc = (0..7)
         .map(|i| {
             let t = i as f32 / 6.0;
@@ -71,6 +76,7 @@ fn demo_curves(centre: Vec2) -> (CurveWorld, usize) {
                 ),
                 Material::Grass,
             )
+            .with_width(0.5 + 3.5 * t)
         })
         .collect();
 

@@ -141,10 +141,11 @@ terrain as it is lowered into the ground.
 
 ## Curves
 
-A curve is a sequence of control points, each carrying a material:
-`CurvePoint { position, material }` in `src/curves.rs`. Positions are mutable at
-runtime (`CurveWorld::set_position` / `translate_point`), so a curve can be
-reshaped without rebuilding any GPU resource by hand.
+A curve is a sequence of control points, each carrying a material and a width:
+`CurvePoint { position, material, width }` in `src/curves.rs`. Positions and
+widths are mutable at runtime (`CurveWorld::set_position` / `translate_point` /
+`set_width`), so a curve can be reshaped without rebuilding any GPU resource by
+hand.
 
 `Curve::rasterize` evaluates the points as a **clamped uniform cubic B-spline**:
 the first and last control points are repeated so the curve starts and ends
@@ -155,6 +156,10 @@ result is snapped onto the existing voxel lattice:
   segment still fills every layer it crosses,
 - every sample snaps to the nearest whole voxel (`round`), and the voxel takes
   the material of the **control point nearest to that snapped voxel**,
+- each sample carries a **width** that is linearly interpolated between the two
+  control points bracketing it along the curve; the snapped sample is stamped as
+  a voxel disc of that radius (`width < 1` covers just the snapped voxel, so
+  default widths give a one-voxel line),
 - duplicates are removed and the result is sorted for determinism.
 
 Only opaque materials are emitted (`Air` and translucent materials such as
@@ -167,9 +172,9 @@ unchanged frame. The renderer uploads one 16-byte record per curve voxel
 voxel is drawn as a quad covering exactly that voxel's footprint on its layer, so
 it shares the per-layer origin, scale and pixel snapping of the terrain and
 object passes. `src/shaders/curves.wgsl` `discard`s translucent and Air
-materials, matching the "curves are opaque only" rule. The demo helix alternates
-`Orb`/`Stone`/`Grass` control points and `Z`/`X` move its middle point up/down,
-showing the re-rasterisation.
+materials, matching the "curves are opaque only" rule. The demo helix varies
+both material and width along the curve and `Z`/`X` move its middle point
+up/down, showing the re-rasterisation.
 
 ## Projection
 

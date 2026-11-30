@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 use winit::window::Window;
 
 use voxel25d::camera::Camera;
@@ -41,6 +41,15 @@ pub struct RenderProfile {
     pub curve_instances: u32,
     pub present_mode: &'static str,
     pub frame_latency: u32,
+}
+
+/// Unit sun direction for the shader, falling back to straight up when the
+/// input is zero or non-finite.
+fn unit_or_up(direction: Vec3) -> [f32; 3] {
+    if direction.is_finite() && direction.length_squared() > 1e-12 {
+        return direction.normalize().to_array();
+    }
+    [0.0, 0.0, 1.0]
 }
 
 pub struct Renderer {
@@ -215,6 +224,16 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let compute_bind_layout =
@@ -248,6 +267,16 @@ impl Renderer {
                             ty: wgpu::BufferBindingType::Storage { read_only: false },
                             has_dynamic_offset: false,
                             min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::Rgba8Snorm,
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
                         },
                         count: None,
                     },
@@ -342,6 +371,16 @@ impl Renderer {
                             ty: wgpu::BufferBindingType::Storage { read_only: true },
                             has_dynamic_offset: false,
                             min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
                         },
                         count: None,
                     },
@@ -958,7 +997,7 @@ impl Renderer {
             .layer_scale(MAX_TERRAIN_HEIGHT as f32, camera.zoom())
             .unwrap_or(camera.zoom() * projection.focal);
         let coverage_x = viewport.x / (CHUNK_SIZE as f32 * scale);
-        let coverage_y = (viewport.y) / (CHUNK_SIZE as f32 * scale); 
+        let coverage_y = (viewport.y) / (CHUNK_SIZE as f32 * scale);
         let radius = (coverage_x.max(coverage_y) * 0.5).ceil().clamp(1.0, 4.0) as i32;
 
         let camera_pos = camera.position;
@@ -1083,6 +1122,8 @@ impl Renderer {
                 y: voxel.y,
                 layer: voxel.layer,
                 material: voxel.material.id() as u32,
+                normal: voxel.normal,
+                _padding: 0.0,
             })
             .collect();
         self.queue
@@ -1090,12 +1131,15 @@ impl Renderer {
     }
 
     /// Renders one frame. Recoverable surface problems are handled internally.
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         camera: &Camera,
         projection: &Projection,
         snap: bool,
         fps: u32,
+        show_normals: bool,
+        sun_direction: Vec3,
         objects: &ObjectWorld,
         curves: &mut CurveWorld,
     ) {
@@ -1123,7 +1167,10 @@ impl Renderer {
             layer_count: active_layer_count,
             layer_height: projection.layer_height,
             fps,
-            _padding: [0; 2],
+            show_normals: u32::from(show_normals),
+            _pad0: 0.0,
+            sun_direction: unit_or_up(sun_direction),
+            _pad1: 0.0,
         };
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));

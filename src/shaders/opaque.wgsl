@@ -1,10 +1,10 @@
 // Opaque layer render pass.
 //
 // One instanced quad per layer, per chunk. The quad only bounds the layer on
-// screen. Per-voxel work happens in the fragment shader: look up the material,
-// discard Air and translucent materials, otherwise write colour + the layer's
-// depth. The hardware depth test resolves per-pixel occlusion between layers.
-// There is no voxel geometry.
+// screen. Per-voxel work happens in the fragment shader: look up the material
+// and its surface normal, discard Air and translucent materials, otherwise
+// write colour + the layer's depth. The hardware depth test resolves per-pixel
+// occlusion between layers. There is no voxel geometry.
 //
 // Layers are drawn nearest (highest) first for early depth rejection.
 //
@@ -22,7 +22,10 @@ struct Globals {
     layer_count: u32,
     layer_height: f32,
     fps: u32,
-    _padding: u32,
+    show_normals: u32,
+    _pad0: f32,
+    sun_direction: vec3<f32>,
+    _pad1: f32,
 };
 
 struct ChunkUniform {
@@ -33,6 +36,8 @@ struct ChunkUniform {
 // Edge length of each material's cubic albedo block. Mirrors
 // `MATERIAL_TEXTURE_SIZE` in src/textures.rs.
 const TEXTURE_SIZE: u32 = 16u;
+// Fraction of the albedo kept where the surface faces away from the sun.
+const AMBIENT: f32 = 0.35;
 
 @group(0) @binding(0) var<uniform> g: Globals;
 // Opacity in `.a` per material id.
@@ -43,6 +48,8 @@ const TEXTURE_SIZE: u32 = 16u;
 @group(0) @binding(5) var<uniform> chunk: ChunkUniform;
 // One cubic albedo block per material, stacked along the depth axis.
 @group(0) @binding(6) var material_textures: texture_3d<f32>;
+// Per-voxel surface normal, same layout as `layers`.
+@group(0) @binding(7) var chunk_normals: texture_2d_array<f32>;
 
 // Per-layer origins are uploaded from the shared src/projection.rs implementation.
 struct VsOut {
@@ -123,8 +130,20 @@ fn material_color(material: u32, world: vec3<i32>) -> vec4<f32> {
     return vec4<f32>(textureLoad(material_textures, coord, 0).rgb, palette[material].a);
 }
 
-// Samples the chunk texture for the pixel covered by `in`. Discards out-of-bounds
-// pixels (which are outside the chunk's non-Air bounds and should not draw).
+// Directional shading from the voxel normal. The normal overlay replaces the
+// shaded albedo with the classic RGB normal encoding so the whole field can be
+// inspected.
+fn shade(normal: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
+    if g.show_normals != 0u {
+        return normal * 0.5 + vec3<f32>(0.5);
+    }
+    let diffuse = max(dot(normal, g.sun_direction), 0.0);
+    return albedo * (AMBIENT + (1.0 - AMBIENT) * diffuse);
+}
+
+// Samples the chunk textures for the pixel covered by `in`. Discards
+// out-of-bounds pixels (which are outside the chunk's non-Air bounds and should
+// not draw).
 fn sample_voxel(in: VsOut) -> vec4<f32> {
     let d = layer_depth(in.layer);
     let scale = layer_scale(d);
@@ -138,10 +157,12 @@ fn sample_voxel(in: VsOut) -> vec4<f32> {
     }
 
     let material = textureLoad(layers, texel, i32(in.layer), 0).r;
+    let normal = textureLoad(chunk_normals, texel, i32(in.layer), 0).xyz;
     // World texel coordinates keep the texture continuous across chunk borders.
     let world_texel = texel + vec2<i32>(chunk.offset);
     let world = vec3<i32>(world_texel.x, world_texel.y, i32(in.layer));
-    return material_color(material, world);
+    let color = material_color(material, world);
+    return vec4<f32>(shade(normal, color.rgb), color.a);
 }
 
 // Opaque pass: nearest (highest) layer first, for early depth rejection.

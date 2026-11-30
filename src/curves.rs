@@ -18,6 +18,7 @@ use std::collections::HashSet;
 
 use glam::Vec3;
 
+use crate::normals;
 use crate::world::{Material, WORLD_LAYERS};
 
 /// Samples taken per B-spline segment when rasterising onto voxels. More samples
@@ -73,12 +74,15 @@ impl CurvePoint {
 /// One opaque voxel produced by rasterising a curve. Coordinates are whole
 /// world voxels and `layer` is the world layer, so the renderer can project the
 /// voxel with the shared layer projection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CurveVoxel {
     pub x: i32,
     pub y: i32,
     pub layer: u32,
     pub material: Material,
+    /// Surface normal of the curve tube at this voxel. See
+    /// [`Curve::curve_normal`] for the method.
+    pub normal: [f32; 3],
 }
 
 /// A curve defined by a sequence of control points.
@@ -204,6 +208,7 @@ impl Curve {
             let mut seen = HashSet::new();
             self.emit_disc(
                 self.points[0].position,
+                Vec3::ZERO,
                 self.points[0].width,
                 &mut seen,
                 &mut voxels,
@@ -281,6 +286,7 @@ impl Curve {
             return;
         }
         let dz = b.position.z - a.position.z;
+        let tangent = b.position - a.position;
         for layer in lo as i32..=hi as i32 {
             let t = if dz.abs() > f32::EPSILON {
                 (layer as f32 - a.position.z) / dz
@@ -290,8 +296,28 @@ impl Curve {
             .clamp(0.0, 1.0);
             let point = a.position.lerp(b.position, t);
             let width = a.width + (b.width - a.width) * t;
-            self.emit_disc(point, width, seen, voxels);
+            self.emit_disc(point, tangent, width, seen, voxels);
         }
+    }
+
+    /// Surface normal for a curve voxel.
+    ///
+    /// The curve is a thin tube swept along the spline, so the normal is the
+    /// radial direction from the voxelised spline axis to the voxel, made
+    /// perpendicular to the local tangent. Because a voxel is rendered as a
+    /// single pixel seen from above, that radial is biased toward `+z` so the
+    /// visible top of the ribbon faces the viewer. Voxels on the axis have no
+    /// radial and use pure `+z`.
+    fn curve_normal(axis: Vec3, tangent: Vec3, centre: Vec3) -> [f32; 3] {
+        let offset = centre - axis;
+        let tangent = if tangent.is_finite() && tangent.length_squared() > 1e-6 {
+            tangent.normalize()
+        } else {
+            Vec3::Z
+        };
+        let perpendicular = offset - tangent * offset.dot(tangent);
+        let radial = perpendicular.normalize_or_zero();
+        normals::normalise_or_up(Vec3::Z + radial)
     }
 
     /// Snaps a world position to the nearest whole voxel and stamps a voxel disc
@@ -301,6 +327,7 @@ impl Curve {
     fn emit_disc(
         &self,
         point: Vec3,
+        tangent: Vec3,
         width: f32,
         seen: &mut HashSet<(i32, i32, u32)>,
         voxels: &mut Vec<CurveVoxel>,
@@ -311,6 +338,8 @@ impl Curve {
         let cx = point.x.round() as i32;
         let cy = point.y.round() as i32;
         let layer = point.z.round().clamp(0.0, (WORLD_LAYERS - 1) as f32) as u32;
+        // The voxelised curve axis: the snapped sample centre on this layer.
+        let axis = Vec3::new(cx as f32 + 0.5, cy as f32 + 0.5, layer as f32);
 
         let width = sanitise_width(width);
         let radius = width.floor() as i32;
@@ -326,8 +355,8 @@ impl Curve {
                 if !seen.insert((x, y, layer)) {
                     continue;
                 }
-                let material =
-                    self.nearest_material(Vec3::new(x as f32 + 0.5, y as f32 + 0.5, layer as f32));
+                let centre = Vec3::new(x as f32 + 0.5, y as f32 + 0.5, layer as f32);
+                let material = self.nearest_material(centre);
                 if material == Material::Air || material.is_transparent() {
                     continue;
                 }
@@ -336,6 +365,7 @@ impl Curve {
                     y,
                     layer,
                     material,
+                    normal: Self::curve_normal(axis, tangent, centre),
                 });
             }
         }
@@ -493,15 +523,12 @@ mod tests {
     fn single_point_curve_draws_one_voxel() {
         let voxels = Curve::new(vec![point(3.4, -2.6, 5.0, Material::Orb)]).rasterize();
         assert_eq!(voxels.len(), 1);
+        let voxel = voxels[0];
         assert_eq!(
-            voxels[0],
-            CurveVoxel {
-                x: 3,
-                y: -3,
-                layer: 5,
-                material: Material::Orb
-            }
+            (voxel.x, voxel.y, voxel.layer, voxel.material),
+            (3, -3, 5, Material::Orb)
         );
+        assert_eq!(voxel.normal, normals::UP);
     }
 
     #[test]
@@ -689,15 +716,54 @@ mod tests {
     fn default_width_stays_a_single_voxel() {
         let voxels = Curve::new(vec![point(4.2, 6.7, 30.0, Material::Orb)]).rasterize();
         assert_eq!(voxels.len(), 1);
+        let voxel = voxels[0];
         assert_eq!(
-            voxels[0],
-            CurveVoxel {
-                x: 4,
-                y: 7,
-                layer: 30,
-                material: Material::Orb
-            }
+            (voxel.x, voxel.y, voxel.layer, voxel.material),
+            (4, 7, 30, Material::Orb)
         );
+        // A single voxel has no tube radial, so it points straight up.
+        assert_eq!(voxel.normal, normals::UP);
+    }
+
+    #[test]
+    fn curve_normals_tilt_away_from_the_axis() {
+        // A wide, flat curve: the centre voxel points up, the rim voxels tilt
+        // toward their side of the ribbon. Voxels along the tangent have no
+        // radial and stay up.
+        let voxels =
+            Curve::new(vec![point(10.0, 10.0, 20.0, Material::Orb).with_width(2.0)]).rasterize();
+        let find = |x, y| {
+            voxels
+                .iter()
+                .find(|v| v.x == x && v.y == y)
+                .copied()
+                .expect("voxel")
+        };
+        let centre = find(10, 10);
+        assert_eq!(centre.normal, normals::UP);
+        let right = find(11, 10);
+        assert!(right.normal[0] > 0.5, "{:?}", right.normal);
+        let left = find(9, 10);
+        assert!(left.normal[0] < -0.5, "{:?}", left.normal);
+        let down = find(10, 11);
+        assert!(down.normal[1] > 0.5, "{:?}", down.normal);
+        for voxel in &voxels {
+            let n = Vec3::from_array(voxel.normal);
+            assert!((n.length() - 1.0).abs() < 1e-4);
+            assert!(n.z > 0.0, "the visible top of the ribbon faces up");
+        }
+    }
+
+    #[test]
+    fn vertical_curve_normals_stay_up() {
+        let voxels = Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Orb),
+            point(0.0, 0.0, 24.0, Material::Orb),
+            point(0.0, 0.0, 30.0, Material::Orb),
+        ])
+        .rasterize();
+        let top = voxels.iter().max_by_key(|v| v.layer).expect("voxels");
+        assert!(top.normal[2] > 0.9, "{:?}", top.normal);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use voxel25d::normals;
 use voxel25d::objects::ObjectType;
 use voxel25d::textures::TextureSet;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos, WORLD_LAYERS};
@@ -218,6 +219,7 @@ pub fn object_type_gpu(
             depth_or_array_layers: layers,
         },
     );
+    let normal_view = object_normal_texture(device, queue, template, padded_row_bytes);
     let bounds = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("object layer bounds"),
         size: (layers as u64) * std::mem::size_of::<[u32; 4]>() as u64,
@@ -256,6 +258,10 @@ pub fn object_type_gpu(
                 binding: 2,
                 resource: bounds.as_entire_binding(),
             },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&normal_view),
+            },
         ],
     });
     ObjectTypeGpu {
@@ -266,6 +272,7 @@ pub fn object_type_gpu(
 
 pub fn chunk(shared: &ChunkShared<'_>, chunk: ChunkPos) -> ChunkRender {
     let layer_view = chunk_texture(shared.device);
+    let normal_view = chunk_normal_texture(shared.device);
     let offset = chunk.world_offset();
     let chunk_offset = ChunkUniform {
         offset: [offset[0] as f32, offset[1] as f32],
@@ -307,6 +314,10 @@ pub fn chunk(shared: &ChunkShared<'_>, chunk: ChunkPos) -> ChunkRender {
                 binding: 2,
                 resource: layer_bounds.as_entire_binding(),
             },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&normal_view),
+            },
         ],
     });
     let mut encoder = shared
@@ -321,10 +332,11 @@ pub fn chunk(shared: &ChunkShared<'_>, chunk: ChunkPos) -> ChunkRender {
         });
         pass.set_pipeline(shared.compute_pipeline);
         pass.set_bind_group(0, &fill_bind_group, &[]);
+        // One invocation per column; the shader walks every generated layer.
         pass.dispatch_workgroups(
             CHUNK_SIZE.div_ceil(super::types::FILL_WORKGROUP_SIZE),
             CHUNK_SIZE.div_ceil(super::types::FILL_WORKGROUP_SIZE),
-            voxel25d::world::MAX_TERRAIN_HEIGHT + 1,
+            1,
         );
     }
     shared.queue.submit(Some(encoder.finish()));
@@ -360,6 +372,10 @@ pub fn chunk(shared: &ChunkShared<'_>, chunk: ChunkPos) -> ChunkRender {
                 binding: 6,
                 resource: wgpu::BindingResource::TextureView(shared.material_texture_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&normal_view),
+            },
         ],
     });
     ChunkRender { bind_group }
@@ -377,6 +393,91 @@ fn chunk_texture(device: &wgpu::Device) -> wgpu::TextureView {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::R32Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+        view_formats: &[],
+    });
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    })
+}
+
+/// Uploads an object type's generated per-voxel normals as an `Rgba8Snorm`
+/// `texture_2d_array`, one texel per local voxel.
+fn object_normal_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    template: &voxel25d::objects::ObjectTemplate,
+    padded_row_bytes: u32,
+) -> wgpu::TextureView {
+    let [width, height, layers] = template.size;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("object type normals"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: layers,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Snorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut data = vec![0u8; (padded_row_bytes * height * layers) as usize];
+    for layer in 0..layers {
+        for y in 0..height {
+            for x in 0..width {
+                let index = ((layer * height + y) * width + x) as usize;
+                let normal = template.normals[index];
+                let dst = ((layer * height + y) * padded_row_bytes + x * 4) as usize;
+                data[dst] = normals::snorm8(normal[0]);
+                data[dst + 1] = normals::snorm8(normal[1]);
+                data[dst + 2] = normals::snorm8(normal[2]);
+                data[dst + 3] = 0;
+            }
+        }
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded_row_bytes),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: layers,
+        },
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    })
+}
+
+/// The chunk's per-voxel surface normals, written by the generation compute
+/// pass and sampled by the terrain render passes.
+fn chunk_normal_texture(device: &wgpu::Device) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("voxel chunk normals"),
+        size: wgpu::Extent3d {
+            width: CHUNK_SIZE,
+            height: CHUNK_SIZE,
+            depth_or_array_layers: WORLD_LAYERS,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Snorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
         view_formats: &[],
     });

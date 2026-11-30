@@ -4,8 +4,10 @@
 
 pub mod camera;
 pub mod curves;
+pub mod normals;
 pub mod object_defs;
 pub mod objects;
 pub mod projection;
+pub mod sun;
 pub mod textures;
 pub mod world;

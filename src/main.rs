@@ -1,7 +1,7 @@
 //! GPU-first 2.5D voxel renderer prototype.
 //!
 //! Controls: WASD / arrows move, mouse wheel zooms, P toggles pixel snapping,
-//! Esc quits.
+//! N toggles the normal overlay, `[` / `]` rotate the sun, Esc quits.
 
 mod gpu;
 
@@ -23,6 +23,7 @@ use voxel25d::curves::{Curve, CurvePoint, CurveWorld};
 use voxel25d::object_defs;
 use voxel25d::objects::{Object, ObjectType, ObjectWorld};
 use voxel25d::projection::Projection;
+use voxel25d::sun::{ROTATE_STEP, Sun};
 use voxel25d::world::{self, Material};
 
 /// Camera speed in voxels per second at zoom 1.
@@ -122,6 +123,8 @@ struct App {
     demo_curve: usize,
     demo_curve_point: usize,
     snap: bool,
+    show_normals: bool,
+    sun: Sun,
     keys: HashSet<KeyCode>,
     last_frame: Instant,
     fps: f32,
@@ -130,7 +133,7 @@ struct App {
 }
 
 impl App {
-    fn new(profile_seconds: Option<f32>, window_size: (u32, u32)) -> Self {
+    fn new(profile_seconds: Option<f32>, window_size: (u32, u32), show_normals: bool) -> Self {
         // The world is infinite, so start at the centre of chunk (0, 0).
         let centre = Vec2::new(world::CHUNK_SIZE as f32, world::CHUNK_SIZE as f32) * 0.5;
         let sphere = ObjectType::from_name(object_defs::SPHERE).expect("sphere must be registered");
@@ -169,6 +172,8 @@ impl App {
             demo_curve,
             demo_curve_point,
             snap: true,
+            show_normals,
+            sun: Sun::default(),
             keys: HashSet::new(),
             last_frame: Instant::now(),
             fps: 60.0,
@@ -258,6 +263,22 @@ impl ApplicationHandler for App {
                                     ));
                                 }
                             }
+                            if code == KeyCode::KeyN && !event.repeat {
+                                self.show_normals = !self.show_normals;
+                                if let Some(w) = &self.window {
+                                    let mode = if self.show_normals { "on" } else { "off" };
+                                    w.set_title(&format!(
+                                        "GPU 2.5D voxel renderer - normal overlay {mode}"
+                                    ));
+                                }
+                            }
+                            // Holding either key sweeps the sun around +z.
+                            if code == KeyCode::BracketLeft {
+                                self.sun.rotate(ROTATE_STEP);
+                            }
+                            if code == KeyCode::BracketRight {
+                                self.sun.rotate(-ROTATE_STEP);
+                            }
                             if code == KeyCode::KeyE || code == KeyCode::KeyQ {
                                 let delta = if code == KeyCode::KeyE { 1 } else { -1 };
                                 self.objects.nudge_layer(self.demo_object, delta);
@@ -300,6 +321,8 @@ impl ApplicationHandler for App {
                         &self.projection,
                         self.snap,
                         self.fps.round() as u32,
+                        self.show_normals,
+                        self.sun.direction(),
                         &self.objects,
                         &mut self.curves,
                     );
@@ -350,6 +373,7 @@ fn main() {
     let mut profile_seconds = None;
     let mut width = 1280u32;
     let mut height = 720u32;
+    let mut show_normals = false;
     let args = std::env::args().skip(1);
     for arg in args {
         if let Some(value) = arg.strip_prefix("--profile=") {
@@ -360,6 +384,8 @@ fn main() {
                     std::process::exit(2);
                 }
             }
+        } else if arg == "--normals" {
+            show_normals = true;
         } else if let Some(value) = arg.strip_prefix("--width=") {
             match value.parse::<u32>() {
                 Ok(value) if value > 0 => width = value,
@@ -390,7 +416,7 @@ fn main() {
         }
     };
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App::new(profile_seconds, (width, height));
+    let mut app = App::new(profile_seconds, (width, height), show_normals);
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("event loop error: {e}");
         std::process::exit(1);

@@ -110,3 +110,32 @@ fn blit_pass_parses_and_validates() {
     assert!(entry_points.contains(&"vs_blit".to_string()));
     assert!(entry_points.contains(&"fs_blit".to_string()));
 }
+
+#[test]
+fn render_passes_share_the_lighting_uniforms() {
+    // Globals is duplicated per pass (WGSL has no `#include`), so every render
+    // pass must agree on the normal-overlay flag and the sun direction.
+    for source in [
+        include_str!("../src/shaders/opaque.wgsl"),
+        include_str!("../src/shaders/transparent.wgsl"),
+        include_str!("../src/shaders/objects.wgsl"),
+        include_str!("../src/shaders/curves.wgsl"),
+    ] {
+        assert!(source.contains("show_normals: u32"));
+        assert!(source.contains("sun_direction: vec3<f32>"));
+        assert!(source.contains("fn shade("));
+    }
+}
+
+#[test]
+fn terrain_generator_writes_normals() {
+    let source = include_str!("../src/shaders/terrain.wgsl");
+    assert!(source.contains("texture_storage_2d_array<rgba8snorm, write>"));
+    assert!(source.contains("chunk_normals"));
+    // The generated layer count must match the CPU cull height.
+    let expected = format!(
+        "const GENERATED_LAYERS: u32 = {}u;",
+        voxel25d::world::MAX_TERRAIN_HEIGHT + 1
+    );
+    assert!(source.contains(&expected));
+}

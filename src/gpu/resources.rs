@@ -1,10 +1,53 @@
 use voxel25d::objects::ObjectType;
+use voxel25d::textures::TextureSet;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos, WORLD_LAYERS};
 
 use super::types::{
     ChunkRender, ChunkShared, ChunkUniform, CurveVoxelGpu, ObjectInstanceGpu, ObjectTypeGpu,
     ObjectTypeUniform,
 };
+
+/// Uploads the per-material 3D albedo blocks as one stacked `texture_3d`.
+pub fn material_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    set: &TextureSet,
+) -> wgpu::Texture {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("material textures"),
+        size: wgpu::Extent3d {
+            width: set.size,
+            height: set.size,
+            depth_or_array_layers: set.depth(),
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &set.rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(set.bytes_per_slice()),
+            rows_per_image: Some(set.size),
+        },
+        wgpu::Extent3d {
+            width: set.size,
+            height: set.size,
+            depth_or_array_layers: set.depth(),
+        },
+    );
+    texture
+}
 
 pub fn depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     device
@@ -50,6 +93,7 @@ pub fn curve_globals_bind_group(
     palette: &wgpu::Buffer,
     origins: &wgpu::Buffer,
     voxels: &wgpu::Buffer,
+    material_textures: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("curve globals bind group"),
@@ -71,6 +115,10 @@ pub fn curve_globals_bind_group(
                 binding: 3,
                 resource: voxels.as_entire_binding(),
             },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(material_textures),
+            },
         ],
     })
 }
@@ -82,6 +130,7 @@ pub fn object_globals_bind_group(
     palette: &wgpu::Buffer,
     origins: &wgpu::Buffer,
     instances: &wgpu::Buffer,
+    material_textures: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("object globals bind group"),
@@ -102,6 +151,10 @@ pub fn object_globals_bind_group(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: instances.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(material_textures),
             },
         ],
     })
@@ -302,6 +355,10 @@ pub fn chunk(shared: &ChunkShared<'_>, chunk: ChunkPos) -> ChunkRender {
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: chunk_offset_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(shared.material_texture_view),
             },
         ],
     });

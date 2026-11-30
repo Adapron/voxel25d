@@ -30,13 +30,19 @@ struct ChunkUniform {
     _padding: vec2<f32>,
 };
 
+// Edge length of each material's cubic albedo block. Mirrors
+// `MATERIAL_TEXTURE_SIZE` in src/textures.rs.
+const TEXTURE_SIZE: u32 = 16u;
+
 @group(0) @binding(0) var<uniform> g: Globals;
-// [primary, secondary] colour per material id.
-@group(0) @binding(1) var<uniform> palette: array<vec4<f32>, 16>;
+// Opacity in `.a` per material id.
+@group(0) @binding(1) var<uniform> palette: array<vec4<f32>, 8>;
 @group(0) @binding(2) var layers: texture_2d_array<u32>;
 @group(0) @binding(3) var<storage, read> layer_bounds: array<vec4<u32>, 120>;
 @group(0) @binding(4) var<uniform> layer_origins: array<vec4<f32>, 60>;
 @group(0) @binding(5) var<uniform> chunk: ChunkUniform;
+// One cubic albedo block per material, stacked along the depth axis.
+@group(0) @binding(6) var material_textures: texture_3d<f32>;
 
 // Per-layer origins are uploaded from the shared src/projection.rs implementation.
 struct VsOut {
@@ -98,15 +104,28 @@ fn project_vertex(vi: u32, layer: u32) -> VsOut {
     return out;
 }
 
-// The material id and checkerboard parity of the voxel under a pixel.
-struct Voxel {
-    material: u32,
-    checker: bool,
+// Positive remainder so negative world coordinates still map into [0, modulus).
+fn positive_mod(value: i32, modulus: i32) -> i32 {
+    return ((value % modulus) + modulus) % modulus;
+}
+
+// Repeating 3D albedo lookup. `world` is the voxel's whole-world coordinate, so
+// a material at (x, y, z) samples its texture at (x mod size, y mod size,
+// z mod size). The material's alpha still comes from the palette, preserving the
+// Air/translucent/opaque split.
+fn material_color(material: u32, world: vec3<i32>) -> vec4<f32> {
+    let size = i32(TEXTURE_SIZE);
+    let coord = vec3<i32>(
+        positive_mod(world.x, size),
+        positive_mod(world.y, size),
+        i32(material) * size + positive_mod(world.z, size),
+    );
+    return vec4<f32>(textureLoad(material_textures, coord, 0).rgb, palette[material].a);
 }
 
 // Samples the chunk texture for the pixel covered by `in`. Discards out-of-bounds
 // pixels (which are outside the chunk's non-Air bounds and should not draw).
-fn sample_voxel(in: VsOut) -> Voxel {
+fn sample_voxel(in: VsOut) -> vec4<f32> {
     let d = layer_depth(in.layer);
     let scale = layer_scale(d);
     let origin = layer_origin(in.layer) + chunk.offset * scale;
@@ -119,20 +138,10 @@ fn sample_voxel(in: VsOut) -> Voxel {
     }
 
     let material = textureLoad(layers, texel, i32(in.layer), 0).r;
-    // Checkerboard uses world texel coordinates so it stays continuous across
-    // chunk boundaries.
+    // World texel coordinates keep the texture continuous across chunk borders.
     let world_texel = texel + vec2<i32>(chunk.offset);
-    let checker = u32((world_texel.x + world_texel.y) & 1) == 1u;
-    return Voxel(material, checker);
-}
-
-// Resolves the palette colour (with checkerboard) for a sampled voxel.
-fn voxel_color(v: Voxel) -> vec4<f32> {
-    var color = palette[v.material * 2u];
-    if v.checker {
-        color = palette[v.material * 2u + 1u];
-    }
-    return color;
+    let world = vec3<i32>(world_texel.x, world_texel.y, i32(in.layer));
+    return material_color(material, world);
 }
 
 // Opaque pass: nearest (highest) layer first, for early depth rejection.
@@ -143,7 +152,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let color = voxel_color(sample_voxel(in));
+    let color = sample_voxel(in);
     if color.a < 1.0 {
         discard; // Air and transparent materials go through the transparent pass
     }

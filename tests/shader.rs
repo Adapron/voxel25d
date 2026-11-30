@@ -57,7 +57,7 @@ fn terrain_compute_parses_and_validates() {
 
 #[test]
 fn rust_and_wgsl_agree_on_palette_size() {
-    let slots = voxel25d::world::MATERIAL_SLOTS * 2;
+    let slots = voxel25d::world::MATERIAL_SLOTS;
     let expected = format!("array<vec4<f32>, {slots}>");
     for source in [
         include_str!("../src/shaders/opaque.wgsl"),
@@ -66,6 +66,23 @@ fn rust_and_wgsl_agree_on_palette_size() {
         include_str!("../src/shaders/curves.wgsl"),
     ] {
         assert!(source.contains(&expected));
+    }
+}
+
+#[test]
+fn rust_and_wgsl_agree_on_material_texture_size() {
+    let expected = format!(
+        "const TEXTURE_SIZE: u32 = {}u;",
+        voxel25d::textures::MATERIAL_TEXTURE_SIZE
+    );
+    for source in [
+        include_str!("../src/shaders/opaque.wgsl"),
+        include_str!("../src/shaders/transparent.wgsl"),
+        include_str!("../src/shaders/objects.wgsl"),
+        include_str!("../src/shaders/curves.wgsl"),
+    ] {
+        assert!(source.contains(&expected));
+        assert!(source.contains("texture_3d<f32>"));
     }
 }
 

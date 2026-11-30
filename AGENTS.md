@@ -9,6 +9,7 @@ Keep this GPU-first 2.5D voxel prototype small, deterministic, and testable. Pre
 - `src/camera.rs`: CPU camera state and zoom/translation behavior.
 - `src/projection.rs`: authoritative CPU projection, pixel snapping, fixed-point helpers, and projection tests.
 - `src/world.rs`: deterministic material and chunk-layout data.
+- `src/textures.rs`: per-material repeating 3D albedo assets (`assets/textures/*.vtex`) and their packed GPU layout.
 - `src/objects.rs`: CPU object model (`Object { kind, position }`, `ObjectWorld`) and the object-type registry handle.
 - `src/object_defs.rs`: object type definitions — one template builder per shape plus the `DEFINITIONS` registry map. Add new object types here only.
 - `src/curves.rs`: CPU curve model (`Curve`, `CurveWorld`), clamped uniform cubic B-spline evaluation, and snapping onto the voxel lattice.
@@ -21,7 +22,7 @@ Keep this GPU-first 2.5D voxel prototype small, deterministic, and testable. Pre
 ## Invariants
 
 - CPU projection in `src/projection.rs` and GPU projection in `src/shaders/opaque.wgsl`, `src/shaders/transparent.wgsl`, `src/shaders/objects.wgsl` and `src/shaders/curves.wgsl` must remain identical. Update all and add or update tests for projection, snapping, or depth changes.
-- The palette, material IDs, texture dimensions, layer count, and uniform layouts must agree across Rust and WGSL.
+- The palette, material IDs, texture dimensions, layer count, and uniform layouts must agree across Rust and WGSL. Material albedo is a repeating `texture_3d` packed as one `MATERIAL_TEXTURE_SIZE` cube per slot; keep `TEXTURE_SIZE` in the WGSL passes and `MATERIAL_TEXTURE_SIZE` in Rust in sync.
 - Air is material ID 0 and must remain the only non-drawing material (alpha 0). A material with `0 < alpha < 1` is transparent and is rendered by the transparent pass; a material with `alpha == 1` is opaque.
 - Never add a CPU copy of the full voxel grid or GPU readback. Voxel material ids are generated on the GPU by `src/shaders/terrain.wgsl` and never pass through the CPU.
 - Object instances are only a type plus a position on the CPU. Upload one shared texture and bounds table per object type; never upload a texture per instance, and keep the per-frame instance upload O(number of objects). Object projection must use the same layer origins and linear depth as terrain.

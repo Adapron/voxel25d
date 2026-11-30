@@ -83,13 +83,21 @@ impl App {
         let sphere = ObjectType::from_name(object_defs::SPHERE).expect("sphere must be registered");
         let [sphere_w, sphere_h, _] = sphere.dimensions();
         let mut objects = ObjectWorld::new();
-        let demo_object = objects.add(Object::new(
+        objects.add(Object::new(
             sphere,
             Vec3::new(
                 centre.x - (sphere_w / 2) as f32,
                 centre.y - (sphere_h / 2) as f32,
                 DEMO_SPHERE_BASE_LAYER as f32,
             ),
+        ));
+        objects.add(Object::new(
+            ObjectType::from_name("cube").expect("cube must be registered"),
+            Vec3::new(0.0, 20.0, 64.0),
+        ));
+        let demo_object = objects.add(Object::new(
+            ObjectType::from_name("cylinder").expect("cylinder must be registered"),
+            Vec3::new(20.0, 0.0, 64.0),
         ));
         Self {
             window: None,

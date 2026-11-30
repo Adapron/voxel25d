@@ -34,10 +34,64 @@ pub struct ObjectDefinition {
 }
 
 /// Every object type the renderer knows about.
-pub const DEFINITIONS: &[ObjectDefinition] = &[ObjectDefinition {
-    name: SPHERE,
-    build: sphere,
-}];
+pub const DEFINITIONS: &[ObjectDefinition] = &[
+    ObjectDefinition {
+        name: SPHERE,
+        build: sphere,
+    },
+    ObjectDefinition {
+        name: "cube",
+        
+build: || {
+            let side = SPHERE_DIAMETER;
+            let voxels = vec![Material::Orb.id() as u32; (side * side * side) as usize];
+            let bounds = vec![[0, 0, side, side]; side as usize];
+
+            ObjectTemplate {
+                size: [side, side, side],
+                voxels,
+                bounds,
+            }
+        },
+    },
+    ObjectDefinition {
+        name: "cylinder",
+        build: || {
+            let side = SPHERE_DIAMETER;
+            let height = SPHERE_DIAMETER * 4;
+            let mut voxels = vec![Material::Air.id() as u32; (side * side * height) as usize];
+            let mut bounds = vec![[side, side, 0, 0]; height as usize];
+            let radius_sq = (side as f32 * 0.5).powi(2);
+            for z in 0..height {
+                for y in 0..side {
+                    for x in 0..side {
+                        let offset = Vec3::new(
+                            x as f32 + 0.5 - side as f32 * 0.5,
+                            y as f32 + 0.5 - side as f32 * 0.5,
+                            0.0,
+                        );
+                        if offset.length_squared() > radius_sq {
+                            continue;
+                        }
+                        let index = ((z * side + y) * side + x) as usize;
+                        voxels[index] = Material::Orb.id() as u32;
+                        let b = &mut bounds[z as usize];
+                        b[0] = b[0].min(x);
+                        b[1] = b[1].min(y);
+                        b[2] = b[2].max(x + 1);
+                        b[3] = b[3].max(y + 1);
+                    }
+                }
+            }
+
+            ObjectTemplate {
+                size: [side, side, height],
+                voxels,
+                bounds,
+            }
+        },
+    }
+];
 
 /// The name -> generated-template map, built once on first use.
 pub fn registry() -> &'static [ObjectEntry] {
@@ -169,5 +223,24 @@ mod tests {
         assert!(built.iter().any(|entry| entry.name == SPHERE));
         // Same backing storage on repeated calls.
         assert!(std::ptr::eq(built, registry()));
+    }
+
+    #[test]
+    fn cylinder_uses_extended_height() {
+        let cylinder = registry()
+            .iter()
+            .find(|entry| entry.name == "cylinder")
+            .expect("cylinder must be registered");
+        let height = SPHERE_DIAMETER * 4;
+
+        assert_eq!(
+            cylinder.template.size,
+            [SPHERE_DIAMETER, SPHERE_DIAMETER, height]
+        );
+        assert_eq!(
+            cylinder.template.voxels.len(),
+            (SPHERE_DIAMETER * SPHERE_DIAMETER * height) as usize
+        );
+        assert_eq!(cylinder.template.bounds.len(), height as usize);
     }
 }

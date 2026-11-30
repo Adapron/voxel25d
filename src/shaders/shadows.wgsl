@@ -232,9 +232,7 @@ fn sun_blocked(start: vec3<f32>) -> bool {
         if cell.z >= i32(WORLD_LAYERS) {
             return false; // above every caster
         }
-        if occludes(cell.x, cell.y, cell.z) {
-            return true;
-        }
+        
 
         // Advance across the nearest voxel boundary.
         var axis = 0u;
@@ -260,6 +258,9 @@ fn sun_blocked(start: vec3<f32>) -> bool {
         }
         if travelled > MAX_DISTANCE {
             return false;
+        }
+        if i>1 && occludes(cell.x, cell.y, cell.z) {
+            return true;
         }
     }
     return false;
@@ -349,10 +350,11 @@ fn cs_shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
         if !caster_bit(gid.x, gid.y, z) {
             continue;
         }
-        var blocked = z + 1u < WORLD_LAYERS && caster_bit(gid.x, gid.y, z + 1u);
+        var blocked = false;
         if !blocked {
             // Top face of this run: the surface a sun ray leaves from.
-            let start = vec3<f32>(f32(wx) + 0.5, f32(wy) + 0.5, f32(z) + 1.0);
+            let start = vec3<f32>(f32(wx) + 0.5, f32(wy) + 0.5, f32(z)+0.1);
+            
             blocked = sun_blocked(start);
         }
         if !blocked {

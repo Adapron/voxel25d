@@ -958,13 +958,13 @@ impl Renderer {
             .layer_scale(MAX_TERRAIN_HEIGHT as f32, camera.zoom())
             .unwrap_or(camera.zoom() * projection.focal);
         let coverage_x = viewport.x / (CHUNK_SIZE as f32 * scale);
-        let coverage_y = viewport.y / (CHUNK_SIZE as f32 * scale);
-        let radius = (coverage_x.max(coverage_y) * 0.5).ceil().clamp(1.0, 3.0) as i32;
+        let coverage_y = (viewport.y) / (CHUNK_SIZE as f32 * scale); 
+        let radius = (coverage_x.max(coverage_y) * 0.5).ceil().clamp(1.0, 4.0) as i32;
 
         let camera_pos = camera.position;
         let centre = ChunkPos::new(
             (camera_pos.x / CHUNK_SIZE as f32).floor() as i32,
-            (camera_pos.y / CHUNK_SIZE as f32).floor() as i32,
+            (camera_pos.y / CHUNK_SIZE as f32).floor() as i32 - 1,
         );
         let x0 = centre.x.saturating_sub(radius);
         let x1 = centre.x.saturating_add(radius);
@@ -986,7 +986,6 @@ impl Renderer {
 
         self.visible_chunks = 0;
     }
-
     /// Grows the per-frame object instance buffer and rebuilds the bind group
     /// that references it. Type textures and bounds are untouched.
     fn ensure_object_capacity(&mut self, needed: usize) {

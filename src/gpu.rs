@@ -43,6 +43,15 @@ pub struct RenderProfile {
     pub frame_latency: u32,
 }
 
+/// Unit sun direction for the shader, falling back to straight up when the
+/// input is zero or non-finite.
+fn unit_or_up(direction: Vec3) -> [f32; 3] {
+    if direction.is_finite() && direction.length_squared() > 1e-12 {
+        return direction.normalize().to_array();
+    }
+    [0.0, 0.0, 1.0]
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -1130,6 +1139,7 @@ impl Renderer {
         snap: bool,
         fps: u32,
         show_normals: bool,
+        sun_direction: Vec3,
         objects: &ObjectWorld,
         curves: &mut CurveWorld,
     ) {
@@ -1159,7 +1169,7 @@ impl Renderer {
             fps,
             show_normals: u32::from(show_normals),
             _pad0: 0.0,
-            sun_direction: Vec3::new(0.4, -0.55, 0.73).normalize().to_array(),
+            sun_direction: unit_or_up(sun_direction),
             _pad1: 0.0,
         };
         self.queue

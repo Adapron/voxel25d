@@ -82,6 +82,7 @@ render-pass encoding, and keep shared GPU layout definitions in `types.rs`.
 | `Z` / `X`         | Raise / lower a demo curve control point (runtime mutation) |
 | `P`               | Toggle pixel snapping (on by default), for comparing shimmer |
 | `N`               | Toggle the normal overlay                           |
+| `[` / `]`         | Rotate the sun direction (hold to sweep continuously) |
 | `Esc`             | Quit                                                |
 
 ## Rendering concept
@@ -240,7 +241,9 @@ Normals are stored as `Rgba8Snorm` (`Rgba8Snorm` texel arrays for terrain and
 objects, a `vec3` in each curve voxel record) and drive **directional shading**
 in every render pass. The sun direction is a uniform; each fragment multiplies
 its albedo by `ambient + (1 - ambient) * max(dot(normal, sun), 0)`, so slopes
-facing the sun brighten and those facing away darken.
+facing the sun brighten and those facing away darken. The sun is an
+azimuth/elevation light (`src/sun.rs`): `[` and `]` rotate its azimuth in
+`ROTATE_STEP` (~8.6°) increments, and holding either key keeps sweeping it.
 
 Press `N` (or pass `--normals`) to toggle the **normal overlay**, which replaces
 the lit albedo of every visible voxel - terrain, water, objects and curves -

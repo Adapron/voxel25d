@@ -1,7 +1,7 @@
 //! GPU-first 2.5D voxel renderer prototype.
 //!
 //! Controls: WASD / arrows move, mouse wheel zooms, P toggles pixel snapping,
-//! N toggles the normal overlay, Esc quits.
+//! N toggles the normal overlay, `[` / `]` rotate the sun, Esc quits.
 
 mod gpu;
 
@@ -23,6 +23,7 @@ use voxel25d::curves::{Curve, CurvePoint, CurveWorld};
 use voxel25d::object_defs;
 use voxel25d::objects::{Object, ObjectType, ObjectWorld};
 use voxel25d::projection::Projection;
+use voxel25d::sun::{ROTATE_STEP, Sun};
 use voxel25d::world::{self, Material};
 
 /// Camera speed in voxels per second at zoom 1.
@@ -123,6 +124,7 @@ struct App {
     demo_curve_point: usize,
     snap: bool,
     show_normals: bool,
+    sun: Sun,
     keys: HashSet<KeyCode>,
     last_frame: Instant,
     fps: f32,
@@ -171,6 +173,7 @@ impl App {
             demo_curve_point,
             snap: true,
             show_normals,
+            sun: Sun::default(),
             keys: HashSet::new(),
             last_frame: Instant::now(),
             fps: 60.0,
@@ -269,6 +272,13 @@ impl ApplicationHandler for App {
                                     ));
                                 }
                             }
+                            // Holding either key sweeps the sun around +z.
+                            if code == KeyCode::BracketLeft {
+                                self.sun.rotate(ROTATE_STEP);
+                            }
+                            if code == KeyCode::BracketRight {
+                                self.sun.rotate(-ROTATE_STEP);
+                            }
                             if code == KeyCode::KeyE || code == KeyCode::KeyQ {
                                 let delta = if code == KeyCode::KeyE { 1 } else { -1 };
                                 self.objects.nudge_layer(self.demo_object, delta);
@@ -312,6 +322,7 @@ impl ApplicationHandler for App {
                         self.snap,
                         self.fps.round() as u32,
                         self.show_normals,
+                        self.sun.direction(),
                         &self.objects,
                         &mut self.curves,
                     );

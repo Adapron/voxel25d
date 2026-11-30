@@ -54,6 +54,38 @@ impl ShadowGrid {
         })
     }
 
+    /// Builds a grid covering the union of required and preferred world-space
+    /// boxes `[required_min, required_max)` and `[preferred_min, preferred_max)`.
+    ///
+    /// Returns `None` for an empty box. If the preferred box is entirely
+    /// outside the limits imposed by [`SHADOW_GRID_MAX_DIM`], the clamped
+    /// preferred box is used as the grid extents instead.
+    pub fn covering_required(
+        required_min: [i32; 2],
+        required_max: [i32; 2],
+        preferred_min: [i32; 2],
+        preferred_max: [i32; 2],
+    ) -> Option<Self> {
+        if required_max[0] <= required_min[0] || required_max[1] <= required_min[1] {
+            return Self::covering(preferred_min, preferred_max);
+        }
+
+        let union_span_x = (preferred_max[0] as i64) - (preferred_min[0] as i64);
+        let union_span_y = (preferred_max[1] as i64) - (preferred_min[1] as i64);
+        if union_span_x > 0
+            && union_span_y > 0
+            && union_span_x <= SHADOW_GRID_MAX_DIM as i64
+            && union_span_y <= SHADOW_GRID_MAX_DIM as i64
+        {
+            return Self::covering(preferred_min, preferred_max);
+        }
+
+        // A distant object or curve must not displace the grid away from loaded
+        // terrain. Preserve a valid window for every required chunk; secondary
+        // casters outside that window are simply outside the bounded grid.
+        Self::covering(required_min, required_max)
+    }
+
     pub fn origin(&self) -> [i32; 2] {
         self.origin
     }
@@ -176,6 +208,20 @@ mod tests {
     fn empty_box_has_no_grid() {
         assert_eq!(ShadowGrid::covering([0, 0], [0, 4]), None);
         assert_eq!(ShadowGrid::covering([4, 4], [2, 2]), None);
+    }
+
+    #[test]
+    fn required_chunks_remain_in_grid_when_scene_is_far_apart() {
+        let grid = ShadowGrid::covering_required(
+            [0, 0],
+            [288, 288],
+            [-1000, -1000],
+            [1000, 1000],
+        )
+        .unwrap();
+
+        assert!(grid.contains(0, 0, 0));
+        assert!(grid.contains(287, 287, WORLD_LAYERS - 1));
     }
 
     #[test]

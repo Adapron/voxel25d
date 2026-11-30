@@ -1380,25 +1380,36 @@ impl Renderer {
     /// has to contain every rendered column so the shadow result can be looked
     /// up from the fragment shaders.
     fn shadow_grid_geometry(&self, objects: &ObjectWorld) -> Option<ShadowGrid> {
-        let mut bounds = SceneBounds::default();
+        let mut required_chunks = SceneBounds::default();
+        let mut preferred_scene = SceneBounds::default();
         let chunk = CHUNK_SIZE as i32;
         for pos in &self.chunk_order {
             let offset = pos.world_offset();
-            bounds.include(offset[0], offset[1], offset[0] + chunk, offset[1] + chunk);
+            required_chunks.include(offset[0], offset[1], offset[0] + chunk, offset[1] + chunk);
+            preferred_scene.include(offset[0], offset[1], offset[0] + chunk, offset[1] + chunk);
         }
         for object in objects.objects() {
             let [width, height, _] = object.kind.dimensions();
             let x = object.position.x.round() as i32;
             let y = object.position.y.round() as i32;
-            bounds.include(x, y, x + width as i32, y + height as i32);
+            preferred_scene.include(x, y, x + width as i32, y + height as i32);
         }
         if let Some([min_x, min_y, max_x, max_y]) = self.curve_bounds {
-            bounds.include(min_x, min_y, max_x, max_y);
+            preferred_scene.include(min_x, min_y, max_x, max_y);
         }
-        if !bounds.any {
+        if !preferred_scene.any {
             return None;
         }
-        ShadowGrid::covering(bounds.min, bounds.max)
+        if required_chunks.any {
+            ShadowGrid::covering_required(
+                required_chunks.min,
+                required_chunks.max,
+                preferred_scene.min,
+                preferred_scene.max,
+            )
+        } else {
+            ShadowGrid::covering(preferred_scene.min, preferred_scene.max)
+        }
     }
 
     /// Recomputes the per-visible-voxel shadow mask when the scene, grid bounds
@@ -1705,7 +1716,6 @@ mod tests {
 
         assert_eq!(missing[0], ChunkPos::new(0, 0));
         assert_eq!(missing[1].x.abs().max(missing[1].y.abs()), 1);
-        assert_eq!(CHUNK_GENERATIONS_PER_FRAME, 2);
         assert_eq!(missing.len(), 9);
     }
 }

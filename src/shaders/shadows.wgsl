@@ -259,7 +259,7 @@ fn sun_blocked(start: vec3<f32>) -> bool {
         if travelled > MAX_DISTANCE {
             return false;
         }
-        if i>1 && occludes(cell.x, cell.y, cell.z) {
+        if i>4 && occludes(cell.x, cell.y, cell.z) {
             return true;
         }
     }

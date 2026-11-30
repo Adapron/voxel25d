@@ -11,20 +11,22 @@ Keep this GPU-first 2.5D voxel prototype small, deterministic, and testable. Pre
 - `src/world.rs`: deterministic material and chunk-layout data.
 - `src/objects.rs`: CPU object model (`Object { kind, position }`, `ObjectWorld`) and the object-type registry handle.
 - `src/object_defs.rs`: object type definitions — one template builder per shape plus the `DEFINITIONS` registry map. Add new object types here only.
+- `src/curves.rs`: CPU curve model (`Curve`, `CurveWorld`), clamped uniform cubic B-spline evaluation, and snapping onto the voxel lattice.
 - `src/gpu.rs`: wgpu resources, uploads, pipelines, window rendering, and text overlay.
-- `src/shaders/*.wgsl`: per-pass WGSL modules. `opaque.wgsl` and `transparent.wgsl` mirror the projection and layer rendering, `objects.wgsl` draws placed objects, `text.wgsl` draws the overlay, and `terrain.wgsl` generates chunks on the GPU.
+- `src/shaders/*.wgsl`: per-pass WGSL modules. `opaque.wgsl` and `transparent.wgsl` mirror the projection and layer rendering, `objects.wgsl` draws placed objects, `curves.wgsl` draws rasterised curve voxels, `text.wgsl` draws the overlay, and `terrain.wgsl` generates chunks on the GPU.
 - `src/main.rs`: winit application loop and input integration.
 - `tests/shader.rs`: host-side WGSL parsing and cross-language invariant checks.
 - `README.md`: user-facing controls and rendering model.
 
 ## Invariants
 
-- CPU projection in `src/projection.rs` and GPU projection in `src/shaders/opaque.wgsl`, `src/shaders/transparent.wgsl` and `src/shaders/objects.wgsl` must remain identical. Update all and add or update tests for projection, snapping, or depth changes.
+- CPU projection in `src/projection.rs` and GPU projection in `src/shaders/opaque.wgsl`, `src/shaders/transparent.wgsl`, `src/shaders/objects.wgsl` and `src/shaders/curves.wgsl` must remain identical. Update all and add or update tests for projection, snapping, or depth changes.
 - The palette, material IDs, texture dimensions, layer count, and uniform layouts must agree across Rust and WGSL.
 - Air is material ID 0 and must remain the only non-drawing material (alpha 0). A material with `0 < alpha < 1` is transparent and is rendered by the transparent pass; a material with `alpha == 1` is opaque.
 - Never add a CPU copy of the full voxel grid or GPU readback. Voxel material ids are generated on the GPU by `src/shaders/terrain.wgsl` and never pass through the CPU.
 - Object instances are only a type plus a position on the CPU. Upload one shared texture and bounds table per object type; never upload a texture per instance, and keep the per-frame instance upload O(number of objects). Object projection must use the same layer origins and linear depth as terrain.
 - Object types are data, not code paths: add a builder and a `DEFINITIONS` entry in `src/object_defs.rs`. The renderer must keep deriving names, sizes, layer counts, textures and draws from the registry rather than matching on specific types.
+- Curves are rasterised on the CPU onto the existing voxel lattice: samples snap to whole voxels, materials come from the nearest control point, and translucent/Air materials are never emitted. The GPU only draws the opaque voxel list; curve projection must use the same layer origins, scale and depth as terrain and objects. Keep the per-frame curve upload proportional to the rasterised voxels and skip it when nothing changed.
 - Preserve front-to-back opaque drawing and hardware depth occlusion, and back-to-front transparent blending, unless the rendering model is deliberately redesigned.
 
 ## Rules

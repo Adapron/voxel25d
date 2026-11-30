@@ -36,6 +36,13 @@ fn object_pass_parses_and_validates() {
 }
 
 #[test]
+fn curve_pass_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/curves.wgsl"));
+    assert!(entry_points.contains(&"vs_curves".to_string()));
+    assert!(entry_points.contains(&"fs_curves".to_string()));
+}
+
+#[test]
 fn text_pass_parses_and_validates() {
     let entry_points = validate(include_str!("../src/shaders/text.wgsl"));
     assert!(entry_points.contains(&"vs_text".to_string()));
@@ -56,6 +63,7 @@ fn rust_and_wgsl_agree_on_palette_size() {
         include_str!("../src/shaders/opaque.wgsl"),
         include_str!("../src/shaders/transparent.wgsl"),
         include_str!("../src/shaders/objects.wgsl"),
+        include_str!("../src/shaders/curves.wgsl"),
     ] {
         assert!(source.contains(&expected));
     }
@@ -68,6 +76,15 @@ fn object_shader_layer_stack_matches_rust() {
         voxel25d::world::WORLD_LAYERS
     );
     assert!(include_str!("../src/shaders/objects.wgsl").contains(&expected));
+}
+
+#[test]
+fn curve_shader_layer_stack_matches_rust() {
+    let expected = format!(
+        "const WORLD_LAYERS: u32 = {}u;",
+        voxel25d::world::WORLD_LAYERS
+    );
+    assert!(include_str!("../src/shaders/curves.wgsl").contains(&expected));
 }
 
 #[test]

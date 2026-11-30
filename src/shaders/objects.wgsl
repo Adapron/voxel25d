@@ -4,7 +4,7 @@
 // pass, so the hardware depth buffer resolves occlusion against terrain and
 // water blends over them. Each object instance contributes one quad per local
 // layer; the fragment shader looks up that layer in the object type's shared
-// texture and discards Air.
+// material and normal textures and discards Air.
 //
 // Nothing per-instance is precomputed on the CPU except the position. The
 // object type's voxel layers and per-layer bounds are uploaded once and shared
@@ -22,6 +22,8 @@ const TEXTURE_SIZE: u32 = 16u;
 // Objects are drawn after terrain at the same layer; a tiny bias lets them win
 // the tie without noticeably changing occlusion against neighbouring layers.
 const DEPTH_BIAS: f32 = 2e-5;
+// Fraction of the albedo kept where the surface faces away from the sun.
+const AMBIENT: f32 = 0.35;
 
 struct Globals {
     viewport: vec2<f32>,
@@ -33,7 +35,10 @@ struct Globals {
     layer_count: u32,
     layer_height: f32,
     fps: u32,
-    _padding: u32,
+    show_normals: u32,
+    _pad0: f32,
+    sun_direction: vec3<f32>,
+    _pad1: f32,
 };
 
 struct ObjectInstance {
@@ -62,11 +67,14 @@ struct ObjectType {
 // One cubic albedo block per material, stacked along the depth axis.
 @group(0) @binding(4) var material_textures: texture_3d<f32>;
 
-// One texture and bounds table per object type, shared by all its instances.
+// One texture, bounds table and normal texture per object type, shared by all
+// its instances.
 @group(1) @binding(0) var object_layers: texture_2d_array<u32>;
 @group(1) @binding(1) var<uniform> object_type: ObjectType;
 // Tight [min_x, min_y, max_x, max_y] (max exclusive) per local layer.
 @group(1) @binding(2) var<storage, read> object_bounds: array<vec4<u32>>;
+// Per-voxel surface normal, same layout as `object_layers`.
+@group(1) @binding(3) var object_normals: texture_2d_array<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -141,6 +149,16 @@ fn vs_objects(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32
     return out;
 }
 
+// Directional shading from the voxel normal. The normal overlay replaces the
+// shaded albedo with the classic RGB normal encoding.
+fn shade(normal: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
+    if g.show_normals != 0u {
+        return normal * 0.5 + vec3<f32>(0.5);
+    }
+    let diffuse = max(dot(normal, g.sun_direction), 0.0);
+    return albedo * (AMBIENT + (1.0 - AMBIENT) * diffuse);
+}
+
 @fragment
 fn fs_objects(in: VsOut) -> @location(0) vec4<f32> {
     let d = layer_depth(in.layer);
@@ -170,5 +188,6 @@ fn fs_objects(in: VsOut) -> @location(0) vec4<f32> {
     if alpha < 1.0 {
         discard; // Air and translucent materials are not drawn by this pass
     }
-    return vec4<f32>(textureLoad(material_textures, coord, 0).rgb, 1.0);
+    let normal = textureLoad(object_normals, local, i32(in.local_layer), 0).xyz;
+    return vec4<f32>(shade(normal, textureLoad(material_textures, coord, 0).rgb), 1.0);
 }

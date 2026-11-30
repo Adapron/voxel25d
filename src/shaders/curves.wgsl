@@ -2,9 +2,10 @@
 //
 // Curves are evaluated and rasterised on the CPU (see src/curves.rs): every
 // spline sample is snapped to the nearest whole voxel on its layer, and each
-// voxel takes the material of the nearest control point. This pass draws one
-// screen-facing quad per opaque curve voxel, projecting it with the same
-// per-layer origins, scale and pixel snapping as the terrain and object passes.
+// voxel takes the material of the nearest control point and a normal derived
+// from the spline. This pass draws one screen-facing quad per opaque curve
+// voxel, projecting it with the same per-layer origins, scale and pixel snapping
+// as the terrain and object passes.
 // Transparent materials are discarded, so curves only ever draw opaque voxels.
 //
 // The projection mirrors src/projection.rs exactly. Globals/layer origins and
@@ -18,6 +19,8 @@ const TEXTURE_SIZE: u32 = 16u;
 // Drawn after terrain and objects; a tiny bias lets a curve win a same-layer tie
 // against them while still being occluded by any nearer layer.
 const DEPTH_BIAS: f32 = 2e-5;
+// Fraction of the albedo kept where the surface faces away from the sun.
+const AMBIENT: f32 = 0.35;
 
 struct Globals {
     viewport: vec2<f32>,
@@ -29,16 +32,22 @@ struct Globals {
     layer_count: u32,
     layer_height: f32,
     fps: u32,
-    _padding: u32,
+    show_normals: u32,
+    _pad0: f32,
+    sun_direction: vec3<f32>,
+    _pad1: f32,
 };
 
-// One rasterised curve voxel: whole world voxel coordinates, its world layer and
-// a material id. Layout mirrors `CurveVoxelGpu` in src/gpu.rs.
+// One rasterised curve voxel: whole world voxel coordinates, its world layer, a
+// material id and its generated surface normal. Layout mirrors `CurveVoxelGpu`
+// in src/gpu/types.rs.
 struct CurveVoxel {
     x: i32,
     y: i32,
     layer: u32,
     material: u32,
+    normal: vec3<f32>,
+    _padding: f32,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -55,6 +64,7 @@ struct VsOut {
     @location(0) @interpolate(flat) layer: u32,
     @location(1) @interpolate(flat) material: u32,
     @location(2) @interpolate(flat) voxel_xy: vec2<i32>,
+    @location(3) @interpolate(flat) normal: vec3<f32>,
 };
 
 // Depth of layer z, or a non-positive value when invalid.
@@ -91,6 +101,7 @@ fn vs_curves(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32)
     out.layer = voxel.layer;
     out.material = voxel.material;
     out.voxel_xy = vec2<i32>(voxel.x, voxel.y);
+    out.normal = voxel.normal;
 
     let d = layer_depth(voxel.layer);
     if voxel.layer >= WORLD_LAYERS || d <= 0.0 {
@@ -113,6 +124,16 @@ fn vs_curves(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32)
     return out;
 }
 
+// Directional shading from the voxel normal. The normal overlay replaces the
+// shaded albedo with the classic RGB normal encoding.
+fn shade(normal: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
+    if g.show_normals != 0u {
+        return normal * 0.5 + vec3<f32>(0.5);
+    }
+    let diffuse = max(dot(normal, g.sun_direction), 0.0);
+    return albedo * (AMBIENT + (1.0 - AMBIENT) * diffuse);
+}
+
 @fragment
 fn fs_curves(in: VsOut) -> @location(0) vec4<f32> {
     let alpha = palette[in.material].a;
@@ -127,5 +148,5 @@ fn fs_curves(in: VsOut) -> @location(0) vec4<f32> {
         positive_mod(in.voxel_xy.y, size),
         i32(in.material) * size + positive_mod(i32(in.layer), size),
     );
-    return vec4<f32>(textureLoad(material_textures, coord, 0).rgb, 1.0);
+    return vec4<f32>(shade(in.normal, textureLoad(material_textures, coord, 0).rgb), 1.0);
 }

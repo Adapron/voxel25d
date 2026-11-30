@@ -4,6 +4,7 @@
 
 pub mod camera;
 pub mod curves;
+pub mod normals;
 pub mod object_defs;
 pub mod objects;
 pub mod projection;

@@ -45,13 +45,7 @@ pub const DEFINITIONS: &[ObjectDefinition] = &[
         build: || {
             let side = SPHERE_DIAMETER;
             let voxels = vec![Material::Orb.id() as u32; (side * side * side) as usize];
-            let bounds = vec![[0, 0, side, side]; side as usize];
-
-            ObjectTemplate {
-                size: [side, side, side],
-                voxels,
-                bounds,
-            }
+            ObjectTemplate::new([side, side, side], voxels)
         },
     },
     ObjectDefinition {
@@ -60,7 +54,6 @@ pub const DEFINITIONS: &[ObjectDefinition] = &[
             let side = SPHERE_DIAMETER;
             let height = SPHERE_DIAMETER * 4;
             let mut voxels = vec![Material::Air.id() as u32; (side * side * height) as usize];
-            let mut bounds = vec![[side, side, 0, 0]; height as usize];
             let radius_sq = (side as f32 * 0.5).powi(2);
             for z in 0..height {
                 for y in 0..side {
@@ -75,20 +68,11 @@ pub const DEFINITIONS: &[ObjectDefinition] = &[
                         }
                         let index = ((z * side + y) * side + x) as usize;
                         voxels[index] = Material::Orb.id() as u32;
-                        let b = &mut bounds[z as usize];
-                        b[0] = b[0].min(x);
-                        b[1] = b[1].min(y);
-                        b[2] = b[2].max(x + 1);
-                        b[3] = b[3].max(y + 1);
                     }
                 }
             }
 
-            ObjectTemplate {
-                size: [side, side, height],
-                voxels,
-                bounds,
-            }
+            ObjectTemplate::new([side, side, height], voxels)
         },
     },
 ];
@@ -113,7 +97,6 @@ fn sphere() -> ObjectTemplate {
     let centre = d as f32 * 0.5;
     let radius_sq = centre * centre;
     let mut voxels = vec![Material::Air.id() as u32; (d * d * d) as usize];
-    let mut bounds = vec![[d, d, 0, 0]; d as usize];
 
     for z in 0..d {
         for y in 0..d {
@@ -128,20 +111,11 @@ fn sphere() -> ObjectTemplate {
                 }
                 let index = ((z * d + y) * d + x) as usize;
                 voxels[index] = Material::Orb.id() as u32;
-                let b = &mut bounds[z as usize];
-                b[0] = b[0].min(x);
-                b[1] = b[1].min(y);
-                b[2] = b[2].max(x + 1);
-                b[3] = b[3].max(y + 1);
             }
         }
     }
 
-    ObjectTemplate {
-        size: [d, d, d],
-        voxels,
-        bounds,
-    }
+    ObjectTemplate::new([d, d, d], voxels)
 }
 
 #[cfg(test)]

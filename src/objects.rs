@@ -6,24 +6,48 @@
 //! that type. The CPU never stores a copy of the world or of placed objects'
 //! voxels.
 
-use glam::Vec3;
+use glam::{IVec3, Vec3};
 
+use crate::normals;
 use crate::object_defs;
 use crate::world::{Material, WORLD_LAYERS};
 
 /// A precomputed object shape, ready to be uploaded as one texture.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ObjectTemplate {
     /// Local extent `[width, height, layer_count]`.
     pub size: [u32; 3],
     /// Material ids, `x` fastest, then `y`, then local layer.
     pub voxels: Vec<u32>,
+    /// Per-voxel surface normal, same order as `voxels`. Computed during
+    /// generation from the 26-neighbourhood, so voxels exposed only
+    /// diagonally get a diagonal normal and enclosed ones fall back to `+z`.
+    pub normals: Vec<[f32; 3]>,
     /// Tight `[min_x, min_y, max_x, max_y]` (max exclusive) per local layer.
     /// Empty layers are `[width, height, 0, 0]` so the renderer culls them.
     pub bounds: Vec<[u32; 4]>,
 }
 
 impl ObjectTemplate {
+    /// Builds a template from a voxel mask, deriving the per-layer bounds and
+    /// the per-voxel surface normals.
+    pub fn new(size: [u32; 3], voxels: Vec<u32>) -> Self {
+        let [width, height, layers] = size;
+        assert_eq!(
+            voxels.len(),
+            (width * height * layers) as usize,
+            "voxel mask must match the template size"
+        );
+        let bounds = layer_bounds(size, &voxels);
+        let normals = template_normals(size, &voxels);
+        Self {
+            size,
+            voxels,
+            normals,
+            bounds,
+        }
+    }
+
     pub fn layer_count(&self) -> u32 {
         self.size[2]
     }
@@ -36,6 +60,63 @@ impl ObjectTemplate {
         let index = ((z * self.size[1] + y) * self.size[0] + x) as usize;
         self.voxels.get(index).copied().unwrap_or(0)
     }
+
+    /// Surface normal at a local voxel, or `+z` when out of range.
+    pub fn normal(&self, x: u32, y: u32, z: u32) -> [f32; 3] {
+        if x >= self.size[0] || y >= self.size[1] || z >= self.size[2] {
+            return normals::UP;
+        }
+        let index = ((z * self.size[1] + y) * self.size[0] + x) as usize;
+        self.normals.get(index).copied().unwrap_or(normals::UP)
+    }
+}
+
+/// Tight non-Air bounding box per local layer.
+fn layer_bounds(size: [u32; 3], voxels: &[u32]) -> Vec<[u32; 4]> {
+    let [width, height, layers] = size;
+    let mut bounds = vec![[width, height, 0, 0]; layers as usize];
+    for z in 0..layers {
+        for y in 0..height {
+            for x in 0..width {
+                let index = ((z * height + y) * width + x) as usize;
+                if voxels[index] == Material::Air.id() as u32 {
+                    continue;
+                }
+                let b = &mut bounds[z as usize];
+                b[0] = b[0].min(x);
+                b[1] = b[1].min(y);
+                b[2] = b[2].max(x + 1);
+                b[3] = b[3].max(y + 1);
+            }
+        }
+    }
+    bounds
+}
+
+/// Per-voxel normals for an object template. The template floats in air, so
+/// neighbours outside its local extent count as open.
+fn template_normals(size: [u32; 3], voxels: &[u32]) -> Vec<[f32; 3]> {
+    let [width, height, layers] = size;
+    let (w, h, l) = (width as i32, height as i32, layers as i32);
+    voxels
+        .iter()
+        .enumerate()
+        .map(|(index, &material)| {
+            if material == Material::Air.id() as u32 {
+                return normals::UP;
+            }
+            let x = (index as u32 % width) as i32;
+            let y = ((index as u32 / width) % height) as i32;
+            let z = (index as u32 / (width * height)) as i32;
+            normals::open_direction_normal(IVec3::new(x, y, z), |p: IVec3| {
+                if p.x < 0 || p.y < 0 || p.z < 0 || p.x >= w || p.y >= h || p.z >= l {
+                    return true;
+                }
+                let index = ((p.z * h + p.y) * w + p.x) as usize;
+                voxels[index] == Material::Air.id() as u32
+            })
+        })
+        .collect()
 }
 
 /// Handle to a registered object type.
@@ -196,12 +277,114 @@ mod tests {
             assert_eq!(kind.layer_count(), layers);
             assert!(width > 0 && height > 0 && layers > 0, "{}", kind.name());
             assert_eq!(template.voxels.len(), (width * height * layers) as usize);
+            assert_eq!(template.normals.len(), template.voxels.len());
             assert_eq!(template.bounds.len(), layers as usize);
             for bounds in &template.bounds {
                 assert!(bounds[0] <= width && bounds[1] <= height);
                 assert!(bounds[2] <= width && bounds[3] <= height);
             }
+            for (voxel, normal) in template.voxels.iter().zip(&template.normals) {
+                assert!(
+                    (glam::Vec3::from_array(*normal).length() - 1.0).abs() < 1e-4,
+                    "{} has a non-unit normal",
+                    kind.name()
+                );
+                if *voxel == Material::Air.id() as u32 {
+                    assert_eq!(*normal, normals::UP);
+                }
+            }
         }
+    }
+
+    #[test]
+    fn cube_face_normals_point_along_their_axes() {
+        let cube = ObjectType::from_name("cube")
+            .expect("cube must be registered")
+            .template();
+        let side = cube.size[0];
+        let mid = side / 2;
+        let close = |a: [f32; 3], b: [f32; 3]| {
+            (glam::Vec3::from_array(a) - glam::Vec3::from_array(b)).length() < 1e-5
+        };
+        assert!(close(cube.normal(mid, mid, side - 1), normals::UP), "top");
+        assert!(close(cube.normal(mid, mid, 0), [0.0, 0.0, -1.0]), "bottom");
+        assert!(close(cube.normal(0, mid, mid), [-1.0, 0.0, 0.0]), "-x side");
+        assert!(
+            close(cube.normal(side - 1, mid, mid), [1.0, 0.0, 0.0]),
+            "+x side"
+        );
+    }
+
+    #[test]
+    fn sphere_surface_normals_point_outward() {
+        let template = sphere().template();
+        let d = template.size[0] as f32;
+        let centre = glam::Vec3::splat(d * 0.5);
+        let air = Material::Air.id() as u32;
+        for z in 0..template.size[2] {
+            for y in 0..template.size[1] {
+                for x in 0..template.size[0] {
+                    if template.voxel(x, y, z) == air {
+                        continue;
+                    }
+                    // Enclosed voxels fall back to +z and are never visible.
+                    let mut exposed = false;
+                    for (dx, dy, dz) in [
+                        (1i32, 0i32, 0i32),
+                        (-1, 0, 0),
+                        (0, 1, 0),
+                        (0, -1, 0),
+                        (0, 0, 1),
+                        (0, 0, -1),
+                    ] {
+                        let nx = x as i32 + dx;
+                        let ny = y as i32 + dy;
+                        let nz = z as i32 + dz;
+                        if nx < 0
+                            || ny < 0
+                            || nz < 0
+                            || template.voxel(nx as u32, ny as u32, nz as u32) == air
+                        {
+                            exposed = true;
+                        }
+                    }
+                    if !exposed {
+                        continue;
+                    }
+                    let radial =
+                        glam::Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5) - centre;
+                    if radial.length_squared() < 1e-6 {
+                        continue;
+                    }
+                    let normal = glam::Vec3::from_array(template.normal(x, y, z));
+                    assert!(
+                        normal.dot(radial.normalize()) > 0.0,
+                        "normal at ({x}, {y}, {z}) points inward: n={normal:?} radial={radial:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diagonal_only_exposure_gets_a_diagonal_normal() {
+        // A 3x3x3 block with one corner removed: the centre voxel has every face
+        // neighbour solid and is only diagonally adjacent to open space.
+        let orb = Material::Orb.id() as u32;
+        let mut voxels = vec![orb; 27];
+        voxels[26] = Material::Air.id() as u32;
+        let template = ObjectTemplate::new([3, 3, 3], voxels);
+        let normal = glam::Vec3::from_array(template.normal(1, 1, 1));
+        let expected = 1.0 / 3.0f32.sqrt();
+        assert!(
+            (normal - glam::Vec3::splat(expected)).length() < 1e-5,
+            "{normal:?}"
+        );
+    }
+
+    #[test]
+    fn template_rejects_mismatched_sizes() {
+        assert!(std::panic::catch_unwind(|| ObjectTemplate::new([2, 2, 2], vec![0; 7])).is_err());
     }
 
     #[test]

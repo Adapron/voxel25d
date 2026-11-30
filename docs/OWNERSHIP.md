@@ -9,7 +9,11 @@ This is a small single-maintainer prototype unless maintainers are later added t
 | Demo world and materials | Owners of `src/world.rs` |
 | Placed objects and object templates | Owners of `src/objects.rs`, `src/object_defs.rs` and `src/shaders/objects.wgsl` |
 | Curves and spline rasterisation | Owners of `src/curves.rs` and `src/shaders/curves.wgsl` |
-| GPU, winit integration, and pipelines | Owners of `src/gpu.rs` and `src/main.rs` |
+| GPU window lifecycle, synchronization, and public renderer API | Owners of `src/gpu.rs` and `src/main.rs` |
+| GPU render-pass encoding | Owners of `src/gpu/passes.rs` |
+| GPU buffers, textures, bind groups, and chunk/object resources | Owners of `src/gpu/resources.rs` |
+| Shared GPU layouts and constants | Owners of `src/gpu/types.rs` |
+| Text atlas and overlay rasterization | Owners of `src/gpu/text.rs` |
 | WGSL and shader contracts | Shared owners of `src/shaders/*.wgsl`, `src/projection.rs`, and `tests/shader.rs` |
 | Documentation and repository automation | Repository maintainers |
 

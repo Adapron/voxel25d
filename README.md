@@ -51,6 +51,24 @@ comparisons. Without `--profile=<seconds>`, the application keeps running until
 
 Needs a recent stable Rust (developed on 1.100) and a Vulkan / Metal / DX12 GPU.
 
+## Source layout
+
+The GPU implementation is split into focused modules under `src/gpu/`:
+
+- `src/gpu.rs` owns the `Renderer`, window/surface state, resize handling, frame
+  synchronization, uploads, and profiling. It coordinates the other modules;
+  it does not contain individual render-pass definitions.
+- `src/gpu/passes.rs` records terrain, object, curve, transparent, scene-blit,
+  and text render passes. This is the place to add or change a frame pass.
+- `src/gpu/resources.rs` creates and rebuilds GPU buffers, textures, bind groups,
+  object resources, and chunk resources.
+- `src/gpu/text.rs` owns text-atlas creation and FPS text rasterization.
+- `src/gpu/types.rs` holds shared constants and CPU-layout mirror structs used
+  across GPU resource and pass code.
+
+Keep window initialization and public renderer lifecycle logic separate from
+render-pass encoding, and keep shared GPU layout definitions in `types.rs`.
+
 ## Controls
 
 | Input             | Action                                              |

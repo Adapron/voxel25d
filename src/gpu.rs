@@ -86,11 +86,25 @@ pub struct Renderer {
     blit_bind_group: wgpu::BindGroup,
     blit_ao_bind_group: wgpu::BindGroup,
     scene_view: wgpu::TextureView,
+    // SSAO ping-pong: raw occlusion -> horizontal blur -> vertical blur, so the
+    // final smoothed term ends up back in `ao_a_view`. `ao_view` holds the
+    // composited scene the blit reads.
+    ao_a_view: wgpu::TextureView,
+    ao_b_view: wgpu::TextureView,
     ao_view: wgpu::TextureView,
     ssao_bind_layout: wgpu::BindGroupLayout,
     ssao_bind_group: wgpu::BindGroup,
     ssao_pipeline: wgpu::RenderPipeline,
     ssao_uniform: wgpu::Buffer,
+    ssao_blur_bind_layout: wgpu::BindGroupLayout,
+    ssao_blur_pipeline: wgpu::RenderPipeline,
+    ssao_blur_uniform_horizontal: wgpu::Buffer,
+    ssao_blur_uniform_vertical: wgpu::Buffer,
+    ssao_blur_horizontal_bind_group: wgpu::BindGroup,
+    ssao_blur_vertical_bind_group: wgpu::BindGroup,
+    ssao_composite_bind_layout: wgpu::BindGroupLayout,
+    ssao_composite_pipeline: wgpu::RenderPipeline,
+    ssao_composite_bind_group: wgpu::BindGroup,
     ssao_enabled: bool,
 }
 
@@ -445,6 +459,14 @@ impl Renderer {
             label: Some("ssao shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/ssao.wgsl").into()),
         });
+        let ssao_blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ssao blur shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/ssao_blur.wgsl").into()),
+        });
+        let ssao_composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ssao composite shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/ssao_composite.wgsl").into()),
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pipeline layout"),
             bind_group_layouts: &[Some(&bind_layout)],
@@ -654,7 +676,8 @@ impl Renderer {
             &material_texture_view,
         );
 
-        // SSAO composite: depth + scene in, ambient-occluded scene out.
+        // SSAO stage 1: reconstruct world positions from depth and measure the
+        // raw per-pixel occlusion term.
         let ssao_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ssao bind layout"),
             entries: &[
@@ -668,26 +691,7 @@ impl Renderer {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                uniform_entry(1),
             ],
         });
         let ssao_uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -729,6 +733,156 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+
+        // SSAO stage 2: separable bilateral blur that removes the kernel noise
+        // without smoothing across depth steps.
+        let ssao_blur_bind_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ssao blur bind layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    uniform_entry(2),
+                ],
+            });
+        // One uniform per axis: both are written once, so the two passes cannot
+        // clobber each other's direction before the frame is submitted.
+        let blur_uniform = |label: &str, texel_step: [f32; 2]| {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<SsaoBlurUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(
+                &buffer,
+                0,
+                bytemuck::bytes_of(&SsaoBlurUniform {
+                    texel_step,
+                    radius: SSAO_BLUR_RADIUS as f32,
+                    depth_threshold: SSAO_BLUR_DEPTH_THRESHOLD,
+                }),
+            );
+            buffer
+        };
+        let ssao_blur_uniform_horizontal =
+            blur_uniform("ssao blur params (horizontal)", [1.0, 0.0]);
+        let ssao_blur_uniform_vertical = blur_uniform("ssao blur params (vertical)", [0.0, 1.0]);
+        let ssao_blur_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ssao blur pipeline layout"),
+                bind_group_layouts: &[Some(&ssao_blur_bind_layout)],
+                immediate_size: 0,
+            });
+        let ssao_blur_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ssao blur pipeline"),
+            layout: Some(&ssao_blur_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &ssao_blur_shader,
+                entry_point: Some("vs_blur"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &ssao_blur_shader,
+                entry_point: Some("fs_blur"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // SSAO stage 3: multiply the smoothed term into the scene colour.
+        let ssao_composite_bind_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ssao composite bind layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let ssao_composite_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ssao composite pipeline layout"),
+                bind_group_layouts: &[Some(&ssao_composite_bind_layout)],
+                immediate_size: 0,
+            });
+        let ssao_composite_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("ssao composite pipeline"),
+                layout: Some(&ssao_composite_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &ssao_composite_shader,
+                    entry_point: Some("vs_composite"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &ssao_composite_shader,
+                    entry_point: Some("fs_composite"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
 
         let text_texture = text::create_texture(&device);
         let text_view = text_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -818,6 +972,20 @@ impl Renderer {
             scene_height,
             format,
         );
+        let ao_a_view = resources::color_target(
+            &device,
+            "ssao occlusion a",
+            scene_width,
+            scene_height,
+            format,
+        );
+        let ao_b_view = resources::color_target(
+            &device,
+            "ssao occlusion b",
+            scene_width,
+            scene_height,
+            format,
+        );
         let ao_view =
             resources::color_target(&device, "ssao scene", scene_width, scene_height, format);
 
@@ -889,12 +1057,27 @@ impl Renderer {
         });
 
         let depth_view = resources::depth_view(&device, scene_width, scene_height);
-        let ssao_bind_group = resources::ssao_bind_group(
+        let ssao_bind_group =
+            resources::ssao_bind_group(&device, &ssao_bind_layout, &depth_view, &ssao_uniform);
+        let ssao_blur_horizontal_bind_group = resources::ssao_blur_bind_group(
             &device,
-            &ssao_bind_layout,
+            &ssao_blur_bind_layout,
+            &ao_a_view,
             &depth_view,
+            &ssao_blur_uniform_horizontal,
+        );
+        let ssao_blur_vertical_bind_group = resources::ssao_blur_bind_group(
+            &device,
+            &ssao_blur_bind_layout,
+            &ao_b_view,
+            &depth_view,
+            &ssao_blur_uniform_vertical,
+        );
+        let ssao_composite_bind_group = resources::ssao_composite_bind_group(
+            &device,
+            &ssao_composite_bind_layout,
             &scene_view,
-            &ssao_uniform,
+            &ao_a_view,
         );
 
         Ok(Self {
@@ -955,11 +1138,22 @@ impl Renderer {
             blit_bind_group,
             blit_ao_bind_group,
             scene_view,
+            ao_a_view,
+            ao_b_view,
             ao_view,
             ssao_bind_layout,
             ssao_bind_group,
             ssao_pipeline,
             ssao_uniform,
+            ssao_blur_bind_layout,
+            ssao_blur_pipeline,
+            ssao_blur_uniform_horizontal,
+            ssao_blur_uniform_vertical,
+            ssao_blur_horizontal_bind_group,
+            ssao_blur_vertical_bind_group,
+            ssao_composite_bind_layout,
+            ssao_composite_pipeline,
+            ssao_composite_bind_group,
             ssao_enabled: true,
         })
     }
@@ -977,6 +1171,20 @@ impl Renderer {
         self.scene_view = resources::color_target(
             &self.device,
             "half-resolution scene",
+            scene_width,
+            scene_height,
+            self.config.format,
+        );
+        self.ao_a_view = resources::color_target(
+            &self.device,
+            "ssao occlusion a",
+            scene_width,
+            scene_height,
+            self.config.format,
+        );
+        self.ao_b_view = resources::color_target(
+            &self.device,
+            "ssao occlusion b",
             scene_width,
             scene_height,
             self.config.format,
@@ -1012,8 +1220,27 @@ impl Renderer {
             &self.device,
             &self.ssao_bind_layout,
             &self.depth_view,
-            &self.scene_view,
             &self.ssao_uniform,
+        );
+        self.ssao_blur_horizontal_bind_group = resources::ssao_blur_bind_group(
+            &self.device,
+            &self.ssao_blur_bind_layout,
+            &self.ao_a_view,
+            &self.depth_view,
+            &self.ssao_blur_uniform_horizontal,
+        );
+        self.ssao_blur_vertical_bind_group = resources::ssao_blur_bind_group(
+            &self.device,
+            &self.ssao_blur_bind_layout,
+            &self.ao_b_view,
+            &self.depth_view,
+            &self.ssao_blur_uniform_vertical,
+        );
+        self.ssao_composite_bind_group = resources::ssao_composite_bind_group(
+            &self.device,
+            &self.ssao_composite_bind_layout,
+            &self.scene_view,
+            &self.ao_a_view,
         );
     }
 
@@ -1340,11 +1567,34 @@ impl Renderer {
         self.profile.transparent_instances = transparent_instances;
 
         if self.ssao_enabled {
-            passes::ssao(
+            // Raw occlusion into A, blur A -> B, blur B -> A, then composite A.
+            passes::ssao_stage(
                 &mut encoder,
-                &self.ao_view,
+                "ssao",
+                &self.ao_a_view,
                 &self.ssao_pipeline,
                 &self.ssao_bind_group,
+            );
+            passes::ssao_stage(
+                &mut encoder,
+                "ssao blur horizontal",
+                &self.ao_b_view,
+                &self.ssao_blur_pipeline,
+                &self.ssao_blur_horizontal_bind_group,
+            );
+            passes::ssao_stage(
+                &mut encoder,
+                "ssao blur vertical",
+                &self.ao_a_view,
+                &self.ssao_blur_pipeline,
+                &self.ssao_blur_vertical_bind_group,
+            );
+            passes::ssao_stage(
+                &mut encoder,
+                "ssao composite",
+                &self.ao_view,
+                &self.ssao_composite_pipeline,
+                &self.ssao_composite_bind_group,
             );
         }
         let blit_bind_group = if self.ssao_enabled {

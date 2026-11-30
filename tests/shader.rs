@@ -110,9 +110,25 @@ fn ssao_pass_parses_and_validates() {
     let entry_points = validate(source);
     assert!(entry_points.contains(&"vs_ssao".to_string()));
     assert!(entry_points.contains(&"fs_ssao".to_string()));
-    // The composite reads the stored depth buffer directly, without a sampler.
+    // The occlusion pass reads the stored depth buffer directly, without a sampler.
     assert!(source.contains("texture_depth_2d"));
     assert!(source.contains("struct SsaoParams"));
+}
+
+#[test]
+fn ssao_blur_pass_parses_and_validates() {
+    let source = include_str!("../src/shaders/ssao_blur.wgsl");
+    let entry_points = validate(source);
+    assert!(entry_points.contains(&"vs_blur".to_string()));
+    assert!(entry_points.contains(&"fs_blur".to_string()));
+    assert!(source.contains("struct BlurParams"));
+}
+
+#[test]
+fn ssao_composite_pass_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/ssao_composite.wgsl"));
+    assert!(entry_points.contains(&"vs_composite".to_string()));
+    assert!(entry_points.contains(&"fs_composite".to_string()));
 }
 
 #[test]

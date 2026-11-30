@@ -14,7 +14,7 @@ Keep this GPU-first 2.5D voxel prototype small, deterministic, and testable. Pre
 - `src/object_defs.rs`: object type definitions — one template builder per shape plus the `DEFINITIONS` registry map. Add new object types here only.
 - `src/curves.rs`: CPU curve model (`Curve`, `CurveWorld`), clamped uniform cubic B-spline evaluation, and snapping onto the voxel lattice.
 - `src/gpu.rs`: wgpu resources, uploads, pipelines, window rendering, and text overlay.
-- `src/shaders/*.wgsl`: per-pass WGSL modules. `opaque.wgsl` and `transparent.wgsl` mirror the projection and layer rendering, `objects.wgsl` draws placed objects, `curves.wgsl` draws rasterised curve voxels, `ssao.wgsl` composites screen-space ambient occlusion from the half-resolution depth buffer, `text.wgsl` draws the overlay, and `terrain.wgsl` generates chunks on the GPU.
+- `src/shaders/*.wgsl`: per-pass WGSL modules. `opaque.wgsl` and `transparent.wgsl` mirror the projection and layer rendering, `objects.wgsl` draws placed objects, `curves.wgsl` draws rasterised curve voxels, `ssao.wgsl`, `ssao_blur.wgsl` and `ssao_composite.wgsl` compute, smooth and composite screen-space ambient occlusion from the half-resolution depth buffer, `text.wgsl` draws the overlay, and `terrain.wgsl` generates chunks on the GPU.
 - `src/main.rs`: winit application loop and input integration.
 - `tests/shader.rs`: host-side WGSL parsing and cross-language invariant checks.
 - `README.md`: user-facing controls and rendering model.
@@ -29,7 +29,7 @@ Keep this GPU-first 2.5D voxel prototype small, deterministic, and testable. Pre
 - Object types are data, not code paths: add a builder and a `DEFINITIONS` entry in `src/object_defs.rs`. The renderer must keep deriving names, sizes, layer counts, textures and draws from the registry rather than matching on specific types.
 - Curves are rasterised on the CPU onto the existing voxel lattice: samples snap to whole voxels, materials come from the nearest control point, widths are lerped between the two bracketing control points and stamped as a voxel disc, and translucent/Air materials are never emitted. The GPU only draws the opaque voxel list; curve projection must use the same layer origins, scale and depth as terrain and objects. Keep the per-frame curve upload proportional to the rasterised voxels and skip it when nothing changed.
 - Preserve front-to-back opaque drawing and hardware depth occlusion, and back-to-front transparent blending, unless the rendering model is deliberately redesigned.
-- The half-resolution depth buffer must stay available (`StoreOp::Store`) after the last scene pass so the SSAO composite can read it. SSAO world reconstruction in `src/shaders/ssao.wgsl` must mirror `Projection::unproject_depth` / `project_depth` in `src/projection.rs`, including the snapped-mode depth shear; update both together.
+- The half-resolution depth buffer must stay available (`StoreOp::Store`) after the last scene pass so the SSAO stages can read it. The blur is bilateral: it must smooth within a surface without bleeding occlusion across depth steps. SSAO world reconstruction in `src/shaders/ssao.wgsl` must mirror `Projection::unproject_depth` / `project_depth` in `src/projection.rs`, including the snapped-mode depth shear; update both together.
 
 ## Rules
 

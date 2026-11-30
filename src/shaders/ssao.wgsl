@@ -1,17 +1,20 @@
-// Screen-space ambient occlusion composite pass.
+// Screen-space ambient occlusion: raw occlusion term.
 //
-// Runs at the half-resolution scene size after the transparent pass and before
-// the blit, using the depth buffer left behind by the opaque pass. For every
-// covered pixel it reconstructs the world position from the linear depth
-// (mirrors `Projection::unproject_depth` in src/projection.rs), samples a small
+// Runs at the half-resolution scene size after the transparent pass, using the
+// depth buffer left behind by the scene passes. For every covered pixel it
+// reconstructs the world position from the linear depth (mirrors
+// `Projection::unproject_depth` in src/projection.rs), samples a small
 // hemisphere kernel around it in world space, projects those samples back to
-// the screen, and darkens the scene colour where the neighbourhood holds
-// nearer geometry.
+// the screen, and measures how much nearer geometry sits in the neighbourhood.
+//
+// The result is a single occlusion factor written to an `ao` target, which
+// `ssao_blur.wgsl` smooths and `ssao_composite.wgsl` multiplies into the scene.
+// The kernel is rotated per pixel to hide the low sample count, so the raw
+// output is deliberately noisy and is never shown without the blur.
 //
 // The reconstruction needs the depth-dependent vertical shear of snapped mode,
 // so the camera, projection and shear are passed in as a uniform rather than
-// derived here. Sampling uses textureLoad on both textures, so no samplers are
-// bound and the half-resolution texel grid is preserved exactly.
+// derived here. Sampling uses textureLoad, so no sampler is bound.
 
 struct SsaoParams {
     viewport: vec2<f32>,
@@ -31,8 +34,7 @@ struct SsaoParams {
 };
 
 @group(0) @binding(0) var depth_texture: texture_depth_2d;
-@group(0) @binding(1) var scene: texture_2d<f32>;
-@group(0) @binding(2) var<uniform> params: SsaoParams;
+@group(0) @binding(1) var<uniform> params: SsaoParams;
 
 const KERNEL_SIZE: u32 = 12u;
 const TAU: f32 = 6.28318530718;
@@ -128,10 +130,9 @@ fn hash_angle(cell: vec2<i32>) -> f32 {
 @fragment
 fn fs_ssao(in: VsOut) -> @location(0) vec4<f32> {
     let coord = vec2<i32>(in.pos.xy);
-    let color = textureLoad(scene, coord, 0);
     let raw = textureLoad(depth_texture, coord, 0);
     if (raw >= 1.0) {
-        return color; // cleared depth: nothing to occlude
+        return vec4<f32>(1.0); // cleared depth: no occluders, no occlusion
     }
 
     let position = world_from_screen(in.pos.xy, raw);
@@ -185,5 +186,5 @@ fn fs_ssao(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let ao = clamp(1.0 - params.strength * occlusion / f32(KERNEL_SIZE), 0.0, 1.0);
-    return vec4<f32>(color.rgb * ao, color.a);
+    return vec4<f32>(ao, ao, ao, 1.0);
 }

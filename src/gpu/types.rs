@@ -12,6 +12,10 @@ pub const SSAO_RADIUS: f32 = 2.5;
 pub const SSAO_STRENGTH: f32 = 2.0;
 /// View-depth offset below which an occluder is ignored (self-occlusion).
 pub const SSAO_BIAS: f32 = 0.08;
+/// Gaussian taps on each side of the centre pixel in the AO blur.
+pub const SSAO_BLUR_RADIUS: u32 = 4;
+/// View-depth difference at which a blur tap's weight falls to zero.
+pub const SSAO_BLUR_DEPTH_THRESHOLD: f32 = 0.2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -81,6 +85,16 @@ pub struct SsaoUniform {
     pub _padding: f32,
 }
 
+/// Parameters for one axis of the separable AO blur. Mirrors `BlurParams` in
+/// `src/shaders/ssao_blur.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct SsaoBlurUniform {
+    pub texel_step: [f32; 2],
+    pub radius: f32,
+    pub depth_threshold: f32,
+}
+
 pub struct ObjectTypeGpu {
     pub bind_group: wgpu::BindGroup,
     pub uniform: wgpu::Buffer,
@@ -111,5 +125,8 @@ mod tests {
         // `SsaoParams` in src/shaders/ssao.wgsl packs to the same 64 bytes.
         assert_eq!(std::mem::size_of::<SsaoUniform>(), 64);
         assert_eq!(std::mem::align_of::<SsaoUniform>(), 4);
+        // `BlurParams` in src/shaders/ssao_blur.wgsl packs to 16 bytes.
+        assert_eq!(std::mem::size_of::<SsaoBlurUniform>(), 16);
+        assert_eq!(std::mem::align_of::<SsaoBlurUniform>(), 4);
     }
 }

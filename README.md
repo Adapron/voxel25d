@@ -103,17 +103,29 @@ voxel is already much larger than a pixel in the common zoom range.
 ### Screen-space ambient occlusion
 
 After the transparent pass, the half-resolution depth buffer is retained
-(`StoreOp::Store`) and handed to an SSAO composite pass (`src/shaders/ssao.wgsl`)
-that runs before the upsample. The pass reconstructs each pixel's world position
-from its linear depth with the same per-layer projection used by the scene passes
-(including the depth-dependent shear of pixel-snapped mode), samples a small
-hemisphere kernel around that position in world space, projects the samples back
-to the screen, and darkens pixels whose neighbourhood contains nearer geometry.
-Its result is written to a second half-resolution colour target that the blit
-reads instead of the scene when SSAO is enabled. `O` toggles the pass at runtime.
+(`StoreOp::Store`) and drives a three-stage SSAO pipeline that runs before the
+upsample. `O` toggles it at runtime.
+
+1. **Occlusion** (`src/shaders/ssao.wgsl`) reconstructs each pixel's world
+   position from its linear depth with the same per-layer projection used by the
+   scene passes (including the depth-dependent shear of pixel-snapped mode),
+   samples a small hemisphere kernel around it, projects the samples back to the
+   screen, and writes how much nearer geometry the neighbourhood holds. The
+   kernel is rotated per pixel to hide the low sample count, so this output is
+   noisy on its own.
+2. **Blur** (`src/shaders/ssao_blur.wgsl`) runs the smoothing twice, horizontal
+   then vertical, over two half-resolution occlusion targets. Weights are
+   bilateral — a Gaussian along the blur axis times a depth-similarity term from
+   the same depth buffer — so noise averages out within a surface while depth
+   steps keep their edges, avoiding dark halos around silhouettes.
+3. **Composite** (`src/shaders/ssao_composite.wgsl`) multiplies the smoothed
+   term into the scene colour at the same texel grid, producing the target the
+   blit reads instead of the raw scene when SSAO is enabled.
 
 The reconstruction mirrors `Projection::unproject_depth` / `project_depth` in
-`src/projection.rs`; keep both in sync if the projection changes.
+`src/projection.rs`; keep both in sync if the projection changes. Blur support
+(`SSAO_BLUR_RADIUS`) and depth tolerance (`SSAO_BLUR_DEPTH_THRESHOLD`) live in
+`src/gpu/types.rs`.
 
 ## GPU-side data
 

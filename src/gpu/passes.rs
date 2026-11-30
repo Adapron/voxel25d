@@ -234,19 +234,20 @@ pub fn transparent_terrain(
     (draw_calls, instances)
 }
 
-/// Composites screen-space ambient occlusion from the depth buffer into
-/// `ao_view`. Runs after the transparent pass (which preserves depth) and before
-/// the blit that reads `ao_view`.
-pub fn ssao(
+/// Records one full-screen SSAO stage (raw occlusion, blur axis or composite)
+/// into `view`. All stages run after the transparent pass, which preserves the
+/// depth buffer they read, and before the blit that reads the final result.
+pub fn ssao_stage(
     encoder: &mut wgpu::CommandEncoder,
-    ao_view: &wgpu::TextureView,
+    label: &str,
+    view: &wgpu::TextureView,
     pipeline: &wgpu::RenderPipeline,
     bind_group: &wgpu::BindGroup,
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("ssao"),
+        label: Some(label),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: ao_view,
+            view,
             depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {

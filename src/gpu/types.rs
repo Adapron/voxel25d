@@ -34,6 +34,22 @@ pub struct ChunkUniform {
     pub _padding: [f32; 2],
 }
 
+/// Maps a world voxel coordinate to a bit in the per-voxel shadow mask. Mirrors
+/// `ShadowParams` in `opaque.wgsl`, `curves.wgsl` and `shadows.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct ShadowParams {
+    /// World coordinate of the grid's minimum corner.
+    pub origin: [i32; 2],
+    /// Grid extent in columns.
+    pub size: [u32; 2],
+    /// Unit world-space direction toward the sun. The shadow compute pass traces
+    /// with it; the render passes shade with `Globals::sun_direction`.
+    pub sun_direction: [f32; 3],
+    /// Keeps the struct a multiple of the `vec3` 16-byte alignment.
+    pub _padding: f32,
+}
+
 /// One drawn instance of a voxel volume: a terrain chunk (a single instance
 /// snapped to its world offset) or a placed object (`origin` + `base_layer`).
 #[repr(C)]
@@ -78,6 +94,8 @@ pub struct CurveVoxelGpu {
 /// placed instance.
 pub struct VolumeGpu {
     pub bind_group: wgpu::BindGroup,
+    /// Group 2 of the shadow object scatter pass (object types only).
+    pub shadow_bind_group: Option<wgpu::BindGroup>,
     pub uniform: wgpu::Buffer,
     /// Mirrors the uploaded uniform so a start change can be written lazily.
     pub info: VolumeUniform,
@@ -122,5 +140,10 @@ mod tests {
         assert_eq!(std::mem::offset_of!(VoxelInstanceGpu, base_layer), 8);
         assert_eq!(std::mem::size_of::<VolumeUniform>(), 16);
         assert_eq!(std::mem::offset_of!(VolumeUniform, size), 8);
+
+        // The WGSL `ShadowParams` struct must match this layout exactly.
+        assert_eq!(std::mem::size_of::<ShadowParams>(), 32);
+        assert_eq!(std::mem::offset_of!(ShadowParams, size), 8);
+        assert_eq!(std::mem::offset_of!(ShadowParams, sun_direction), 16);
     }
 }

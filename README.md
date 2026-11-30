@@ -68,6 +68,9 @@ The GPU implementation is split into focused modules under `src/gpu/`:
 - `src/gpu/text.rs` owns text-atlas creation and FPS text rasterization.
 - `src/gpu/types.rs` holds shared constants and CPU-layout mirror structs used
   across GPU resource and pass code.
+- `src/shadows.rs` owns the pure shadow-grid bounds and world-voxel indexing;
+  `src/shaders/shadows.wgsl` builds the caster bitmask and traces the sun rays,
+  and `src/shaders/shadows_objects.wgsl` scatters object voxels into it.
 
 Keep window initialization and public renderer lifecycle logic separate from
 render-pass encoding, and keep shared GPU layout definitions in `types.rs`.
@@ -301,6 +304,33 @@ The world is Perlin-noise terrain generated on the GPU. Valleys below the water
 level fill with translucent water, so the transparent pass blends it over the
 opaque grass, dirt and stone bands below it.
 
+## Shadows
+
+Hard shadows come from the sun only and are resolved **once per opaque voxel**,
+not once per screen pixel. A screen pixel that covers a voxel samples that
+voxel's single shadow bit, so the ray work does not scale with resolution.
+
+Per frame (and only when the scene, grid bounds or sun direction changed):
+
+1. **Caster bitmask**. A dense world-aligned grid (`src/shadows.rs` owns its
+   bounds and indexing) is filled on the GPU with every opaque caster: analytic
+   terrain (one column run per Perlin evaluation), placed-object voxels read from
+   the shared per-type volume textures, and rasterised curve voxels.
+2. **Ray pass**. For each grid column, every opaque voxel with an opaque voxel
+   directly above it is marked shadowed immediately - a ray leaving its top face
+   enters that voxel. Only the top of each vertical opaque run starts a DDA ray
+   toward the sun through the caster bitmask. The result is a second bitmask
+   with one bit per voxel, set only for voxels that can see the sun.
+3. The opaque and curve fragment shaders look up their world voxel's bit and
+   drop the sun diffuse term in shadow, keeping the ambient term. Terrain,
+   objects and curves therefore all cast onto and receive from each other.
+   Translucent water is unchanged: it composites over the shadowed opaque layer
+   below it.
+
+The grid covers every loaded chunk plus placed objects and curves, capped at
+`SHADOW_GRID_MAX_DIM` (384) columns per axis. Rays are capped at
+`SHADOW_MAX_DISTANCE` (256 voxels), which also bounds a sun at the horizon.
+
 ## Pixel stability
 
 Each layer has its own scale, so layer pixel grids do not line up with each
@@ -332,3 +362,7 @@ other or with the screen. Strategy:
 - Curves are opaque only and one voxel thick: translucent control-point regions
   are dropped by `Curve::rasterize`, and there is no radius/tube thickness or
   per-curve hit-testing.
+- Shadows are hard, sun-only and cached: there are no soft shadows, no other
+  light sources, and a caster/object outside the bounded shadow grid is treated
+  as empty. The shadow pass re-runs when the chunk set, objects or curves change
+  and whenever the sun is rotated.

@@ -197,6 +197,7 @@ impl Object {
 #[derive(Clone, Debug, Default)]
 pub struct ObjectWorld {
     objects: Vec<Object>,
+    revision: u64,
 }
 
 impl ObjectWorld {
@@ -207,6 +208,7 @@ impl ObjectWorld {
     /// Adds an object and returns its index.
     pub fn add(&mut self, object: Object) -> usize {
         self.objects.push(object);
+        self.mark_dirty();
         self.objects.len() - 1
     }
 
@@ -214,8 +216,17 @@ impl ObjectWorld {
         &self.objects
     }
 
+    /// Mutable access to the placed objects. Marks the set dirty because the
+    /// caller may change positions.
     pub fn objects_mut(&mut self) -> &mut [Object] {
+        self.mark_dirty();
         &mut self.objects
+    }
+
+    /// Monotonic counter bumped on every mutation, so the renderer can skip
+    /// rebuilding derived data (such as the shadow caster grid).
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn len(&self) -> usize {
@@ -238,6 +249,7 @@ impl ObjectWorld {
         let max_base = WORLD_LAYERS.saturating_sub(object.kind.layer_count());
         let layer = layer.min(max_base);
         object.position.z = layer as f32;
+        self.mark_dirty();
         Some(layer)
     }
 
@@ -246,6 +258,10 @@ impl ObjectWorld {
         let current = self.objects.get(index)?.base_layer();
         let target = (i64::from(current) + i64::from(delta)).clamp(0, i64::from(u32::MAX)) as u32;
         self.set_base_layer(index, target)
+    }
+
+    fn mark_dirty(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
@@ -294,6 +310,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mutations_bump_the_revision() {
+        let kind = ObjectType::from_name("cube").expect("cube must be registered");
+        let mut world = ObjectWorld::new();
+        let start = world.revision();
+        let index = world.add(Object::new(kind, Vec3::new(0.0, 0.0, 64.0)));
+        assert_ne!(world.revision(), start);
+
+        let after_add = world.revision();
+        world.set_base_layer(index, 40);
+        assert_ne!(world.revision(), after_add);
+
+        let after_layer = world.revision();
+        world.objects_mut();
+        assert_ne!(world.revision(), after_layer);
     }
 
     #[test]

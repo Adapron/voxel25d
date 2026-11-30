@@ -7,4 +7,5 @@ pub mod curves;
 pub mod object_defs;
 pub mod objects;
 pub mod projection;
+pub mod textures;
 pub mod world;

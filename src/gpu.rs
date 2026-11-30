@@ -14,6 +14,7 @@ use voxel25d::camera::Camera;
 use voxel25d::curves::CurveWorld;
 use voxel25d::objects::{ObjectType, ObjectWorld};
 use voxel25d::projection::{Projection, gpu_layer_origins};
+use voxel25d::textures;
 use voxel25d::world::{self, CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
 
 mod passes;
@@ -68,6 +69,9 @@ pub struct Renderer {
     curve_voxel_count: usize,
     curve_revision: u64,
     palette_buffer: wgpu::Buffer,
+    // Owns the texture that `material_texture_view` views.
+    _material_texture: wgpu::Texture,
+    material_texture_view: wgpu::TextureView,
     globals_buffer: wgpu::Buffer,
     layer_origins_buffer: wgpu::Buffer,
     depth_view: wgpu::TextureView,
@@ -150,6 +154,13 @@ impl Renderer {
         });
         queue.write_buffer(&palette_buffer, 0, bytemuck::bytes_of(&palette));
 
+        let material_textures = textures::load_bundled()?;
+        let material_texture = resources::material_texture(&device, &queue, &material_textures);
+        let material_texture_view = material_texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D3),
+            ..Default::default()
+        });
+
         let layer_origins_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("layer origins"),
             size: (60 * std::mem::size_of::<[f32; 4]>()) as u64,
@@ -194,6 +205,16 @@ impl Renderer {
                 },
                 uniform_entry(4),
                 uniform_entry(5),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let compute_bind_layout =
@@ -274,6 +295,16 @@ impl Renderer {
                             ty: wgpu::BufferBindingType::Storage { read_only: true },
                             has_dynamic_offset: false,
                             min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D3,
+                            multisampled: false,
                         },
                         count: None,
                     },
@@ -358,6 +389,16 @@ impl Renderer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
                         min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -538,6 +579,7 @@ impl Renderer {
             &palette_buffer,
             &layer_origins_buffer,
             &object_instances_buffer,
+            &material_texture_view,
         );
         let mut object_types = HashMap::new();
         for kind in ObjectType::all() {
@@ -598,6 +640,7 @@ impl Renderer {
             &palette_buffer,
             &layer_origins_buffer,
             &curve_voxels_buffer,
+            &material_texture_view,
         );
 
         let text_texture = text::create_texture(&device);
@@ -802,6 +845,8 @@ impl Renderer {
             curve_voxel_count: 0,
             curve_revision: u64::MAX,
             palette_buffer,
+            _material_texture: material_texture,
+            material_texture_view,
             globals_buffer,
             layer_origins_buffer,
             depth_view,
@@ -901,6 +946,7 @@ impl Renderer {
             globals_buffer: &self.globals_buffer,
             palette_buffer: &self.palette_buffer,
             layer_origins_buffer: &self.layer_origins_buffer,
+            material_texture_view: &self.material_texture_view,
         }
     }
 
@@ -957,6 +1003,7 @@ impl Renderer {
             &self.palette_buffer,
             &self.layer_origins_buffer,
             &self.object_instances_buffer,
+            &self.material_texture_view,
         );
     }
 
@@ -1012,6 +1059,7 @@ impl Renderer {
             &self.palette_buffer,
             &self.layer_origins_buffer,
             &self.curve_voxels_buffer,
+            &self.material_texture_view,
         );
     }
 

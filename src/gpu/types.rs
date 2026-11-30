@@ -71,4 +71,5 @@ pub struct ChunkShared<'a> {
     pub globals_buffer: &'a wgpu::Buffer,
     pub palette_buffer: &'a wgpu::Buffer,
     pub layer_origins_buffer: &'a wgpu::Buffer,
+    pub material_texture_view: &'a wgpu::TextureView,
 }

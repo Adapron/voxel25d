@@ -3,7 +3,8 @@
 //! The world is an infinite plane tiled with chunks. Voxel material ids are
 //! generated on the GPU by the Perlin-noise compute shader in
 //! `shaders/terrain.wgsl`, so voxel data never lives on the CPU. This module
-//! only defines the shared material ids/palette and the chunk geometry.
+//! only defines the shared material ids/alpha table and the chunk geometry;
+//! material albedo comes from the 3D textures in `src/textures.rs`.
 
 /// Voxels per chunk along each horizontal axis.
 pub const CHUNK_SIZE: u32 = 32;
@@ -14,7 +15,7 @@ pub const WORLD_LAYERS: u32 = 120;
 /// the CPU.
 pub const MAX_TERRAIN_HEIGHT: u32 = 60;
 
-/// Number of material slots in the GPU palette.
+/// Number of material slots in the GPU palette and material texture.
 pub const MATERIAL_SLOTS: usize = 8;
 
 /// Opacity of the water surface. Between 0 (Air) and 1 (opaque), which marks it
@@ -23,8 +24,9 @@ pub const WATER_ALPHA: f32 = 0.4;
 
 /// Material identifiers. These are stored in the GPU layer textures as `u32`.
 ///
-/// They are plain indices: colours live in the palette ([`Material::display`]),
-/// not in the identifier.
+/// They are plain indices: albedo lives in the per-material 3D textures
+/// (`src/textures.rs`) and opacity in the palette ([`Material::display`]), not
+/// in the identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Material {
@@ -36,13 +38,12 @@ pub enum Material {
     Orb = 5,
 }
 
-/// Deterministic display properties of a material.
+/// Material properties that are not stored in the albedo textures.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Display {
-    /// Colour of even texels (RGBA). Alpha 0 means "draw nothing" (Air).
-    pub primary: [f32; 4],
-    /// Colour of odd (checkerboard) texels. Makes individual voxels visible.
-    pub secondary: [f32; 4],
+    /// Opacity in `[0, 1]`. 0 means "draw nothing" (Air), `0 < alpha < 1` is
+    /// translucent, and 1 is opaque.
+    pub alpha: f32,
 }
 
 impl Material {
@@ -59,45 +60,45 @@ impl Material {
         self as u8
     }
 
+    /// Base name of this material's texture in `assets/textures`.
+    pub fn texture_name(self) -> &'static str {
+        match self {
+            Material::Air => "air",
+            Material::Grass => "grass",
+            Material::Dirt => "dirt",
+            Material::Stone => "stone",
+            Material::Water => "water",
+            Material::Orb => "orb",
+        }
+    }
+
     /// Display properties. Air has alpha 0 and draws nothing; Water has
     /// `WATER_ALPHA` (translucent) and is rendered in the transparent pass; every
     /// other material is fully opaque.
     pub fn display(self) -> Display {
-        let solid = |a: [f32; 3], b: [f32; 3]| Display {
-            primary: [a[0], a[1], a[2], 1.0],
-            secondary: [b[0], b[1], b[2], 1.0],
-        };
         match self {
-            Material::Air => Display {
-                primary: [0.0; 4],
-                secondary: [0.0; 4],
-            },
-            Material::Grass => solid([0.30, 0.65, 0.22], [0.26, 0.58, 0.19]),
-            Material::Dirt => solid([0.50, 0.33, 0.18], [0.45, 0.29, 0.15]),
-            Material::Stone => solid([0.55, 0.56, 0.60], [0.48, 0.49, 0.53]),
-            Material::Water => Display {
-                primary: [0.10, 0.30, 0.85, WATER_ALPHA],
-                secondary: [0.10, 0.30, 0.85, WATER_ALPHA],
-            },
-            Material::Orb => solid([0.96, 0.76, 0.28], [0.86, 0.64, 0.20]),
+            Material::Air => Display { alpha: 0.0 },
+            Material::Water => Display { alpha: WATER_ALPHA },
+            Material::Grass | Material::Dirt | Material::Stone | Material::Orb => {
+                Display { alpha: 1.0 }
+            }
         }
     }
 
     /// Whether this material is translucent (`0 < alpha < 1`) and therefore goes
     /// through the transparent pass instead of the opaque pass.
     pub fn is_transparent(self) -> bool {
-        let alpha = self.display().primary[3];
+        let alpha = self.display().alpha;
         alpha > 0.0 && alpha < 1.0
     }
 }
 
-/// Palette as uploaded to the GPU: `[primary, secondary]` per material slot.
-pub fn palette() -> [[f32; 4]; MATERIAL_SLOTS * 2] {
-    let mut table = [[0.0; 4]; MATERIAL_SLOTS * 2];
+/// Alpha table as uploaded to the GPU: `vec4` per material slot with the opacity
+/// in `.a`. Albedo comes from the material 3D textures instead.
+pub fn palette() -> [[f32; 4]; MATERIAL_SLOTS] {
+    let mut table = [[0.0; 4]; MATERIAL_SLOTS];
     for m in Material::ALL {
-        let d = m.display();
-        table[m.id() as usize * 2] = d.primary;
-        table[m.id() as usize * 2 + 1] = d.secondary;
+        table[m.id() as usize][3] = m.display().alpha;
     }
     table
 }
@@ -133,10 +134,10 @@ mod tests {
 
     #[test]
     fn air_draws_nothing_and_water_is_translucent() {
-        assert_eq!(Material::Air.display().primary[3], 0.0);
+        assert_eq!(Material::Air.display().alpha, 0.0);
         assert!(!Material::Air.is_transparent());
 
-        let alpha = Material::Water.display().primary[3];
+        let alpha = Material::Water.display().alpha;
         assert!(alpha > 0.0 && alpha < 1.0, "{alpha}");
         assert_eq!(alpha, WATER_ALPHA);
         assert!(Material::Water.is_transparent());
@@ -147,9 +148,17 @@ mod tests {
             Material::Stone,
             Material::Orb,
         ] {
-            assert_eq!(m.display().primary[3], 1.0);
+            assert_eq!(m.display().alpha, 1.0);
             assert!(!m.is_transparent());
         }
+    }
+
+    #[test]
+    fn palette_stores_material_alpha() {
+        let table = palette();
+        assert_eq!(table[Material::Air.id() as usize][3], 0.0);
+        assert_eq!(table[Material::Water.id() as usize][3], WATER_ALPHA);
+        assert_eq!(table[Material::Dirt.id() as usize][3], 1.0);
     }
 
     #[test]

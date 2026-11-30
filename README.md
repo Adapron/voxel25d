@@ -107,15 +107,21 @@ voxel is already much larger than a pixel in the common zoom range.
   is the layer.
 - **Chunk offset**: a per-chunk uniform holding the chunk's world-space voxel
   offset, used by both the generator and the renderer to tile chunks and keep
-  the checkerboard continuous.
+  the repeating texture lookup continuous across chunk borders.
 - **Layer bounds**: a per-chunk, per-layer bounding box of the non-Air region,
   so empty layers collapse to a degenerate quad. Terrain is generated on the
   GPU, so these are conservative full-chunk bounds up to `MAX_TERRAIN_HEIGHT`.
-- **Palette**: a uniform array of `vec4`, `[primary, secondary]` per material id.
+- **Material textures**: one repeating `16 x 16 x 16` RGBA8 albedo block per
+  material, stacked along a single GPU `texture_3d` depth axis. A voxel of
+  material `m` at world `(x, y, z)` samples
+  `(x mod 16, y mod 16, m * 16 + z mod 16)`, so every material tiles seamlessly
+  through world space. The blocks come from `assets/textures/<material>.vtex`,
+  a small raw container read by `src/textures.rs`; regenerate the dummy assets
+  with `python3 tools/generate_textures.py`.
+- **Palette**: a uniform array of `vec4` per material id, with opacity in `.a`.
   Ids are indices only, never colours. Air has alpha 0 and draws nothing; Water
   has alpha `< 1` and is drawn translucently; every other material is fully
-  opaque. `secondary` is used on a checkerboard of texels so individual voxels
-  are visible.
+  opaque.
 - **Globals**: a uniform (viewport, camera, zoom, projection parameters).
 
 Terrain is generated **on the GPU** by a Perlin-noise compute shader (`cs_fill`

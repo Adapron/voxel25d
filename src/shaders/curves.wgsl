@@ -12,6 +12,9 @@
 // `#include`.
 
 const WORLD_LAYERS: u32 = 120u;
+// Edge length of each material's cubic albedo block. Mirrors
+// `MATERIAL_TEXTURE_SIZE` in src/textures.rs.
+const TEXTURE_SIZE: u32 = 16u;
 // Drawn after terrain and objects; a tiny bias lets a curve win a same-layer tie
 // against them while still being occluded by any nearer layer.
 const DEPTH_BIAS: f32 = 2e-5;
@@ -39,17 +42,19 @@ struct CurveVoxel {
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
-// [primary, secondary] colour per material id.
-@group(0) @binding(1) var<uniform> palette: array<vec4<f32>, 16>;
+// Opacity in `.a` per material id.
+@group(0) @binding(1) var<uniform> palette: array<vec4<f32>, 8>;
 // Per-layer origins are uploaded from the shared src/projection.rs implementation.
 @group(0) @binding(2) var<uniform> layer_origins: array<vec4<f32>, 60>;
 @group(0) @binding(3) var<storage, read> curve_voxels: array<CurveVoxel>;
+// One cubic albedo block per material, stacked along the depth axis.
+@group(0) @binding(4) var material_textures: texture_3d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) @interpolate(flat) layer: u32,
     @location(1) @interpolate(flat) material: u32,
-    @location(2) @interpolate(flat) checker: u32,
+    @location(2) @interpolate(flat) voxel_xy: vec2<i32>,
 };
 
 // Depth of layer z, or a non-positive value when invalid.
@@ -74,14 +79,18 @@ fn layer_origin(layer: u32) -> vec2<f32> {
     return packed_origin.zw;
 }
 
+// Positive remainder so negative world coordinates still map into [0, modulus).
+fn positive_mod(value: i32, modulus: i32) -> i32 {
+    return ((value % modulus) + modulus) % modulus;
+}
+
 @vertex
 fn vs_curves(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VsOut {
     var out: VsOut;
     let voxel = curve_voxels[inst];
     out.layer = voxel.layer;
     out.material = voxel.material;
-    // Match the terrain checkerboard, which is keyed on world texel parity.
-    out.checker = u32((voxel.x + voxel.y) & 1);
+    out.voxel_xy = vec2<i32>(voxel.x, voxel.y);
 
     let d = layer_depth(voxel.layer);
     if voxel.layer >= WORLD_LAYERS || d <= 0.0 {
@@ -106,12 +115,17 @@ fn vs_curves(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32)
 
 @fragment
 fn fs_curves(in: VsOut) -> @location(0) vec4<f32> {
-    var color = palette[in.material * 2u];
-    if in.checker == 1u {
-        color = palette[in.material * 2u + 1u];
-    }
-    if color.a < 1.0 {
+    let alpha = palette[in.material].a;
+    if alpha < 1.0 {
         discard; // Air and translucent materials are not drawn by the curve pass
     }
-    return vec4<f32>(color.rgb, 1.0);
+
+    // Same repeating world-space albedo as the terrain pass.
+    let size = i32(TEXTURE_SIZE);
+    let coord = vec3<i32>(
+        positive_mod(in.voxel_xy.x, size),
+        positive_mod(in.voxel_xy.y, size),
+        i32(in.material) * size + positive_mod(i32(in.layer), size),
+    );
+    return vec4<f32>(textureLoad(material_textures, coord, 0).rgb, 1.0);
 }

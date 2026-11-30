@@ -16,6 +16,9 @@
 // `#include`.
 
 const WORLD_LAYERS: u32 = 120u;
+// Edge length of each material's cubic albedo block. Mirrors
+// `MATERIAL_TEXTURE_SIZE` in src/textures.rs.
+const TEXTURE_SIZE: u32 = 16u;
 // Objects are drawn after terrain at the same layer; a tiny bias lets them win
 // the tie without noticeably changing occlusion against neighbouring layers.
 const DEPTH_BIAS: f32 = 2e-5;
@@ -51,11 +54,13 @@ struct ObjectType {
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
-// [primary, secondary] colour per material id.
-@group(0) @binding(1) var<uniform> palette: array<vec4<f32>, 16>;
+// Opacity in `.a` per material id.
+@group(0) @binding(1) var<uniform> palette: array<vec4<f32>, 8>;
 @group(0) @binding(2) var<uniform> layer_origins: array<vec4<f32>, 60>;
 // [origin.xy, base_layer] per placed object, grouped by type.
 @group(0) @binding(3) var<storage, read> object_instances: array<ObjectInstance>;
+// One cubic albedo block per material, stacked along the depth axis.
+@group(0) @binding(4) var material_textures: texture_3d<f32>;
 
 // One texture and bounds table per object type, shared by all its instances.
 @group(1) @binding(0) var object_layers: texture_2d_array<u32>;
@@ -90,6 +95,11 @@ fn layer_origin(layer: u32) -> vec2<f32> {
         return packed_origin.xy;
     }
     return packed_origin.zw;
+}
+
+// Positive remainder so negative world coordinates still map into [0, modulus).
+fn positive_mod(value: i32, modulus: i32) -> i32 {
+    return ((value % modulus) + modulus) % modulus;
 }
 
 @vertex
@@ -146,15 +156,19 @@ fn fs_objects(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let material = textureLoad(object_layers, local, i32(in.local_layer), 0).r;
-    // Checkerboard uses world texel coordinates, matching the terrain pass.
-    let world_texel = vec2<i32>(floor((in.pos.xy - layer_origin_px) / scale));
-    let checker = u32((world_texel.x + world_texel.y) & 1) == 1u;
-    var color = palette[material * 2u];
-    if checker {
-        color = palette[material * 2u + 1u];
-    }
-    if color.a < 1.0 {
+
+    // Sample the same world-space repeating texture as the terrain pass, so an
+    // object voxel at (x, y, z) uses the same albedo as terrain there.
+    let tex_size = i32(TEXTURE_SIZE);
+    let world_xy = vec2<i32>(round(in.origin)) + local;
+    let coord = vec3<i32>(
+        positive_mod(world_xy.x, tex_size),
+        positive_mod(world_xy.y, tex_size),
+        i32(material) * tex_size + positive_mod(i32(in.layer), tex_size),
+    );
+    let alpha = palette[material].a;
+    if alpha < 1.0 {
         discard; // Air and translucent materials are not drawn by this pass
     }
-    return vec4<f32>(color.rgb, 1.0);
+    return vec4<f32>(textureLoad(material_textures, coord, 0).rgb, 1.0);
 }

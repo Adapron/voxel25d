@@ -29,13 +29,6 @@ fn transparent_pass_parses_and_validates() {
 }
 
 #[test]
-fn object_pass_parses_and_validates() {
-    let entry_points = validate(include_str!("../src/shaders/objects.wgsl"));
-    assert!(entry_points.contains(&"vs_objects".to_string()));
-    assert!(entry_points.contains(&"fs_objects".to_string()));
-}
-
-#[test]
 fn curve_pass_parses_and_validates() {
     let entry_points = validate(include_str!("../src/shaders/curves.wgsl"));
     assert!(entry_points.contains(&"vs_curves".to_string()));
@@ -62,7 +55,6 @@ fn rust_and_wgsl_agree_on_palette_size() {
     for source in [
         include_str!("../src/shaders/opaque.wgsl"),
         include_str!("../src/shaders/transparent.wgsl"),
-        include_str!("../src/shaders/objects.wgsl"),
         include_str!("../src/shaders/curves.wgsl"),
     ] {
         assert!(source.contains(&expected));
@@ -78,7 +70,6 @@ fn rust_and_wgsl_agree_on_material_texture_size() {
     for source in [
         include_str!("../src/shaders/opaque.wgsl"),
         include_str!("../src/shaders/transparent.wgsl"),
-        include_str!("../src/shaders/objects.wgsl"),
         include_str!("../src/shaders/curves.wgsl"),
     ] {
         assert!(source.contains(&expected));
@@ -87,12 +78,12 @@ fn rust_and_wgsl_agree_on_material_texture_size() {
 }
 
 #[test]
-fn object_shader_layer_stack_matches_rust() {
+fn opaque_shader_layer_stack_matches_rust() {
     let expected = format!(
         "const WORLD_LAYERS: u32 = {}u;",
         voxel25d::world::WORLD_LAYERS
     );
-    assert!(include_str!("../src/shaders/objects.wgsl").contains(&expected));
+    assert!(include_str!("../src/shaders/opaque.wgsl").contains(&expected));
 }
 
 #[test]
@@ -112,13 +103,29 @@ fn blit_pass_parses_and_validates() {
 }
 
 #[test]
+fn voxel_passes_share_the_volume_bindings() {
+    // The opaque and transparent passes declare the same group 0 / group 1
+    // bindings, so a single set of chunk and object-type bind groups drives both
+    // pipelines. A chunk is just a volume with one instance.
+    for source in [
+        include_str!("../src/shaders/opaque.wgsl"),
+        include_str!("../src/shaders/transparent.wgsl"),
+    ] {
+        assert!(source.contains("var<storage, read> instances: array<VoxelInstance>;"));
+        assert!(source.contains("var volume_layers: texture_2d_array<u32>;"));
+        assert!(source.contains("var<uniform> volume: VolumeInfo;"));
+        assert!(source.contains("var<storage, read> volume_bounds: array<vec4<u32>>;"));
+        assert!(source.contains("var volume_normals: texture_2d_array<f32>;"));
+    }
+}
+
+#[test]
 fn render_passes_share_the_lighting_uniforms() {
     // Globals is duplicated per pass (WGSL has no `#include`), so every render
     // pass must agree on the normal-overlay flag and the sun direction.
     for source in [
         include_str!("../src/shaders/opaque.wgsl"),
         include_str!("../src/shaders/transparent.wgsl"),
-        include_str!("../src/shaders/objects.wgsl"),
         include_str!("../src/shaders/curves.wgsl"),
     ] {
         assert!(source.contains("show_normals: u32"));

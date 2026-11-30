@@ -168,13 +168,15 @@ Each template holds:
 
 Every instance of a type shares that one texture and bounds table. Per frame the
 renderer uploads only one small record per placed object (origin + base layer)
-and draws **one instanced call per type**; `instance_index / layer_count` picks
-the object and `% layer_count` picks its local layer. `src/shaders/objects.wgsl`
-projects each local layer exactly like a terrain layer, samples the shared
-object texture, `discard`s Air, and writes the same linear depth. The sphere
-demo (`object_defs::SPHERE`, radius 5, `Orb` material) is one such type; `E`/`Q`
-move its base layer up/down, letting the depth buffer occlude it against the
-terrain as it is lowered into the ground.
+and draws **one instanced call per type**. Objects are voxel **volumes**, the
+same kind of thing as a terrain chunk: the shared `src/shaders/opaque.wgsl` pass
+draws both, and a chunk is simply a volume whose single instance is snapped to
+its world offset. `instance_index / layer_count` picks the volume instance and
+`% layer_count` picks its local layer; the pass projects each local layer like
+a terrain layer, samples the volume's texture, `discard`s Air, and writes the
+same linear depth. The sphere demo (`object_defs::SPHERE`, radius 5, `Orb`
+material) is one such type; `E`/`Q` move its base layer up/down, letting the
+depth buffer occlude it against the terrain as it is lowered into the ground.
 
 ## Curves
 
@@ -207,8 +209,8 @@ point changes; a revision counter lets the renderer skip re-uploading an
 unchanged frame. The renderer uploads one 32-byte record per curve voxel
 (`x, y, layer, material, normal`) and draws **one instanced call** for all curves. Every
 voxel is drawn as a quad covering exactly that voxel's footprint on its layer, so
-it shares the per-layer origin, scale and pixel snapping of the terrain and
-object passes. `src/shaders/curves.wgsl` `discard`s translucent and Air
+it shares the per-layer origin, scale and pixel snapping of the opaque voxel
+pass. `src/shaders/curves.wgsl` `discard`s translucent and Air
 materials, matching the "curves are opaque only" rule. The demo helix varies
 both material and width along the curve and `Z`/`X` move its middle point
 up/down, showing the re-rasterisation.
@@ -252,8 +254,8 @@ with the standard RGB encoding `normal * 0.5 + 0.5`.
 ## Projection
 
 Defined in `src/projection.rs` (CPU reference, unit-tested) and mirrored
-line for line in `src/shaders/opaque.wgsl`, `src/shaders/transparent.wgsl`,
-`src/shaders/objects.wgsl` and `src/shaders/curves.wgsl`:
+line for line in `src/shaders/opaque.wgsl`, `src/shaders/transparent.wgsl`
+and `src/shaders/curves.wgsl`:
 
 ```
 d        = camera_height - layer_z               (valid only if d > near)
@@ -272,18 +274,18 @@ fields/constants. All layers share one vanishing point at the screen centre
 
 Rendering shares one depth buffer (`Depth32Float`):
 
-1. **Opaque pass** draws fully opaque terrain materials front to back (highest
-   layer first) so early-Z can reject hidden fragments cheaply. The fragment
-   shader looks up the texel and `discard`s Air and any translucent material,
-   then writes the colour and the layer's linear depth. This stores the nearest
-   opaque surface per pixel in the depth buffer.
-2. **Object pass** draws opaque objects with `LessEqual` and a tiny shader depth
-   bias, so an object wins a same-layer tie against terrain but is still
-   occluded by any nearer layer. Objects write depth for the transparent pass.
-3. **Curve pass** draws opaque curve voxels the same way as objects: `LessEqual`
-   and a tiny shader depth bias, writing depth so water composites over them.
-   Translucent and Air curve voxels are `discard`ed.
-4. **Transparent pass** draws translucent materials (`0 < alpha < 1`) back to
+1. **Opaque voxel pass** draws every opaque voxel volume in one pass - terrain
+   chunks first, then object types - front to back (highest layer first) so
+   early-Z can reject hidden fragments cheaply. The fragment shader looks up the
+   texel and `discard`s Air and any translucent material, then writes the colour
+   and the layer's linear depth with `LessEqual` and a tiny shader depth bias.
+   Because object types are drawn after terrain, an object wins a same-layer tie
+   against terrain but is still occluded by any nearer layer. This stores the
+   nearest opaque surface per pixel in the depth buffer.
+2. **Curve pass** draws opaque curve voxels the same way: `LessEqual` and a tiny
+   shader depth bias, writing depth so water composites over them. Translucent
+   and Air curve voxels are `discard`ed.
+3. **Transparent pass** draws translucent materials (`0 < alpha < 1`) back to
    front (lowest layer first), which is the correct order for alpha "over"
    compositing. It tests against the stored opaque depth (`Less`) but never
    writes depth, so a translucent voxel is only blended where it is in front of
@@ -324,9 +326,9 @@ other or with the screen. Strategy:
   no persistent chunk cache and no runtime editing.
 - One draw per chunk covers all its layers; fully hidden layers are still
   rasterised (early-Z rejects most of the work, but there is no culling).
-- Objects are opaque only: `objects.wgsl` discards translucent materials, and
-  object layers cannot be edited at runtime. Object hit-testing and collision
-  are out of scope.
+- Objects are opaque only: the unified opaque pass discards translucent
+  materials, and object layers cannot be edited at runtime. Object hit-testing
+  and collision are out of scope.
 - Curves are opaque only and one voxel thick: translucent control-point regions
   are dropped by `Curve::rasterize`, and there is no radius/tube thickness or
   per-curve hit-testing.

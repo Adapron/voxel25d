@@ -57,19 +57,21 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    pipeline: wgpu::RenderPipeline,
+    // One opaque pipeline draws every opaque voxel volume (chunks and objects).
+    opaque_pipeline: wgpu::RenderPipeline,
     transparent_pipeline: wgpu::RenderPipeline,
     text_pipeline: wgpu::RenderPipeline,
     text_bind_group: wgpu::BindGroup,
-    bind_layout: wgpu::BindGroupLayout,
+    // Group 0: per-frame data shared by every volume.
+    voxel_bind_layout: wgpu::BindGroupLayout,
     compute_bind_layout: wgpu::BindGroupLayout,
     compute_pipeline: wgpu::ComputePipeline,
-    object_pipeline: wgpu::RenderPipeline,
-    object_bind_layout: wgpu::BindGroupLayout,
-    object_globals_bind_group: wgpu::BindGroup,
-    object_instances_buffer: wgpu::Buffer,
-    object_instance_capacity: usize,
-    object_types: HashMap<ObjectType, ObjectTypeGpu>,
+    voxel_globals_bind_group: wgpu::BindGroup,
+    voxel_instances_buffer: wgpu::Buffer,
+    voxel_instance_capacity: usize,
+    // Group 1: one per volume (chunk or object type).
+    volume_bind_layout: wgpu::BindGroupLayout,
+    object_types: HashMap<ObjectType, VolumeGpu>,
     curve_pipeline: wgpu::RenderPipeline,
     curve_bind_layout: wgpu::BindGroupLayout,
     curve_globals_bind_group: wgpu::BindGroup,
@@ -89,7 +91,9 @@ pub struct Renderer {
     visible_chunks: usize,
     profile: RenderProfile,
     present_mode_name: &'static str,
-    chunks: HashMap<ChunkPos, ChunkRender>,
+    chunks: HashMap<ChunkPos, VolumeGpu>,
+    // Deterministic chunk order; matches their layout in the instance buffer.
+    chunk_order: Vec<ChunkPos>,
     blit_pipeline: wgpu::RenderPipeline,
     blit_bind_layout: wgpu::BindGroupLayout,
     blit_bind_group: wgpu::BindGroup,
@@ -177,65 +181,6 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let uniform_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bind layout"),
-            entries: &[
-                uniform_entry(0),
-                uniform_entry(1),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Uint,
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                uniform_entry(4),
-                uniform_entry(5),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
         let compute_bind_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("compute bind layout"),
@@ -282,67 +227,66 @@ impl Renderer {
                     },
                 ],
             });
-        // Object pass group 0: the per-frame data shared by every object.
-        let object_bind_layout =
+        // Voxel pass group 0: the per-frame data shared by every volume.
+        let voxel_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("voxel bind layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        // Voxel pass group 1: one entry per volume (chunk or object type).
+        let volume_bind_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("object bind layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        // Object pass group 1: one entry per object type, shared by instances.
-        let object_type_bind_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("object type bind layout"),
+                label: Some("volume bind layout"),
                 entries: &[
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
@@ -465,22 +409,25 @@ impl Renderer {
             label: Some("blit shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/blit.wgsl").into()),
         });
-        let object_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("object shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/objects.wgsl").into()),
-        });
         let curve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("curve shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/curves.wgsl").into()),
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pipeline layout"),
-            bind_group_layouts: &[Some(&bind_layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("layer pipeline"),
-            layout: Some(&pipeline_layout),
+        // Both the opaque and transparent voxel pipelines share one layout:
+        // group 0 is per-frame data, group 1 is the volume being drawn.
+        let voxel_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("voxel pipeline layout"),
+                bind_group_layouts: &[Some(&voxel_bind_layout), Some(&volume_bind_layout)],
+                immediate_size: 0,
+            });
+        // The opaque pipeline draws terrain chunks and objects in one pass.
+        // `LessEqual` plus the shader's tiny depth bias lets a later-drawn object
+        // win a same-layer tie against terrain while still being occluded by any
+        // nearer layer.
+        let opaque_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("opaque voxels pipeline"),
+            layout: Some(&voxel_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &opaque_shader,
                 entry_point: Some("vs_main"),
@@ -504,7 +451,7 @@ impl Renderer {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -514,8 +461,8 @@ impl Renderer {
         });
 
         let transparent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("transparent layer pipeline"),
-            layout: Some(&pipeline_layout),
+            label: Some("transparent voxel pipeline"),
+            layout: Some(&voxel_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &transparent_shader,
                 entry_point: Some("vs_transparent"),
@@ -565,65 +512,20 @@ impl Renderer {
             cache: None,
         });
 
-        let object_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("object pipeline layout"),
-                bind_group_layouts: &[Some(&object_bind_layout), Some(&object_type_bind_layout)],
-                immediate_size: 0,
-            });
-        let object_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("object pipeline"),
-            layout: Some(&object_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &object_shader,
-                entry_point: Some("vs_objects"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &object_shader,
-                entry_point: Some("fs_objects"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None, // opaque objects only; translucent ones are discarded
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                cull_mode: None,
-                ..Default::default()
-            },
-            // Objects are drawn after terrain. `LessEqual` plus the shader's tiny
-            // depth bias lets an object win a same-layer tie against terrain while
-            // still being occluded by any nearer layer.
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let object_instances_buffer =
-            resources::object_instance_buffer(&device, INITIAL_OBJECT_CAPACITY);
-        let object_globals_bind_group = resources::object_globals_bind_group(
+        let voxel_instances_buffer =
+            resources::voxel_instance_buffer(&device, INITIAL_INSTANCE_CAPACITY);
+        let voxel_globals_bind_group = resources::voxel_globals_bind_group(
             &device,
-            &object_bind_layout,
+            &voxel_bind_layout,
             &globals_buffer,
             &palette_buffer,
             &layer_origins_buffer,
-            &object_instances_buffer,
+            &voxel_instances_buffer,
             &material_texture_view,
         );
         let mut object_types = HashMap::new();
         for kind in ObjectType::all() {
-            let resources =
-                resources::object_type_gpu(&device, &queue, &object_type_bind_layout, kind);
+            let resources = resources::object_volume(&device, &queue, &volume_bind_layout, kind);
             object_types.insert(kind, resources);
         }
 
@@ -863,18 +765,17 @@ impl Renderer {
             device,
             queue,
             config,
-            pipeline,
+            opaque_pipeline,
             transparent_pipeline,
             text_pipeline,
             text_bind_group,
-            bind_layout,
+            voxel_bind_layout,
             compute_bind_layout,
             compute_pipeline,
-            object_pipeline,
-            object_bind_layout,
-            object_globals_bind_group,
-            object_instances_buffer,
-            object_instance_capacity: INITIAL_OBJECT_CAPACITY,
+            voxel_globals_bind_group,
+            voxel_instances_buffer,
+            voxel_instance_capacity: INITIAL_INSTANCE_CAPACITY,
+            volume_bind_layout,
             object_types,
             curve_pipeline,
             curve_bind_layout,
@@ -911,6 +812,7 @@ impl Renderer {
             },
             present_mode_name,
             chunks: HashMap::new(),
+            chunk_order: Vec::new(),
             blit_pipeline,
             blit_bind_layout,
             blit_bind_group,
@@ -975,17 +877,13 @@ impl Renderer {
         (self.chunks.len(), self.visible_chunks, self.profile)
     }
 
-    fn shared(&self) -> ChunkShared<'_> {
-        ChunkShared {
+    fn shared(&self) -> VolumeShared<'_> {
+        VolumeShared {
             device: &self.device,
             queue: &self.queue,
-            bind_layout: &self.bind_layout,
+            volume_layout: &self.volume_bind_layout,
             compute_bind_layout: &self.compute_bind_layout,
             compute_pipeline: &self.compute_pipeline,
-            globals_buffer: &self.globals_buffer,
-            palette_buffer: &self.palette_buffer,
-            layer_origins_buffer: &self.layer_origins_buffer,
-            material_texture_view: &self.material_texture_view,
         }
     }
 
@@ -1017,64 +915,91 @@ impl Renderer {
             for cx in x0..=x1 {
                 let pos = ChunkPos::new(cx, cy);
                 if !self.chunks.contains_key(&pos) {
-                    let chunk = resources::chunk(&self.shared(), pos);
+                    let chunk = resources::chunk_volume(&self.shared(), pos);
                     self.chunks.insert(pos, chunk);
                 }
             }
         }
 
+        // Keep a deterministic order so chunk instance indices (and therefore
+        // their volume uniforms) are stable while the chunk set is unchanged.
+        self.chunk_order = self.chunks.keys().copied().collect();
+        self.chunk_order.sort_unstable_by_key(|pos| (pos.y, pos.x));
+
         self.visible_chunks = 0;
     }
-    /// Grows the per-frame object instance buffer and rebuilds the bind group
-    /// that references it. Type textures and bounds are untouched.
-    fn ensure_object_capacity(&mut self, needed: usize) {
-        if needed <= self.object_instance_capacity {
+    /// Grows the shared instance buffer (chunks + objects) and rebuilds the
+    /// group 0 bind group that references it. Volume resources are untouched.
+    fn ensure_instance_capacity(&mut self, needed: usize) {
+        if needed <= self.voxel_instance_capacity {
             return;
         }
-        let capacity = needed.next_power_of_two().max(INITIAL_OBJECT_CAPACITY);
-        self.object_instances_buffer = resources::object_instance_buffer(&self.device, capacity);
-        self.object_instance_capacity = capacity;
-        self.object_globals_bind_group = resources::object_globals_bind_group(
+        let capacity = needed.next_power_of_two().max(INITIAL_INSTANCE_CAPACITY);
+        self.voxel_instances_buffer = resources::voxel_instance_buffer(&self.device, capacity);
+        self.voxel_instance_capacity = capacity;
+        self.voxel_globals_bind_group = resources::voxel_globals_bind_group(
             &self.device,
-            &self.object_bind_layout,
+            &self.voxel_bind_layout,
             &self.globals_buffer,
             &self.palette_buffer,
             &self.layer_origins_buffer,
-            &self.object_instances_buffer,
+            &self.voxel_instances_buffer,
             &self.material_texture_view,
         );
     }
 
-    /// Uploads one small record per placed object plus each type's starting
-    /// index. The type's voxel texture is already resident and is not re-sent.
-    fn sync_objects(&mut self, objects: &ObjectWorld) {
-        self.ensure_object_capacity(objects.len());
+    /// Lays out one instance record per chunk (snapped to its world offset) and
+    /// per placed object, then points each volume's uniform at its start index.
+    /// Uniforms are only rewritten when the start actually moves, so a steady
+    /// scene uploads just the object instances. Each volume's resident textures
+    /// are never re-sent.
+    fn sync_volumes(&mut self, objects: &ObjectWorld) {
+        let chunk_count = self.chunk_order.len();
+        self.ensure_instance_capacity(chunk_count + objects.len());
 
-        let mut instances = Vec::with_capacity(objects.len());
+        let mut instances = Vec::with_capacity(chunk_count + objects.len());
+        let queue = &self.queue;
+        let chunks = &mut self.chunks;
+        for (index, pos) in self.chunk_order.iter().enumerate() {
+            let offset = pos.world_offset();
+            instances.push(VoxelInstanceGpu {
+                origin: [offset[0] as f32, offset[1] as f32],
+                base_layer: 0,
+                _padding: 0,
+            });
+            if let Some(volume) = chunks.get_mut(pos)
+                && volume.info.instance_start != index as u32
+            {
+                volume.info.instance_start = index as u32;
+                queue.write_buffer(&volume.uniform, 0, bytemuck::bytes_of(&volume.info));
+            }
+        }
+
+        let mut cursor = chunk_count as u32;
         for kind in ObjectType::all() {
-            let start = instances.len() as u32;
+            let start = cursor;
+            let mut count = 0;
             for object in objects.objects().iter().filter(|o| o.kind == kind) {
-                instances.push(ObjectInstanceGpu {
+                instances.push(VoxelInstanceGpu {
                     origin: [object.position.x, object.position.y],
                     base_layer: object.base_layer(),
                     _padding: 0,
                 });
+                count += 1;
             }
-            let dims = kind.dimensions();
-            let uniform = ObjectTypeUniform {
-                object_start: start,
-                layer_count: kind.layer_count(),
-                size: [dims[0], dims[1]],
-            };
-            if let Some(gpu) = self.object_types.get(&kind) {
-                self.queue
-                    .write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&uniform));
+            cursor += count;
+            if let Some(volume) = self.object_types.get_mut(&kind) {
+                volume.instances = count;
+                if volume.info.instance_start != start {
+                    volume.info.instance_start = start;
+                    queue.write_buffer(&volume.uniform, 0, bytemuck::bytes_of(&volume.info));
+                }
             }
         }
 
         if !instances.is_empty() {
             self.queue.write_buffer(
-                &self.object_instances_buffer,
+                &self.voxel_instances_buffer,
                 0,
                 bytemuck::cast_slice(&instances),
             );
@@ -1190,7 +1115,7 @@ impl Renderer {
             text::update(&self.queue, &self.text_texture, fps);
             self.last_text_fps = Some(fps);
         }
-        self.sync_objects(objects);
+        self.sync_volumes(objects);
         self.sync_curves(curves);
         let upload_us = upload_start.elapsed().as_micros();
 
@@ -1224,47 +1149,45 @@ impl Renderer {
                 label: Some("frame"),
             });
 
-        let terrain_ctx = passes::TerrainPassContext {
-            scene_view: &self.scene_view,
-            depth_view: &self.depth_view,
-            chunks: &self.chunks,
-            camera,
-            projection,
-            viewport: scene_viewport,
-            origins: &origins,
-            active_layer_count,
-        };
-        let (visible_chunks, opaque_draw_calls, opaque_instances) =
-            passes::opaque_terrain(&mut encoder, &terrain_ctx, &self.pipeline);
+        let curve_count = self.curve_voxel_count;
+        let (visible_chunks, opaque_draw_calls, opaque_instances);
+        let (transparent_draw_calls, transparent_instances);
+        {
+            let ctx = passes::VoxelPassContext {
+                scene_view: &self.scene_view,
+                depth_view: &self.depth_view,
+                chunks: &self.chunks,
+                chunk_order: &self.chunk_order,
+                object_types: &self.object_types,
+                globals_bind_group: &self.voxel_globals_bind_group,
+                camera,
+                projection,
+                viewport: scene_viewport,
+                origins: &origins,
+                active_layer_count,
+            };
+            (visible_chunks, opaque_draw_calls, opaque_instances) =
+                passes::opaque_voxels(&mut encoder, &ctx, &self.opaque_pipeline);
+
+            passes::opaque_curves(
+                &mut encoder,
+                &self.scene_view,
+                &self.depth_view,
+                &self.curve_pipeline,
+                &self.curve_globals_bind_group,
+                curve_count,
+            );
+
+            (transparent_draw_calls, transparent_instances) =
+                passes::transparent_voxels(&mut encoder, &ctx, &self.transparent_pipeline);
+        }
         self.visible_chunks = visible_chunks;
         self.profile.opaque_draw_calls = opaque_draw_calls;
         self.profile.opaque_instances = opaque_instances;
-
-        self.profile.opaque_instances += passes::opaque_objects(
-            &mut encoder,
-            &self.scene_view,
-            &self.depth_view,
-            &self.object_pipeline,
-            &self.object_globals_bind_group,
-            &self.object_types,
-            objects,
-        );
-
-        passes::opaque_curves(
-            &mut encoder,
-            &self.scene_view,
-            &self.depth_view,
-            &self.curve_pipeline,
-            &self.curve_globals_bind_group,
-            self.curve_voxel_count,
-        );
-        if self.curve_voxel_count > 0 {
+        if curve_count > 0 {
             self.profile.curve_draw_calls = 1;
-            self.profile.curve_instances = self.curve_voxel_count as u32;
+            self.profile.curve_instances = curve_count as u32;
         }
-
-        let (transparent_draw_calls, transparent_instances) =
-            passes::transparent_terrain(&mut encoder, &terrain_ctx, &self.transparent_pipeline);
         self.profile.transparent_draw_calls = transparent_draw_calls;
         self.profile.transparent_instances = transparent_instances;
 

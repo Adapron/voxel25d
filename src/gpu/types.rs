@@ -3,7 +3,7 @@ use bytemuck::{Pod, Zeroable};
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub const FILL_WORKGROUP_SIZE: u32 = 8;
 pub const SCENE_RESOLUTION_SCALE: f32 = 0.5;
-pub const INITIAL_OBJECT_CAPACITY: usize = 16;
+pub const INITIAL_INSTANCE_CAPACITY: usize = 16;
 pub const INITIAL_CURVE_VOXEL_CAPACITY: usize = 1024;
 
 #[repr(C)]
@@ -34,19 +34,29 @@ pub struct ChunkUniform {
     pub _padding: [f32; 2],
 }
 
+/// One drawn instance of a voxel volume: a terrain chunk (a single instance
+/// snapped to its world offset) or a placed object (`origin` + `base_layer`).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub struct ObjectInstanceGpu {
+pub struct VoxelInstanceGpu {
+    /// World-space minimum corner (x, y) of the volume's footprint.
     pub origin: [f32; 2],
+    /// World layer occupied by local layer 0.
     pub base_layer: u32,
     pub _padding: u32,
 }
 
+/// Per-volume uniform: where the volume's instances start in the shared
+/// instance array, how many local layers each instance has, and its local
+/// footprint size. Chunks and object types are both volumes.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub struct ObjectTypeUniform {
-    pub object_start: u32,
+pub struct VolumeUniform {
+    /// Index of this volume's first instance in the shared instance array.
+    pub instance_start: u32,
+    /// Local layers per instance.
     pub layer_count: u32,
+    /// Local footprint size `(x, y)`, for texture bounds checks.
     pub size: [u32; 2],
 }
 
@@ -61,25 +71,34 @@ pub struct CurveVoxelGpu {
     pub _padding: f32,
 }
 
-pub struct ObjectTypeGpu {
+/// GPU resources for one voxel volume: the material and normal layer textures,
+/// the per-layer bounds table and the uniform that locates its instances. Group
+/// 1 is bound from here. A terrain chunk owns its textures (generated on the
+/// GPU) and has one instance; an object type shares its textures across every
+/// placed instance.
+pub struct VolumeGpu {
     pub bind_group: wgpu::BindGroup,
     pub uniform: wgpu::Buffer,
+    /// Mirrors the uploaded uniform so a start change can be written lazily.
+    pub info: VolumeUniform,
+    /// Instances drawn for this volume (1 for a chunk, placed count for a type).
+    pub instances: u32,
 }
 
-pub struct ChunkRender {
-    pub bind_group: wgpu::BindGroup,
+impl VolumeGpu {
+    /// Quads drawn for this volume: one per instance and local layer.
+    pub fn quad_instances(&self) -> u32 {
+        self.instances * self.info.layer_count
+    }
 }
 
-pub struct ChunkShared<'a> {
+pub struct VolumeShared<'a> {
     pub device: &'a wgpu::Device,
     pub queue: &'a wgpu::Queue,
-    pub bind_layout: &'a wgpu::BindGroupLayout,
+    /// Group 1 layout: layers, uniform, bounds and normals.
+    pub volume_layout: &'a wgpu::BindGroupLayout,
     pub compute_bind_layout: &'a wgpu::BindGroupLayout,
     pub compute_pipeline: &'a wgpu::ComputePipeline,
-    pub globals_buffer: &'a wgpu::Buffer,
-    pub palette_buffer: &'a wgpu::Buffer,
-    pub layer_origins_buffer: &'a wgpu::Buffer,
-    pub material_texture_view: &'a wgpu::TextureView,
 }
 
 #[cfg(test)]
@@ -96,5 +115,12 @@ mod tests {
 
         assert_eq!(std::mem::size_of::<CurveVoxelGpu>(), 32);
         assert_eq!(std::mem::offset_of!(CurveVoxelGpu, normal), 16);
+
+        // Shared by chunks and objects; the WGSL `VoxelInstance`/`VolumeInfo`
+        // structs must match these layouts.
+        assert_eq!(std::mem::size_of::<VoxelInstanceGpu>(), 16);
+        assert_eq!(std::mem::offset_of!(VoxelInstanceGpu, base_layer), 8);
+        assert_eq!(std::mem::size_of::<VolumeUniform>(), 16);
+        assert_eq!(std::mem::offset_of!(VolumeUniform, size), 8);
     }
 }

@@ -199,70 +199,29 @@ fn occludes(wx: i32, wy: i32, z: i32) -> bool {
 fn sun_blocked(start: vec3<f32>) -> bool {
     let sun = params.sun_direction;
     let length_sq = dot(sun, sun);
+
     if length_sq < 1e-12 {
         return false;
     }
+
     let dir = sun * inverseSqrt(length_sq);
 
-    // The tiny lift keeps the first cell on the air side of the top face.
-    let p = start + vec3<f32>(0.0, 0.0, 1e-4);
-    var cell = vec3<i32>(floor(p));
-    let step = vec3<i32>(sign(dir));
+    let STEP_SIZE = 6.0;
 
-    var t_delta = vec3<f32>(1e30);
-    var t_max = vec3<f32>(1e30);
-    if dir.x != 0.0 {
-        t_delta.x = abs(1.0 / dir.x);
-        let boundary = select(f32(cell.x), f32(cell.x) + 1.0, dir.x > 0.0);
-        t_max.x = (boundary - p.x) / dir.x;
-    }
-    if dir.y != 0.0 {
-        t_delta.y = abs(1.0 / dir.y);
-        let boundary = select(f32(cell.y), f32(cell.y) + 1.0, dir.y > 0.0);
-        t_max.y = (boundary - p.y) / dir.y;
-    }
-    if dir.z != 0.0 {
-        t_delta.z = abs(1.0 / dir.z);
-        let boundary = select(f32(cell.z), f32(cell.z) + 1.0, dir.z > 0.0);
-        t_max.z = (boundary - p.z) / dir.z;
-    }
+    for (var t = STEP_SIZE; t < MAX_DISTANCE; t += STEP_SIZE) {
+        let p = start + vec3<f32>(0.0, 0.0, 1e-4) + dir * t;
 
-    var travelled = 0.0;
-    for (var i = 0u; i < MAX_STEPS; i = i + 1u) {
+        let cell = vec3<i32>(floor(p));
+
         if cell.z >= i32(WORLD_LAYERS) {
-            return false; // above every caster
-        }
-        
-
-        // Advance across the nearest voxel boundary.
-        var axis = 0u;
-        if t_max.x <= t_max.y && t_max.x <= t_max.z {
-            axis = 0u;
-        } else if t_max.y <= t_max.z {
-            axis = 1u;
-        } else {
-            axis = 2u;
-        }
-        if axis == 0u {
-            cell.x = cell.x + step.x;
-            travelled = t_max.x;
-            t_max.x = t_max.x + t_delta.x;
-        } else if axis == 1u {
-            cell.y = cell.y + step.y;
-            travelled = t_max.y;
-            t_max.y = t_max.y + t_delta.y;
-        } else {
-            cell.z = cell.z + step.z;
-            travelled = t_max.z;
-            t_max.z = t_max.z + t_delta.z;
-        }
-        if travelled > MAX_DISTANCE {
             return false;
         }
-        if i>4 && occludes(cell.x, cell.y, cell.z) {
+
+        if occludes(cell.x, cell.y, cell.z) {
             return true;
         }
     }
+
     return false;
 }
 

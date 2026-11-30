@@ -12,6 +12,7 @@ use glam::Vec2;
 use winit::window::Window;
 
 use voxel25d::camera::Camera;
+use voxel25d::curves::CurveWorld;
 use voxel25d::objects::{ObjectType, ObjectWorld};
 use voxel25d::projection::{Projection, gpu_layer_origins};
 use voxel25d::world::{self, CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
@@ -22,9 +23,11 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const FILL_WORKGROUP_SIZE: u32 = 8;
 const SCENE_RESOLUTION_SCALE: f32 = 0.5;
 const INITIAL_OBJECT_CAPACITY: usize = 16;
+const INITIAL_CURVE_VOXEL_CAPACITY: usize = 1024;
 
 /// Uniform block. Layout mirrors `Globals` in `shaders/opaque.wgsl`,
-/// `shaders/transparent.wgsl` and `shaders/objects.wgsl`.
+/// `shaders/transparent.wgsl`, `shaders/objects.wgsl` and
+/// `shaders/curves.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Globals {
@@ -69,6 +72,17 @@ struct ObjectTypeUniform {
     size: [u32; 2],
 }
 
+/// One rasterised curve voxel as uploaded each time a curve changes. Layout
+/// mirrors `CurveVoxel` in `shaders/curves.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CurveVoxelGpu {
+    x: i32,
+    y: i32,
+    layer: u32,
+    material: u32,
+}
+
 /// One object type's shared GPU data: voxel layers, per-layer bounds and the
 /// bind group that references them. Every instance of the type reuses these.
 struct ObjectTypeGpu {
@@ -107,6 +121,8 @@ pub struct RenderProfile {
     pub transparent_draw_calls: usize,
     pub opaque_instances: u32,
     pub transparent_instances: u32,
+    pub curve_draw_calls: usize,
+    pub curve_instances: u32,
     pub present_mode: &'static str,
     pub frame_latency: u32,
 }
@@ -129,6 +145,13 @@ pub struct Renderer {
     object_instances_buffer: wgpu::Buffer,
     object_instance_capacity: usize,
     object_types: HashMap<ObjectType, ObjectTypeGpu>,
+    curve_pipeline: wgpu::RenderPipeline,
+    curve_bind_layout: wgpu::BindGroupLayout,
+    curve_globals_bind_group: wgpu::BindGroup,
+    curve_voxels_buffer: wgpu::Buffer,
+    curve_voxel_capacity: usize,
+    curve_voxel_count: usize,
+    curve_revision: u64,
     palette_buffer: wgpu::Buffer,
     globals_buffer: wgpu::Buffer,
     layer_origins_buffer: wgpu::Buffer,
@@ -378,6 +401,53 @@ impl Renderer {
                     },
                 ],
             });
+        // Curve pass: the per-frame data shared by every curve voxel. Materials
+        // come from the voxel record, so no per-type resources are needed.
+        let curve_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("curve bind layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
         // One shader module per render pass, plus the compute module for chunk
         // generation. WGSL has no `#include`, so each module is self-contained.
         let opaque_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -403,6 +473,10 @@ impl Renderer {
         let object_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("object shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/objects.wgsl").into()),
+        });
+        let curve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("curve shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/curves.wgsl").into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pipeline layout"),
@@ -555,6 +629,59 @@ impl Renderer {
             let resources = create_object_type_gpu(&device, &queue, &object_type_bind_layout, kind);
             object_types.insert(kind, resources);
         }
+
+        let curve_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("curve pipeline layout"),
+                bind_group_layouts: &[Some(&curve_bind_layout)],
+                immediate_size: 0,
+            });
+        let curve_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("curve pipeline"),
+            layout: Some(&curve_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &curve_shader,
+                entry_point: Some("vs_curves"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &curve_shader,
+                entry_point: Some("fs_curves"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None, // opaque curves only; translucent voxels are discarded
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            // Drawn after terrain and objects with the same tie-breaking as
+            // objects: a curve wins a same-layer tie but is still occluded by any
+            // nearer layer. It writes depth for the transparent pass.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let curve_voxels_buffer = create_curve_voxel_buffer(&device, INITIAL_CURVE_VOXEL_CAPACITY);
+        let curve_globals_bind_group = create_curve_globals_bind_group(
+            &device,
+            &curve_bind_layout,
+            &globals_buffer,
+            &palette_buffer,
+            &layer_origins_buffer,
+            &curve_voxels_buffer,
+        );
 
         let text_texture = create_text_texture(&device);
         let text_view = text_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -750,6 +877,13 @@ impl Renderer {
             object_instances_buffer,
             object_instance_capacity: INITIAL_OBJECT_CAPACITY,
             object_types,
+            curve_pipeline,
+            curve_bind_layout,
+            curve_globals_bind_group,
+            curve_voxels_buffer,
+            curve_voxel_capacity: INITIAL_CURVE_VOXEL_CAPACITY,
+            curve_voxel_count: 0,
+            curve_revision: u64::MAX,
             palette_buffer,
             globals_buffer,
             layer_origins_buffer,
@@ -769,6 +903,8 @@ impl Renderer {
                 transparent_draw_calls: 0,
                 opaque_instances: 0,
                 transparent_instances: 0,
+                curve_draw_calls: 0,
+                curve_instances: 0,
                 present_mode: present_mode_name,
                 frame_latency: 1,
             },
@@ -943,6 +1079,52 @@ impl Renderer {
         }
     }
 
+    /// Grows the curve voxel buffer and rebuilds the bind group that references
+    /// it. Nothing else is re-sent.
+    fn ensure_curve_capacity(&mut self, needed: usize) {
+        if needed <= self.curve_voxel_capacity {
+            return;
+        }
+        let capacity = needed.next_power_of_two().max(INITIAL_CURVE_VOXEL_CAPACITY);
+        self.curve_voxels_buffer = create_curve_voxel_buffer(&self.device, capacity);
+        self.curve_voxel_capacity = capacity;
+        self.curve_globals_bind_group = create_curve_globals_bind_group(
+            &self.device,
+            &self.curve_bind_layout,
+            &self.globals_buffer,
+            &self.palette_buffer,
+            &self.layer_origins_buffer,
+            &self.curve_voxels_buffer,
+        );
+    }
+
+    /// Uploads the rasterised curve voxels. The CPU only re-rasterises curves
+    /// that changed, so an unchanged frame uploads nothing.
+    fn sync_curves(&mut self, curves: &mut CurveWorld) {
+        let revision = curves.revision();
+        if revision == self.curve_revision {
+            return;
+        }
+        self.curve_revision = revision;
+        let voxels = curves.voxels();
+        self.curve_voxel_count = voxels.len();
+        if voxels.is_empty() {
+            return;
+        }
+        self.ensure_curve_capacity(voxels.len());
+        let gpu: Vec<CurveVoxelGpu> = voxels
+            .iter()
+            .map(|voxel| CurveVoxelGpu {
+                x: voxel.x,
+                y: voxel.y,
+                layer: voxel.layer,
+                material: voxel.material.id() as u32,
+            })
+            .collect();
+        self.queue
+            .write_buffer(&self.curve_voxels_buffer, 0, bytemuck::cast_slice(&gpu));
+    }
+
     /// Renders one frame. Recoverable surface problems are handled internally.
     pub fn render(
         &mut self,
@@ -951,6 +1133,7 @@ impl Renderer {
         snap: bool,
         fps: u32,
         objects: &ObjectWorld,
+        curves: &mut CurveWorld,
     ) {
         let render_start = Instant::now();
         let sync_start = Instant::now();
@@ -997,6 +1180,7 @@ impl Renderer {
             self.last_text_fps = Some(fps);
         }
         self.sync_objects(objects);
+        self.sync_curves(curves);
         let upload_us = upload_start.elapsed().as_micros();
 
         let surface_start = Instant::now();
@@ -1021,6 +1205,8 @@ impl Renderer {
         self.profile.transparent_draw_calls = 0;
         self.profile.opaque_instances = 0;
         self.profile.transparent_instances = 0;
+        self.profile.curve_draw_calls = 0;
+        self.profile.curve_instances = 0;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1110,6 +1296,38 @@ impl Renderer {
                 let instances = (count as u32) * kind.layer_count();
                 pass.draw(0..6, 0..instances);
             }
+        }
+        if self.curve_voxel_count > 0 {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("opaque curves"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.scene_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.curve_pipeline);
+            pass.set_bind_group(0, &self.curve_globals_bind_group, &[]);
+            // One quad per rasterised curve voxel; the voxel record carries its
+            // own material, so a single draw covers every curve.
+            pass.draw(0..6, 0..self.curve_voxel_count as u32);
+            self.profile.curve_draw_calls = 1;
+            self.profile.curve_instances = self.curve_voxel_count as u32;
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1268,6 +1486,47 @@ fn create_object_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu
         size: (capacity * std::mem::size_of::<ObjectInstanceGpu>()) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
+    })
+}
+
+fn create_curve_voxel_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("curve voxels"),
+        size: (capacity * std::mem::size_of::<CurveVoxelGpu>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_curve_globals_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    globals: &wgpu::Buffer,
+    palette: &wgpu::Buffer,
+    layer_origins: &wgpu::Buffer,
+    voxels: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("curve globals bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: palette.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: layer_origins.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: voxels.as_entire_binding(),
+            },
+        ],
     })
 }
 

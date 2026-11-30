@@ -1,7 +1,9 @@
 //! Pure (GPU-independent) parts of the voxel renderer: camera, projection
-//! reference implementation, the demo world definition and placed objects.
+//! reference implementation, the demo world definition, placed objects and
+//! curves.
 
 pub mod camera;
+pub mod curves;
 pub mod object_defs;
 pub mod objects;
 pub mod projection;

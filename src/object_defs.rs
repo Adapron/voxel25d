@@ -41,8 +41,8 @@ pub const DEFINITIONS: &[ObjectDefinition] = &[
     },
     ObjectDefinition {
         name: "cube",
-        
-build: || {
+
+        build: || {
             let side = SPHERE_DIAMETER;
             let voxels = vec![Material::Orb.id() as u32; (side * side * side) as usize];
             let bounds = vec![[0, 0, side, side]; side as usize];
@@ -90,7 +90,7 @@ build: || {
                 bounds,
             }
         },
-    }
+    },
 ];
 
 /// The name -> generated-template map, built once on first use.

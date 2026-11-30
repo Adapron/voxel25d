@@ -35,12 +35,13 @@ The profile line reports:
 - CPU-side timing for chunk sync, uploads, surface acquisition, command encoding,
   queue submission and presentation;
 - loaded and viewport-visible chunk counts;
-- opaque and transparent draw-call counts and instance counts.
+- opaque and transparent draw-call counts and instance counts, plus the single
+  curve draw call and its voxel count.
 
 Example:
 
 ```text
-PROFILE 1920x1004 | 47.0 fps | mode=Mailbox latency=1 | render=24207us sync=45us upload=248us surface=18925us encode=618us submit=4027us present=339us | chunks=49 loaded/28 visible | draws=28 opaque/28 transparent | instances=1708 opaque/1708 transparent
+PROFILE 1920x1004 | 47.0 fps | mode=Mailbox latency=1 | render=24207us sync=45us upload=248us surface=18925us encode=618us submit=4027us present=339us | chunks=49 loaded/28 visible | draws=28 opaque/28 transparent/1 curve | instances=1708 opaque/1708 transparent/2300 curve voxels
 ```
 
 On Wayland or other desktop environments, the requested outer window height can
@@ -57,6 +58,7 @@ Needs a recent stable Rust (developed on 1.100) and a Vulkan / Metal / DX12 GPU.
 | `W A S D`/arrows  | Move camera (constant on-screen speed at any zoom)  |
 | Mouse wheel       | Zoom (limits 0.4x to 4x)                            |
 | `E` / `Q`         | Raise / lower the demo sphere by one layer          |
+| `Z` / `X`         | Raise / lower a demo curve control point (runtime mutation) |
 | `P`               | Toggle pixel snapping (on by default), for comparing shimmer |
 | `Esc`             | Quit                                                |
 
@@ -137,11 +139,48 @@ demo (`object_defs::SPHERE`, radius 5, `Orb` material) is one such type; `E`/`Q`
 move its base layer up/down, letting the depth buffer occlude it against the
 terrain as it is lowered into the ground.
 
+## Curves
+
+A curve is a sequence of control points, each carrying a material and a width:
+`CurvePoint { position, material, width }` in `src/curves.rs`. Positions and
+widths are mutable at runtime (`CurveWorld::set_position` / `translate_point` /
+`set_width`), so a curve can be reshaped without rebuilding any GPU resource by
+hand.
+
+`Curve::rasterize` evaluates the points as a **clamped uniform cubic B-spline**:
+the first and last control points are repeated so the curve starts and ends
+exactly on them, and interior points attract (shape) the smooth curve. The
+result is snapped onto the existing voxel lattice:
+
+- the spline is sampled densely and walked across whole layers, so a steep
+  segment still fills every layer it crosses,
+- every sample snaps to the nearest whole voxel (`round`), and the voxel takes
+  the material of the **control point nearest to that snapped voxel**,
+- each sample carries a **width** that is linearly interpolated between the two
+  control points bracketing it along the curve; the snapped sample is stamped as
+  a voxel disc of that radius (`width < 1` covers just the snapped voxel, so
+  default widths give a one-voxel line),
+- duplicates are removed and the result is sorted for determinism.
+
+Only opaque materials are emitted (`Air` and translucent materials such as
+`Water` are dropped), so curves never need the transparent pass.
+
+`CurveWorld` caches the rasterised voxels and only rebuilds them when a control
+point changes; a revision counter lets the renderer skip re-uploading an
+unchanged frame. The renderer uploads one 16-byte record per curve voxel
+(`x, y, layer, material`) and draws **one instanced call** for all curves. Every
+voxel is drawn as a quad covering exactly that voxel's footprint on its layer, so
+it shares the per-layer origin, scale and pixel snapping of the terrain and
+object passes. `src/shaders/curves.wgsl` `discard`s translucent and Air
+materials, matching the "curves are opaque only" rule. The demo helix varies
+both material and width along the curve and `Z`/`X` move its middle point
+up/down, showing the re-rasterisation.
+
 ## Projection
 
 Defined in `src/projection.rs` (CPU reference, unit-tested) and mirrored
-line for line in `src/shaders/opaque.wgsl`, `src/shaders/transparent.wgsl` and
-`src/shaders/objects.wgsl`:
+line for line in `src/shaders/opaque.wgsl`, `src/shaders/transparent.wgsl`,
+`src/shaders/objects.wgsl` and `src/shaders/curves.wgsl`:
 
 ```
 d        = camera_height - layer_z               (valid only if d > near)
@@ -168,7 +207,10 @@ Rendering shares one depth buffer (`Depth32Float`):
 2. **Object pass** draws opaque objects with `LessEqual` and a tiny shader depth
    bias, so an object wins a same-layer tie against terrain but is still
    occluded by any nearer layer. Objects write depth for the transparent pass.
-3. **Transparent pass** draws translucent materials (`0 < alpha < 1`) back to
+3. **Curve pass** draws opaque curve voxels the same way as objects: `LessEqual`
+   and a tiny shader depth bias, writing depth so water composites over them.
+   Translucent and Air curve voxels are `discard`ed.
+4. **Transparent pass** draws translucent materials (`0 < alpha < 1`) back to
    front (lowest layer first), which is the correct order for alpha "over"
    compositing. It tests against the stored opaque depth (`Less`) but never
    writes depth, so a translucent voxel is only blended where it is in front of
@@ -212,3 +254,6 @@ other or with the screen. Strategy:
 - Objects are opaque only: `objects.wgsl` discards translucent materials, and
   object layers cannot be edited at runtime. Object hit-testing and collision
   are out of scope.
+- Curves are opaque only and one voxel thick: translucent control-point regions
+  are dropped by `Curve::rasterize`, and there is no radius/tube thickness or
+  per-curve hit-testing.

@@ -19,10 +19,11 @@ use winit::window::{Window, WindowId};
 
 use gpu::Renderer;
 use voxel25d::camera::Camera;
+use voxel25d::curves::{Curve, CurvePoint, CurveWorld};
 use voxel25d::object_defs;
 use voxel25d::objects::{Object, ObjectType, ObjectWorld};
 use voxel25d::projection::Projection;
-use voxel25d::world;
+use voxel25d::world::{self, Material};
 
 /// Camera speed in voxels per second at zoom 1.
 const MOVE_SPEED: f32 = 30.0;
@@ -35,6 +36,55 @@ const PIXELS_PER_NOTCH: f32 = 40.0;
 /// Base layer of the demo sphere. Above `MAX_TERRAIN_HEIGHT`, so it starts
 /// floating and `Q` can lower it into the terrain to show depth occlusion.
 const DEMO_SPHERE_BASE_LAYER: u32 = 64;
+
+/// Builds the demo curves and returns the world plus the index of the curve whose
+/// middle control point `Z`/`X` move at runtime.
+fn demo_curves(centre: Vec2) -> (CurveWorld, usize) {
+    // A rising helix whose control points alternate materials and widths, so
+    // each voxel takes the nearest control point's material and the width lerps
+    // along the curve.
+    let materials = [Material::Orb, Material::Stone, Material::Grass];
+    let mut helix = Vec::with_capacity(14);
+    for i in 0..14 {
+        let t = i as f32 / 13.0;
+        let angle = t * std::f32::consts::TAU * 2.0;
+        let radius = 11.0 + 3.0 * (t * std::f32::consts::TAU).sin();
+        let width = 0.5 + 3.0 * (0.5 + 0.5 * (t * std::f32::consts::TAU).sin());
+        helix.push(
+            CurvePoint::new(
+                Vec3::new(
+                    centre.x + radius * angle.cos(),
+                    centre.y + radius * angle.sin(),
+                    46.0 + t * 46.0,
+                ),
+                materials[i % materials.len()],
+            )
+            .with_width(width),
+        );
+    }
+
+    // A sweeping arc off to one side that tapers from thin to thick.
+    let arc = (0..7)
+        .map(|i| {
+            let t = i as f32 / 6.0;
+            let angle = std::f32::consts::PI * (0.15 + 0.7 * t);
+            CurvePoint::new(
+                Vec3::new(
+                    centre.x + 16.0 + 14.0 * angle.cos(),
+                    centre.y + 16.0 + 14.0 * angle.sin(),
+                    34.0 + 8.0 * (t * std::f32::consts::TAU).sin(),
+                ),
+                Material::Grass,
+            )
+            .with_width(0.5 + 3.5 * t)
+        })
+        .collect();
+
+    let mut curves = CurveWorld::new();
+    let demo = curves.add(Curve::new(helix));
+    curves.add(Curve::new(arc));
+    (curves, demo)
+}
 
 struct FrameProfiler {
     seconds: f32,
@@ -68,6 +118,9 @@ struct App {
     projection: Projection,
     objects: ObjectWorld,
     demo_object: usize,
+    curves: CurveWorld,
+    demo_curve: usize,
+    demo_curve_point: usize,
     snap: bool,
     keys: HashSet<KeyCode>,
     last_frame: Instant,
@@ -99,6 +152,12 @@ impl App {
             ObjectType::from_name("cylinder").expect("cylinder must be registered"),
             Vec3::new(20.0, 0.0, 64.0),
         ));
+        let (curves, demo_curve) = demo_curves(centre);
+        let demo_curve_point = curves
+            .curves()
+            .get(demo_curve)
+            .map(|curve| curve.len() / 2)
+            .unwrap_or(0);
         Self {
             window: None,
             renderer: None,
@@ -106,6 +165,9 @@ impl App {
             projection: Projection::default(),
             objects,
             demo_object,
+            curves,
+            demo_curve,
+            demo_curve_point,
             snap: true,
             keys: HashSet::new(),
             last_frame: Instant::now(),
@@ -200,6 +262,16 @@ impl ApplicationHandler for App {
                                 let delta = if code == KeyCode::KeyE { 1 } else { -1 };
                                 self.objects.nudge_layer(self.demo_object, delta);
                             }
+                            // Mutate a demo curve control point at runtime; the
+                            // renderer re-rasterises it on the next frame.
+                            if code == KeyCode::KeyZ || code == KeyCode::KeyX {
+                                let delta = if code == KeyCode::KeyZ { 1.0 } else { -1.0 };
+                                self.curves.translate_point(
+                                    self.demo_curve,
+                                    self.demo_curve_point,
+                                    Vec3::new(0.0, 0.0, delta * 2.0),
+                                );
+                            }
                             self.keys.insert(code);
                         }
                         ElementState::Released => {
@@ -229,6 +301,7 @@ impl ApplicationHandler for App {
                         self.snap,
                         self.fps.round() as u32,
                         &self.objects,
+                        &mut self.curves,
                     );
                     if let Some(profiler) = &mut self.profiler
                         && let Some(average_fps) = profiler.sample(dt)
@@ -236,7 +309,7 @@ impl ApplicationHandler for App {
                         let viewport = r.viewport();
                         let (loaded, visible, profile) = r.profile_stats();
                         println!(
-                            "PROFILE {}x{} | {:.1} fps | mode={} latency={} | render={}us sync={}us upload={}us surface={}us encode={}us submit={}us present={}us | chunks={} loaded/{} visible | draws={} opaque/{} transparent | instances={} opaque/{} transparent",
+                            "PROFILE {}x{} | {:.1} fps | mode={} latency={} | render={}us sync={}us upload={}us surface={}us encode={}us submit={}us present={}us | chunks={} loaded/{} visible | draws={} opaque/{} transparent/{} curve | instances={} opaque/{} transparent/{} curve voxels",
                             viewport.x as u32,
                             viewport.y as u32,
                             average_fps,
@@ -253,8 +326,10 @@ impl ApplicationHandler for App {
                             visible,
                             profile.opaque_draw_calls,
                             profile.transparent_draw_calls,
+                            profile.curve_draw_calls,
                             profile.opaque_instances,
                             profile.transparent_instances,
+                            profile.curve_instances,
                         );
                         event_loop.exit();
                     }

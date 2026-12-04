@@ -75,9 +75,11 @@ Needs a recent stable Rust (developed on 1.100) and a Vulkan / Metal / DX12 GPU.
 The GPU implementation is split into focused modules under `src/gpu/`:
 
 - `src/gpu.rs` owns the `Renderer`, window/surface state, resize handling, frame
-  synchronization, uploads, profiling, and the incremental budgeted shadow
-  rebuild (`ShadowQueue`/`ShadowStage`). It coordinates the other modules; it
-  does not contain individual render-pass definitions.
+  synchronization, uploads, and profiling. It coordinates the other modules; it
+  does not contain individual render-pass definitions or shadow-pacing policy.
+- `src/gpu/shadows.rs` owns the incremental shadow rebuild: target tracking,
+  `ShadowQueue`/`ShadowStage`, the per-frame column budget, and batch
+  submission. `gpu.rs` only computes the desired target and schedules it.
 - `src/gpu/passes.rs` records terrain, object, curve, transparent, scene-blit,
   and text render passes. This is the place to add or change a frame pass.
 - `src/gpu/resources.rs` creates and rebuilds GPU buffers, textures, bind groups,
@@ -90,7 +92,8 @@ The GPU implementation is split into focused modules under `src/gpu/`:
   and `src/shaders/shadows_objects.wgsl` scatters object voxels into it.
 
 Keep window initialization and public renderer lifecycle logic separate from
-render-pass encoding, and keep shared GPU layout definitions in `types.rs`.
+render-pass encoding, keep shared GPU layout definitions in `types.rs`, and keep
+shadow pacing/queue logic in `shadows.rs` rather than growing `gpu.rs`.
 
 ## Controls
 
@@ -352,7 +355,7 @@ writes the inactive set and swaps `active_shadow_set` only after every stage has
 been submitted. Until then the previous complete result stays visible, so a
 partially written mask is never sampled and there is no flicker.
 
-A rebuild is a small stage machine (`ShadowStage` in `src/gpu.rs`):
+A rebuild is a small stage machine (`ShadowStage` in `src/gpu/shadows.rs`):
 
 - full rebuild: `Clear` -> `BuildCaster` -> `Scatter` -> `Rays`;
 - sun-only rebuild (same grid and scene revision): `CopyCaster` ->

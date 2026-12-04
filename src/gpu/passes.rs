@@ -297,9 +297,11 @@ pub struct ShadowPassContext<'a> {
     pub object_types: &'a HashMap<ObjectType, VolumeGpu>,
     /// Group 1 of the object scatter entry point.
     pub instances_bind_group: &'a wgpu::BindGroup,
-    /// Grid extent in columns, for the terrain build dispatch.
-    pub size: [u32; 2],
 }
+
+/// Invocations per workgroup in every shadow compute entry point. Mirrors
+/// `@workgroup_size(64)` in `shadows.wgsl`.
+const SHADOW_WORKGROUP_SIZE: u32 = 64;
 
 /// Clears the caster and shadow bitmask sections. Runs before any scattering so
 /// a scatter cannot race the clear.
@@ -309,7 +311,7 @@ pub fn shadow_clear(
     ctx: &ShadowPassContext,
 ) {
     let words = ctx.words_per_section * 2;
-    let groups = words.div_ceil(64);
+    let groups = words.div_ceil(SHADOW_WORKGROUP_SIZE);
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some("shadow clear"),
         timestamp_writes: None,
@@ -333,29 +335,49 @@ pub fn shadow_clear_result(
     });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, bind_group, &[]);
-    pass.dispatch_workgroups(words_per_section.div_ceil(64), 1, 1);
+    pass.dispatch_workgroups(words_per_section.div_ceil(SHADOW_WORKGROUP_SIZE), 1, 1);
 }
 
-/// Fills the caster section with analytic terrain and scatters opaque curve and
-/// object voxels. All three are independent atomic-OR writes, so they share one
-/// pass; the following ray pass sees the complete scene.
-pub fn shadow_build_scene(
+/// Builds the analytic terrain caster bits for `[start, start + count)` linear
+/// columns. The range is uploaded once per batch through `ShadowBatch`, so the
+/// dispatch only covers the columns this frame can afford.
+pub fn shadow_build_terrain_batch(
     encoder: &mut wgpu::CommandEncoder,
-    terrain_pipeline: &wgpu::ComputePipeline,
+    pipeline: &wgpu::ComputePipeline,
+    ctx: &ShadowPassContext,
+    count: u32,
+) {
+    if count == 0 {
+        return;
+    }
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("shadow terrain batch"),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, ctx.bind_group, &[]);
+    pass.dispatch_workgroups(count.div_ceil(SHADOW_WORKGROUP_SIZE), 1, 1);
+}
+
+/// Scatters opaque curve and object voxels into the caster section. These are
+/// independent atomic-OR writes, so they share one pass; the following ray pass
+/// sees the complete scene. This is a single small pass per rebuild rather than
+/// a batched one because its cost is proportional to placed voxels, not to the
+/// grid area the per-frame budget controls.
+pub fn shadow_scatter_scene(
+    encoder: &mut wgpu::CommandEncoder,
     curve_pipeline: &wgpu::ComputePipeline,
     object_pipeline: &wgpu::ComputePipeline,
     ctx: &ShadowPassContext,
 ) {
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("shadow build scene"),
+        label: Some("shadow scatter scene"),
         timestamp_writes: None,
     });
     pass.set_bind_group(0, ctx.bind_group, &[]);
-    pass.set_pipeline(terrain_pipeline);
-    pass.dispatch_workgroups(ctx.size[0].div_ceil(8), ctx.size[1].div_ceil(8), 1);
     if ctx.curve_voxel_count > 0 {
         pass.set_pipeline(curve_pipeline);
-        let groups = (ctx.curve_voxel_count as u32).div_ceil(64);
+        let groups = (ctx.curve_voxel_count as u32).div_ceil(SHADOW_WORKGROUP_SIZE);
         pass.dispatch_workgroups(groups, 1, 1);
     }
     pass.set_pipeline(object_pipeline);
@@ -369,24 +391,29 @@ pub fn shadow_build_scene(
         }
         let columns = volume.info.size[0] * volume.info.size[1];
         let voxels = columns * volume.info.layer_count;
-        let groups = voxels.div_ceil(64);
+        let groups = voxels.div_ceil(SHADOW_WORKGROUP_SIZE);
         pass.set_bind_group(2, bind_group, &[]);
         pass.dispatch_workgroups(groups, volume.instances, 1);
     }
 }
 
-/// Casts one sun ray per grid column after the caster section is complete.
-pub fn shadow_rays(
+/// Casts one sun ray per grid column in `[start, start + count)` after the
+/// caster section is complete. A batch is independent because each invocation
+/// writes only its own column's result bits.
+pub fn shadow_rays_batch(
     encoder: &mut wgpu::CommandEncoder,
     pipeline: &wgpu::ComputePipeline,
     bind_group: &wgpu::BindGroup,
-    size: [u32; 2],
+    count: u32,
 ) {
+    if count == 0 {
+        return;
+    }
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("shadow rays"),
+        label: Some("shadow rays batch"),
         timestamp_writes: None,
     });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, bind_group, &[]);
-    pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+    pass.dispatch_workgroups(count.div_ceil(SHADOW_WORKGROUP_SIZE), 1, 1);
 }

@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use glam::{Vec2, Vec3};
 use winit::window::Window;
@@ -20,10 +20,14 @@ use voxel25d::world::{self, CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT, WORLD_LAYE
 
 mod passes;
 mod resources;
+mod shadows;
 mod text;
 mod types;
 
 use types::*;
+
+pub use shadows::DEFAULT_SHADOW_COLUMNS_PER_FRAME;
+use shadows::ShadowJob;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RenderProfile {
@@ -40,6 +44,23 @@ pub struct RenderProfile {
     pub transparent_instances: u32,
     pub curve_draw_calls: usize,
     pub curve_instances: u32,
+    /// CPU time spent recording and submitting this frame's shadow batch.
+    pub shadow_batch_us: u128,
+    /// GPU duration of this frame's shadow batch. Only measured with
+    /// `--shadow-sync`, which drains the queue before and after the batch.
+    pub shadow_gpu_us: u128,
+    /// Cumulative GPU time of measured shadow batches.
+    pub shadow_gpu_total_us: u128,
+    /// Batches submitted since startup.
+    pub shadow_batches: u64,
+    /// Columns covered by this frame's shadow batch (`0` when no work was due).
+    pub shadow_columns: u32,
+    /// Columns still queued in the current shadow stage after this frame.
+    pub shadow_remaining_columns: u32,
+    /// Stage the incremental shadow rebuild is in, or `idle`/`done`.
+    pub shadow_stage: &'static str,
+    /// Completed shadow rebuilds since startup.
+    pub shadow_completed_jobs: u64,
     pub present_mode: &'static str,
     pub frame_latency: u32,
 }
@@ -51,29 +72,6 @@ fn unit_or_up(direction: Vec3) -> [f32; 3] {
         return direction.normalize().to_array();
     }
     [0.0, 0.0, 1.0]
-}
-
-/// Accumulates the world-space AABB of everything the shadow grid must cover.
-#[derive(Default)]
-struct SceneBounds {
-    min: [i32; 2],
-    max: [i32; 2],
-    any: bool,
-}
-
-impl SceneBounds {
-    fn include(&mut self, min_x: i32, min_y: i32, max_x: i32, max_y: i32) {
-        if !self.any {
-            self.min = [min_x, min_y];
-            self.max = [max_x, max_y];
-            self.any = true;
-            return;
-        }
-        self.min[0] = self.min[0].min(min_x);
-        self.min[1] = self.min[1].min(min_y);
-        self.max[0] = self.max[0].max(max_x);
-        self.max[1] = self.max[1].max(max_y);
-    }
 }
 
 /// Hull of the rasterised curve voxels, `[min_x, min_y, max_x + 1, max_y + 1]`.
@@ -89,26 +87,12 @@ fn curve_voxel_bounds(voxels: &[voxel25d::curves::CurveVoxel]) -> Option<[i32; 4
     Some(bounds)
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct ShadowTarget {
-    grid: Option<ShadowGrid>,
-    scene_revision: (u64, u64),
-    sun: [f32; 3],
-    params: ShadowParams,
-}
-
 struct ShadowResources {
     scene_buffer: wgpu::Buffer,
     params_buffer: wgpu::Buffer,
     voxel_globals_bind_group: wgpu::BindGroup,
     curve_globals_bind_group: wgpu::BindGroup,
     compute_bind_group: wgpu::BindGroup,
-}
-
-struct ShadowJob {
-    submission: wgpu::SubmissionIndex,
-    target: ShadowTarget,
-    set_index: usize,
 }
 
 pub struct Renderer {
@@ -151,8 +135,15 @@ pub struct Renderer {
     shadow_sets: [ShadowResources; 2],
     active_shadow_set: usize,
     shadow_job: Option<ShadowJob>,
-    next_shadow_update_at: Instant,
-    pending_shadow_target: Option<ShadowTarget>,
+    shadow_batch_buffer: wgpu::Buffer,
+    /// Columns of shadow work allowed per frame. `0` means unlimited.
+    shadow_columns_per_frame: u32,
+    /// Synchronises around each shadow batch so `shadow_gpu_us` is meaningful.
+    /// Off by default; it is a profiling aid, not part of the normal path.
+    shadow_sync: bool,
+    shadow_completed_jobs: u64,
+    shadow_gpu_total_us: u128,
+    shadow_batches: u64,
     shadow_instances_bind_group: wgpu::BindGroup,
     shadow_grid: Option<ShadowGrid>,
     shadow_scene_revision: Option<(u64, u64)>,
@@ -180,7 +171,11 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub async fn new(window: Arc<Window>) -> Result<Self, String> {
+    pub async fn new(
+        window: Arc<Window>,
+        shadow_columns_per_frame: u32,
+        shadow_sync: bool,
+    ) -> Result<Self, String> {
         let size = window.inner_size();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance
@@ -577,6 +572,16 @@ impl Renderer {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
         // Group 1 of the object scatter entry point: the shared instance array.
@@ -866,6 +871,7 @@ impl Renderer {
         let shadow_set1_scene = resources::shadow_scene_buffer(&device);
         let shadow_set1_params =
             resources::shadow_params_buffer(&device, &queue, initial_shadow_params);
+        let shadow_batch_buffer = resources::shadow_batch_buffer(&device);
         let shadow_sets = [
             ShadowResources {
                 voxel_globals_bind_group: resources::voxel_globals_bind_group(
@@ -896,6 +902,7 @@ impl Renderer {
                     &shadow_set0_scene,
                     &shadow_set0_params,
                     &curve_voxels_buffer,
+                    &shadow_batch_buffer,
                 ),
                 scene_buffer: shadow_set0_scene,
                 params_buffer: shadow_set0_params,
@@ -929,6 +936,7 @@ impl Renderer {
                     &shadow_set1_scene,
                     &shadow_set1_params,
                     &curve_voxels_buffer,
+                    &shadow_batch_buffer,
                 ),
                 scene_buffer: shadow_set1_scene,
                 params_buffer: shadow_set1_params,
@@ -1145,8 +1153,12 @@ impl Renderer {
             shadow_sets,
             active_shadow_set: 0,
             shadow_job: None,
-            next_shadow_update_at: Instant::now(),
-            pending_shadow_target: None,
+            shadow_batch_buffer,
+            shadow_columns_per_frame,
+            shadow_sync,
+            shadow_completed_jobs: 0,
+            shadow_gpu_total_us: 0,
+            shadow_batches: 0,
             shadow_instances_bind_group,
             shadow_grid: None,
             shadow_scene_revision: None,
@@ -1175,6 +1187,14 @@ impl Renderer {
                 transparent_instances: 0,
                 curve_draw_calls: 0,
                 curve_instances: 0,
+                shadow_batch_us: 0,
+                shadow_gpu_us: 0,
+                shadow_gpu_total_us: 0,
+                shadow_batches: 0,
+                shadow_columns: 0,
+                shadow_remaining_columns: 0,
+                shadow_stage: "idle",
+                shadow_completed_jobs: 0,
                 present_mode: present_mode_name,
                 frame_latency: 1,
             },
@@ -1257,7 +1277,12 @@ impl Renderer {
 
     /// Loads the chunk square around the camera and frees chunks that left it.
     /// Freed chunks are simply dropped; the generator can regenerate them later.
-    fn sync_chunks(&mut self, camera: &Camera, projection: &Projection, encoder: &mut wgpu::CommandEncoder) {
+    fn sync_chunks(
+        &mut self,
+        camera: &Camera,
+        projection: &Projection,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
         let viewport = self.viewport();
         let scale = projection
             .layer_scale(MAX_TERRAIN_HEIGHT as f32, camera.zoom())
@@ -1280,10 +1305,7 @@ impl Renderer {
             .retain(|pos, _| pos.x >= x0 && pos.x <= x1 && pos.y >= y0 && pos.y <= y1);
 
         let missing = missing_chunk_positions(&self.chunks, centre, x0, x1, y0, y1);
-        for pos in missing
-            .into_iter()
-            .take(CHUNK_GENERATIONS_PER_FRAME)
-        {
+        for pos in missing.into_iter().take(CHUNK_GENERATIONS_PER_FRAME) {
             let chunk = resources::chunk_volume(&self.shared(), pos, encoder);
             self.chunks.insert(pos, chunk);
         }
@@ -1409,6 +1431,7 @@ impl Renderer {
                 &set.scene_buffer,
                 &set.params_buffer,
                 &self.curve_voxels_buffer,
+                &self.shadow_batch_buffer,
             );
         }
     }
@@ -1441,167 +1464,6 @@ impl Renderer {
             .collect();
         self.queue
             .write_buffer(&self.curve_voxels_buffer, 0, bytemuck::cast_slice(&gpu));
-    }
-
-    /// World-aligned grid covering every loaded terrain chunk, placed object and
-    /// rasterised curve voxel. Terrain casters are analytic, but the grid still
-    /// has to contain every rendered column so the shadow result can be looked
-    /// up from the fragment shaders.
-    fn shadow_grid_geometry(&self, objects: &ObjectWorld) -> Option<ShadowGrid> {
-        let mut required_chunks = SceneBounds::default();
-        let mut preferred_scene = SceneBounds::default();
-        let chunk = CHUNK_SIZE as i32;
-        for pos in &self.chunk_order {
-            let offset = pos.world_offset();
-            required_chunks.include(offset[0], offset[1], offset[0] + chunk, offset[1] + chunk);
-            preferred_scene.include(offset[0], offset[1], offset[0] + chunk, offset[1] + chunk);
-        }
-        for object in objects.objects() {
-            let [width, height, _] = object.kind.dimensions();
-            let x = object.position.x.round() as i32;
-            let y = object.position.y.round() as i32;
-            preferred_scene.include(x, y, x + width as i32, y + height as i32);
-        }
-        if let Some([min_x, min_y, max_x, max_y]) = self.curve_bounds {
-            preferred_scene.include(min_x, min_y, max_x, max_y);
-        }
-        if !preferred_scene.any {
-            return None;
-        }
-        if required_chunks.any {
-            ShadowGrid::covering_required(
-                required_chunks.min,
-                required_chunks.max,
-                preferred_scene.min,
-                preferred_scene.max,
-            )
-        } else {
-            ShadowGrid::covering(preferred_scene.min, preferred_scene.max)
-        }
-    }
-
-    fn desired_shadow_target(&self, objects: &ObjectWorld, sun_direction: Vec3) -> ShadowTarget {
-        let grid = self.shadow_grid_geometry(objects);
-        let sun = unit_or_up(sun_direction);
-        let scene_revision = (objects.revision(), self.curve_revision);
-
-        let params = match grid {
-            Some(grid) => {
-                let origin = grid.origin();
-                let size = grid.size();
-                ShadowParams {
-                    origin,
-                    size,
-                    sun_direction: sun,
-                    _padding: 0.0,
-                }
-            }
-            None => ShadowParams {
-                origin: [0, 0],
-                size: [0, 0],
-                sun_direction: sun,
-                _padding: 0.0,
-            },
-        };
-
-        ShadowTarget {
-            grid,
-            scene_revision,
-            sun,
-            params,
-        }
-    }
-
-    /// Polls GPU progress and swaps in a completed shadow set atomically so the
-    /// renderer never samples a half-updated bitmask/parameter pair.
-    fn finalize_shadow_job_if_ready(&mut self) {
-        let Some(job) = &self.shadow_job else {
-            return;
-        };
-        let poll_result = self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(job.submission.clone()),
-            timeout: Some(Duration::ZERO),
-        });
-        let ready = matches!(poll_result, Ok(status) if status.wait_finished());
-        if !ready {
-            return;
-        }
-        let job = self.shadow_job.take().expect("job exists");
-        self.active_shadow_set = job.set_index;
-        self.shadow_params = job.target.params;
-        self.shadow_sun = job.target.sun;
-        self.shadow_scene_revision = Some(job.target.scene_revision);
-        self.shadow_grid = job.target.grid;
-    }
-
-    /// Schedules one throttled shadow rebuild into the inactive set. Rendering
-    /// continues from the currently active set until this submission completes.
-    fn schedule_shadow_update(
-        &mut self,
-        objects: &ObjectWorld,
-        target: ShadowTarget,
-        now: Instant,
-    ) {
-        if self.shadow_job.is_some() || now < self.next_shadow_update_at {
-            self.pending_shadow_target = Some(target);
-            return;
-        }
-
-        let Some(grid) = target.grid else {
-            self.pending_shadow_target = None;
-            self.shadow_grid = None;
-            self.shadow_scene_revision = Some(target.scene_revision);
-            self.shadow_sun = target.sun;
-            self.shadow_params = target.params;
-            let set = &self.shadow_sets[self.active_shadow_set];
-            self.queue
-                .write_buffer(&set.params_buffer, 0, bytemuck::bytes_of(&target.params));
-            return;
-        };
-
-        let set_index = 1usize.saturating_sub(self.active_shadow_set);
-        let set = &self.shadow_sets[set_index];
-        self.queue
-            .write_buffer(&set.params_buffer, 0, bytemuck::bytes_of(&target.params));
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("shadow update"),
-            });
-        {
-            let ctx = passes::ShadowPassContext {
-                bind_group: &set.compute_bind_group,
-                words_per_section: grid.words_per_section(),
-                curve_voxel_count: self.curve_voxel_count,
-                object_types: &self.object_types,
-                instances_bind_group: &self.shadow_instances_bind_group,
-                size: grid.size(),
-            };
-            passes::shadow_clear(&mut encoder, &self.shadow_clear_pipeline, &ctx);
-            passes::shadow_build_scene(
-                &mut encoder,
-                &self.shadow_build_terrain_pipeline,
-                &self.shadow_scatter_curves_pipeline,
-                &self.shadow_scatter_objects_pipeline,
-                &ctx,
-            );
-        }
-        passes::shadow_rays(
-            &mut encoder,
-            &self.shadow_rays_pipeline,
-            &set.compute_bind_group,
-            grid.size(),
-        );
-
-        let submission = self.queue.submit(Some(encoder.finish()));
-        self.shadow_job = Some(ShadowJob {
-            submission,
-            target,
-            set_index,
-        });
-        self.pending_shadow_target = None;
-        self.next_shadow_update_at = now + SHADOW_UPDATE_INTERVAL;
     }
 
     /// Renders one frame. Recoverable surface problems are handled internally.
@@ -1671,17 +1533,7 @@ impl Renderer {
         }
         self.sync_volumes(objects);
         self.sync_curves(curves);
-        self.finalize_shadow_job_if_ready();
         let desired_shadow = self.desired_shadow_target(objects, sun_direction);
-        let active_target = ShadowTarget {
-            grid: self.shadow_grid,
-            scene_revision: self.shadow_scene_revision.unwrap_or((u64::MAX, u64::MAX)),
-            sun: self.shadow_sun,
-            params: self.shadow_params,
-        };
-        if desired_shadow != active_target {
-            self.pending_shadow_target = Some(desired_shadow.clone());
-        }
         let upload_us = upload_start.elapsed().as_micros();
 
         let surface_start = Instant::now();
@@ -1708,7 +1560,7 @@ impl Renderer {
         self.profile.transparent_instances = 0;
         self.profile.curve_draw_calls = 0;
         self.profile.curve_instances = 0;
-        
+
         let curve_count = self.curve_voxel_count;
         let (visible_chunks, opaque_draw_calls, opaque_instances);
         let (transparent_draw_calls, transparent_instances);
@@ -1719,7 +1571,8 @@ impl Renderer {
                 chunks: &self.chunks,
                 chunk_order: &self.chunk_order,
                 object_types: &self.object_types,
-                globals_bind_group: &self.shadow_sets[self.active_shadow_set].voxel_globals_bind_group,
+                globals_bind_group: &self.shadow_sets[self.active_shadow_set]
+                    .voxel_globals_bind_group,
                 camera,
                 projection,
                 viewport: scene_viewport,
@@ -1770,13 +1623,16 @@ impl Renderer {
         self.queue.submit(Some(encoder.finish()));
         let submit_us = submit_start.elapsed().as_micros();
 
-        if let Some(target) = self.pending_shadow_target.clone() {
-            self.schedule_shadow_update(objects, target, render_start);
-        }
-
         let present_start = Instant::now();
         self.queue.present(frame);
         let present_us = present_start.elapsed().as_micros();
+
+        // Shadow work is queued after present so it can never delay this
+        // frame's swap. Submissions are ordered, so a set swapped in here is
+        // safe for the next frame's render without polling or waiting.
+        let shadow_start = Instant::now();
+        self.schedule_shadow_update(desired_shadow);
+        let shadow_batch_us = shadow_start.elapsed().as_micros();
 
         self.profile.render_us = render_start.elapsed().as_micros();
         self.profile.sync_us = sync_us;
@@ -1785,12 +1641,15 @@ impl Renderer {
         self.profile.encoding_us = encoding_us;
         self.profile.submit_us = submit_us;
         self.profile.present_us = present_us;
+        self.profile.shadow_batch_us = shadow_batch_us;
+        self.profile.shadow_completed_jobs = self.shadow_completed_jobs;
+        self.profile.shadow_gpu_total_us = self.shadow_gpu_total_us;
+        self.profile.shadow_batches = self.shadow_batches;
         self.profile.present_mode = self.present_mode_name;
     }
 }
 
 const CHUNK_GENERATIONS_PER_FRAME: usize = 1;
-const SHADOW_UPDATE_INTERVAL: Duration = Duration::from_millis(80);
 
 fn missing_chunk_positions(
     chunks: &HashMap<ChunkPos, VolumeGpu>,

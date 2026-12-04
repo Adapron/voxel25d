@@ -17,7 +17,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use gpu::Renderer;
+use gpu::{DEFAULT_SHADOW_COLUMNS_PER_FRAME, Renderer};
 use voxel25d::camera::Camera;
 use voxel25d::curves::{Curve, CurvePoint, CurveWorld};
 use voxel25d::object_defs;
@@ -130,10 +130,24 @@ struct App {
     fps: f32,
     profiler: Option<FrameProfiler>,
     window_size: (u32, u32),
+    /// Columns of incremental shadow work allowed per frame (`0` = unlimited).
+    shadow_budget: u32,
+    /// Continuously rotates the sun, keeping shadow rebuilds in flight. Used to
+    /// profile the incremental update path under a steady workload.
+    spin_sun: bool,
+    /// Drain the queue around each shadow batch to measure its GPU duration.
+    shadow_sync: bool,
 }
 
 impl App {
-    fn new(profile_seconds: Option<f32>, window_size: (u32, u32), show_normals: bool) -> Self {
+    fn new(
+        profile_seconds: Option<f32>,
+        window_size: (u32, u32),
+        show_normals: bool,
+        shadow_budget: u32,
+        spin_sun: bool,
+        shadow_sync: bool,
+    ) -> Self {
         // The world is infinite, so start at the centre of chunk (0, 0).
         let centre = Vec2::new(world::CHUNK_SIZE as f32, world::CHUNK_SIZE as f32) * 0.5;
         let sphere = ObjectType::from_name(object_defs::SPHERE).expect("sphere must be registered");
@@ -179,6 +193,9 @@ impl App {
             fps: 60.0,
             profiler: profile_seconds.map(FrameProfiler::new),
             window_size,
+            shadow_budget,
+            spin_sun,
+            shadow_sync,
         }
     }
 
@@ -187,6 +204,9 @@ impl App {
     }
 
     fn update(&mut self, dt: f32) {
+        if self.spin_sun {
+            self.sun.rotate(dt);
+        }
         let mut dir = Vec2::ZERO;
         if self.held(&[KeyCode::KeyW, KeyCode::ArrowUp]) {
             dir.y -= 1.0; // world +y is screen down
@@ -227,7 +247,11 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        match pollster::block_on(Renderer::new(window.clone())) {
+        match pollster::block_on(Renderer::new(
+            window.clone(),
+            self.shadow_budget,
+            self.shadow_sync,
+        )) {
             Ok(r) => self.renderer = Some(r),
             Err(e) => {
                 eprintln!("failed to initialise GPU: {e}");
@@ -332,7 +356,7 @@ impl ApplicationHandler for App {
                         let viewport = r.viewport();
                         let (loaded, visible, profile) = r.profile_stats();
                         println!(
-                            "PROFILE {}x{} | {:.1} fps | mode={} latency={} | render={}us sync={}us upload={}us surface={}us encode={}us submit={}us present={}us | chunks={} loaded/{} visible | draws={} opaque/{} transparent/{} curve | instances={} opaque/{} transparent/{} curve voxels",
+                            "PROFILE {}x{} | {:.1} fps | mode={} latency={} | render={}us sync={}us upload={}us surface={}us encode={}us submit={}us present={}us | chunks={} loaded/{} visible | draws={} opaque/{} transparent/{} curve | instances={} opaque/{} transparent/{} curve voxels | shadow cpu={}us gpu={}us gpu_total={}us batches={} cols={} left={} stage={} jobs={}",
                             viewport.x as u32,
                             viewport.y as u32,
                             average_fps,
@@ -353,6 +377,14 @@ impl ApplicationHandler for App {
                             profile.opaque_instances,
                             profile.transparent_instances,
                             profile.curve_instances,
+                            profile.shadow_batch_us,
+                            profile.shadow_gpu_us,
+                            profile.shadow_gpu_total_us,
+                            profile.shadow_batches,
+                            profile.shadow_columns,
+                            profile.shadow_remaining_columns,
+                            profile.shadow_stage,
+                            profile.shadow_completed_jobs,
                         );
                         event_loop.exit();
                     }
@@ -374,6 +406,9 @@ fn main() {
     let mut width = 1280u32;
     let mut height = 720u32;
     let mut show_normals = false;
+    let mut shadow_budget = DEFAULT_SHADOW_COLUMNS_PER_FRAME;
+    let mut spin_sun = false;
+    let mut shadow_sync = false;
     let args = std::env::args().skip(1);
     for arg in args {
         if let Some(value) = arg.strip_prefix("--profile=") {
@@ -402,6 +437,18 @@ fn main() {
                     std::process::exit(2);
                 }
             }
+        } else if arg == "--spin-sun" {
+            spin_sun = true;
+        } else if arg == "--shadow-sync" {
+            shadow_sync = true;
+        } else if let Some(value) = arg.strip_prefix("--shadow-budget=") {
+            match value.parse::<u32>() {
+                Ok(value) => shadow_budget = value,
+                _ => {
+                    eprintln!("invalid --shadow-budget: {value}");
+                    std::process::exit(2);
+                }
+            }
         } else {
             eprintln!("unknown argument: {arg}");
             std::process::exit(2);
@@ -416,7 +463,14 @@ fn main() {
         }
     };
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App::new(profile_seconds, (width, height), show_normals);
+    let mut app = App::new(
+        profile_seconds,
+        (width, height),
+        show_normals,
+        shadow_budget,
+        spin_sun,
+        shadow_sync,
+    );
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("event loop error: {e}");
         std::process::exit(1);

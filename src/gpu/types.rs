@@ -50,6 +50,19 @@ pub struct ShadowParams {
     pub _padding: f32,
 }
 
+/// Selects the contiguous range of linear column indices one batched shadow
+/// dispatch owns. Mirrors `ShadowBatch` in `shadows.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct ShadowBatch {
+    /// First linear column index in this batch.
+    pub start: u32,
+    /// Number of columns in this batch.
+    pub count: u32,
+    /// Keeps the struct at the 16-byte uniform alignment WGSL expects.
+    pub _padding: [u32; 2],
+}
+
 /// One drawn instance of a voxel volume: a terrain chunk (a single instance
 /// snapped to its world offset) or a placed object (`origin` + `base_layer`).
 #[repr(C)]
@@ -145,5 +158,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<ShadowParams>(), 32);
         assert_eq!(std::mem::offset_of!(ShadowParams, size), 8);
         assert_eq!(std::mem::offset_of!(ShadowParams, sun_direction), 16);
+
+        // Uniform buffers need 16-byte alignment; the WGSL struct matches.
+        assert_eq!(std::mem::size_of::<ShadowBatch>(), 16);
+        assert_eq!(std::mem::offset_of!(ShadowBatch, count), 4);
     }
 }

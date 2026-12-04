@@ -12,6 +12,11 @@
 // shaders then sample the bit for their own world voxel, so every pixel covering
 // that voxel reuses the same answer.
 //
+// Both per-column entry points process one contiguous batch of linear column
+// indices per dispatch. `shadow_batch` selects `[start, start + count)`, so the
+// CPU can spread a rebuild over several frames without changing the visual
+// result. They use a 1D workgroup so a partial final batch has no padding.
+//
 // The same functions generate terrain in terrain.wgsl; WGSL has no `#include`,
 // so `height`/`material_at` and their constants are duplicated here. The caster
 // bitmask makes DDA steps a single bit read inside the grid, with an analytic
@@ -43,6 +48,15 @@ struct ShadowParams {
     _padding: f32,
 };
 
+// Mirrors `ShadowBatch` in src/gpu/types.rs. Selects the contiguous range of
+// linear column indices handled by one dispatch. `start` is `0` and `count` is
+// `size.x * size.y` when the whole grid is rebuilt in a single batch.
+struct ShadowBatch {
+    start: u32,
+    count: u32,
+    _padding: vec2<u32>,
+};
+
 // Mirrors `CurveVoxelGpu` in src/gpu/types.rs.
 struct CurveVoxel {
     x: i32,
@@ -59,6 +73,8 @@ struct CurveVoxel {
 @group(0) @binding(0) var<storage, read_write> scene: array<atomic<u32>>;
 @group(0) @binding(1) var<uniform> params: ShadowParams;
 @group(0) @binding(2) var<storage, read> curve_voxels: array<CurveVoxel>;
+// The column range this dispatch owns. Written by the CPU before each batch.
+@group(0) @binding(3) var<uniform> batch: ShadowBatch;
 
 // ---------------------------------------------------------------------------
 // Terrain (duplicated from terrain.wgsl so a shadow ray can query the infinite
@@ -251,20 +267,26 @@ fn cs_clear_shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // Writes the analytic terrain into the caster section: one contiguous run of
 // solid voxels from layer 0 to `ceil(height)`. One invocation per column keeps
-// the Perlin evaluation to one per column, not one per voxel.
-@compute @workgroup_size(8, 8)
+// the Perlin evaluation to one per column, not one per voxel. Consecutive
+// invocations cover consecutive `x` columns, which keeps the bit writes
+// coalesced for a partial batch.
+@compute @workgroup_size(64)
 fn cs_build_terrain(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x >= params.size.x || gid.y >= params.size.y {
+    let columns = params.size.x * params.size.y;
+    let column = batch.start + gid.x;
+    if gid.x >= batch.count || column >= columns {
         return;
     }
-    let wx = i32(gid.x) + params.origin.x;
-    let wy = i32(gid.y) + params.origin.y;
+    let lx = column % params.size.x;
+    let ly = column / params.size.x;
+    let wx = i32(lx) + params.origin.x;
+    let wy = i32(ly) + params.origin.y;
     var top = i32(ceil(height(vec2<f32>(f32(wx), f32(wy)))));
     if top >= i32(GENERATED_LAYERS) {
         top = i32(GENERATED_LAYERS) - 1;
     }
     for (var z = 0; z <= top; z = z + 1) {
-        set_bit(grid_index(gid.x, gid.y, u32(z)));
+        set_bit(grid_index(lx, ly, u32(z)));
     }
 }
 
@@ -292,30 +314,30 @@ fn cs_scatter_curves(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---------------------------------------------------------------------------
 
 // Resolves the shadow bit of every opaque voxel in the column. A voxel with an
-// opaque voxel directly above it can see the sun (either from the side, or even diagonally)
-// the camera sees the world from a side. thus the first ray skips 6 voxels 
-// to handle the voxels slightly below the surface.
-@compute @workgroup_size(8, 8)
+// opaque voxel directly above it can see the sun (either from the side, or even
+// diagonally) as the camera views the world from the side, so the ray starts
+// just above the caster voxel and the first sample skips 6 voxels to handle the
+// voxels slightly below the surface.
+@compute @workgroup_size(64)
 fn cs_shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x >= params.size.x || gid.y >= params.size.y {
+    let columns = params.size.x * params.size.y;
+    let column = batch.start + gid.x;
+    if gid.x >= batch.count || column >= columns {
         return;
     }
-    let wx = i32(gid.x) + params.origin.x;
-    let wy = i32(gid.y) + params.origin.y;
+    let lx = column % params.size.x;
+    let ly = column / params.size.x;
+    let wx = i32(lx) + params.origin.x;
+    let wy = i32(ly) + params.origin.y;
 
     for (var z: u32 = 0u; z < WORLD_LAYERS; z = z + 1u) {
-        if !caster_bit(gid.x, gid.y, z) {
+        if !caster_bit(lx, ly, z) {
             continue;
         }
-        var blocked = false;
-        if !blocked {
-            // Top face of this run: the surface a sun ray leaves from.
-            let start = vec3<f32>(f32(wx) + 0.5, f32(wy) + 0.5, f32(z)+0.1);
-            
-            blocked = sun_blocked(start);
-        }
-        if !blocked {
-            set_lit(gid.x, gid.y, z);
+        // Top face of this run: the surface a sun ray leaves from.
+        let start = vec3<f32>(f32(wx) + 0.5, f32(wy) + 0.5, f32(z) + 0.1);
+        if !sun_blocked(start) {
+            set_lit(lx, ly, z);
         }
     }
 }

@@ -158,6 +158,26 @@ fn shadow_pass_parses_and_validates() {
 }
 
 #[test]
+fn shadow_column_passes_read_the_batch_uniform() {
+    // The CPU splits a rebuild into column batches; both per-column entry points
+    // must honour the uploaded range and use a 1D workgroup so a partial final
+    // batch has no padding.
+    let source = include_str!("../src/shaders/shadows.wgsl");
+    assert!(source.contains("var<uniform> batch: ShadowBatch;"));
+    assert!(source.contains("batch.start"));
+    assert!(source.contains("batch.count"));
+    for entry in ["cs_build_terrain", "cs_shadow"] {
+        let marker = format!("fn {entry}(");
+        let start = source.find(&marker).expect("entry point exists");
+        let signature = &source[start - 64..start];
+        assert!(
+            signature.contains("@workgroup_size(64)"),
+            "{entry} must use a 64-wide 1D workgroup"
+        );
+    }
+}
+
+#[test]
 fn shadow_object_scatter_parses_and_validates() {
     let entry_points = validate(include_str!("../src/shaders/shadows_objects.wgsl"));
     assert!(entry_points.contains(&"cs_scatter_objects".to_string()));

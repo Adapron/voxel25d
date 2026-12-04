@@ -16,7 +16,11 @@ Keep this GPU-first 2.5D voxel prototype small, deterministic, and testable. Pre
 - `src/object_defs.rs`: object type definitions — one template builder per shape plus the `DEFINITIONS` registry map. Add new object types here only.
 - `src/curves.rs`: CPU curve model (`Curve`, `CurveWorld`), clamped uniform cubic B-spline evaluation, and snapping onto the voxel lattice.
 - `src/shadows.rs`: pure shadow-grid bounds and world-voxel bit indexing. It does not hold voxels; the dense caster and shadow bitmasks live on the GPU.
-- `src/gpu.rs`: wgpu resources, renderer state, frame synchronization, uploads, and profiling.
+- `src/gpu.rs`: composition root (`Renderer { gpu, frame, scene, shadows, text, profile }`), one-frame orchestration, and profiling.
+- `src/gpu/frame.rs`: device/surface/config, scene+depth targets, shared globals/palette/layer-origin buffers, material textures, blit resources, resize and viewport.
+- `src/gpu/pipelines.rs`: shader modules, bind-group layouts, and non-shadow render/compute pipeline factories.
+- `src/gpu/scene.rs`: terrain chunks, object-type volumes, the shared instance array, the curve voxel buffer, and the per-frame scene/capacity sync.
+- `src/gpu/text.rs`: the FPS overlay atlas, bind group, and pipeline.
 - `src/gpu/shadows.rs`: shadow GPU resources (pipelines, bind groups, double-buffered sets), incremental target tracking, column queue/stage machine, budget, and batch submission.
 - `src/shaders/*.wgsl`: per-pass WGSL modules. `opaque.wgsl` is the single opaque voxel pass: it draws every volume (terrain chunks and placed objects) together, mirroring the projection and layer rendering. `transparent.wgsl` draws translucent terrain layers, `curves.wgsl` draws rasterised curve voxels, `text.wgsl` draws the overlay, and `terrain.wgsl` generates chunks (materials and normals) on the GPU. `shadows.wgsl` builds the per-column caster bitmask and traces sun rays; `shadows_objects.wgsl` scatters object voxels into that bitmask.
 - `src/main.rs`: winit application loop and input integration.

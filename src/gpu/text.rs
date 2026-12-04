@@ -63,3 +63,52 @@ pub fn update(queue: &wgpu::Queue, texture: &wgpu::Texture, fps: u32) {
         },
     );
 }
+
+/// The FPS overlay's atlas, bind group and pipeline.
+pub(super) struct TextOverlay {
+    pub pipeline: wgpu::RenderPipeline,
+    pub bind_group: wgpu::BindGroup,
+    texture: wgpu::Texture,
+    last_fps: Option<u32>,
+}
+
+impl TextOverlay {
+    pub fn new(device: &wgpu::Device, pipelines: &super::pipelines::Pipelines) -> Self {
+        let texture = create_texture(device);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("text sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("text bind group"),
+            layout: &pipelines.text_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        Self {
+            pipeline: pipelines.text.clone(),
+            bind_group,
+            texture,
+            last_fps: None,
+        }
+    }
+
+    pub fn sync(&mut self, queue: &wgpu::Queue, fps: u32) {
+        if self.last_fps != Some(fps) {
+            update(queue, &self.texture, fps);
+            self.last_fps = Some(fps);
+        }
+    }
+}

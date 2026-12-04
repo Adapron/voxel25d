@@ -194,8 +194,7 @@ fn occludes(wx: i32, wy: i32, z: i32) -> bool {
 
 // Walks the voxel grid from the top face of the casting voxel along the sun
 // direction. Returns whether an opaque voxel blocks the ray before it leaves
-// the layer stack or travels `MAX_DISTANCE`. Starting on the top face (rather
-// than at the voxel centre) keeps the caster from shadowing itself.
+// the layer stack or travels `MAX_DISTANCE`. 
 fn sun_blocked(start: vec3<f32>) -> bool {
     let sun = params.sun_direction;
     let length_sq = dot(sun, sun);
@@ -293,10 +292,9 @@ fn cs_scatter_curves(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---------------------------------------------------------------------------
 
 // Resolves the shadow bit of every opaque voxel in the column. A voxel with an
-// opaque voxel directly above it can never see the sun (the ray starts on its
-// top face and immediately enters that voxel), so it is marked shadowed without
-// a traversal. Only the top of each vertical opaque run needs a DDA ray. Every
-// screen pixel that later covers one of these voxels reuses its single bit.
+// opaque voxel directly above it can see the sun (either from the side, or even diagonally)
+// the camera sees the world from a side. thus the first ray skips 6 voxels 
+// to handle the voxels slightly below the surface.
 @compute @workgroup_size(8, 8)
 fn cs_shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= params.size.x || gid.y >= params.size.y {

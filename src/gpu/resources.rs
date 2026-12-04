@@ -5,7 +5,7 @@ use voxel25d::textures::TextureSet;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
 
 use super::types::{
-    ChunkUniform, CurveVoxelGpu, ShadowParams, VolumeGpu, VolumeShared, VolumeUniform,
+    ChunkUniform, CurveVoxelGpu, ShadowBatch, ShadowParams, VolumeGpu, VolumeShared, VolumeUniform,
     VoxelInstanceGpu,
 };
 
@@ -18,7 +18,23 @@ pub fn shadow_scene_buffer(device: &wgpu::Device) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("shadow scene"),
         size: (u64::from(words) * u64::from(SHADOW_GRID_SECTIONS) * 4),
-        usage: wgpu::BufferUsages::STORAGE,
+        // Sun-only updates copy the caster section from the active set into the
+        // inactive one instead of rebuilding it.
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// The column range of the shadow batch currently being submitted. Shared by
+/// both shadow sets: `Queue::write_buffer` is ordered with the submissions, so
+/// each batch observes the value written immediately before it.
+pub fn shadow_batch_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("shadow batch"),
+        size: std::mem::size_of::<ShadowBatch>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
 }
@@ -220,6 +236,7 @@ pub fn shadow_compute_bind_group(
     scene: &wgpu::Buffer,
     params: &wgpu::Buffer,
     curve_voxels: &wgpu::Buffer,
+    batch: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("shadow compute bind group"),
@@ -236,6 +253,10 @@ pub fn shadow_compute_bind_group(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: curve_voxels.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: batch.as_entire_binding(),
             },
         ],
     })

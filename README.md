@@ -31,6 +31,18 @@ cargo run -- --profile=5 --width=1280 --height=720
 Add `--normals` to start with the normal overlay enabled (it can be toggled
 at runtime with `N`).
 
+Shadow recalculation is incremental and budgeted. These flags help profile it:
+
+```sh
+cargo run --release -- --profile=10 --shadow-budget=8000 --spin-sun --shadow-sync
+```
+
+- `--shadow-budget=<columns>` sets the per-frame column budget (default 8000,
+  `0` disables batching and restores the single-shot rebuild for comparison).
+- `--spin-sun` rotates the sun continuously, keeping shadow rebuilds in flight.
+- `--shadow-sync` drains the queue before and after each shadow batch so its
+  GPU duration can be measured. It is a profiling aid, not a normal-run flag.
+
 The profile line reports:
 
 - observed FPS and the window client size;
@@ -39,12 +51,16 @@ The profile line reports:
   queue submission and presentation;
 - loaded and viewport-visible chunk counts;
 - opaque and transparent draw-call counts and instance counts, plus the single
-  curve draw call and its voxel count.
+  curve draw call and its voxel count;
+- incremental shadow state: CPU time spent scheduling the batch, GPU duration of
+  the last batch (only measured with `--shadow-sync`), cumulative measured GPU
+  time and batch count, columns covered this frame, columns still queued, the
+  current stage, and completed rebuilds.
 
 Example:
 
 ```text
-PROFILE 1920x1004 | 47.0 fps | mode=Mailbox latency=1 | render=24207us sync=45us upload=248us surface=18925us encode=618us submit=4027us present=339us | chunks=49 loaded/28 visible | draws=28 opaque/28 transparent/1 curve | instances=1708 opaque/1708 transparent/2300 curve voxels
+PROFILE 1920x1004 | 47.0 fps | mode=Mailbox latency=1 | render=24207us sync=45us upload=248us surface=18925us encode=618us submit=4027us present=339us | chunks=49 loaded/28 visible | draws=28 opaque/28 transparent/1 curve | instances=1708 opaque/1708 transparent/2300 curve voxels | shadow cpu=180us gpu=0us gpu_total=0us batches=412 cols=8000 left=17600 stage=rays jobs=53
 ```
 
 On Wayland or other desktop environments, the requested outer window height can
@@ -59,8 +75,9 @@ Needs a recent stable Rust (developed on 1.100) and a Vulkan / Metal / DX12 GPU.
 The GPU implementation is split into focused modules under `src/gpu/`:
 
 - `src/gpu.rs` owns the `Renderer`, window/surface state, resize handling, frame
-  synchronization, uploads, and profiling. It coordinates the other modules;
-  it does not contain individual render-pass definitions.
+  synchronization, uploads, profiling, and the incremental budgeted shadow
+  rebuild (`ShadowQueue`/`ShadowStage`). It coordinates the other modules; it
+  does not contain individual render-pass definitions.
 - `src/gpu/passes.rs` records terrain, object, curve, transparent, scene-blit,
   and text render passes. This is the place to add or change a frame pass.
 - `src/gpu/resources.rs` creates and rebuilds GPU buffers, textures, bind groups,
@@ -310,22 +327,95 @@ Hard shadows come from the sun only and are resolved **once per opaque voxel**,
 not once per screen pixel. A screen pixel that covers a voxel samples that
 voxel's single shadow bit, so the ray work does not scale with resolution.
 
-Per frame (and only when the scene, grid bounds or sun direction changed):
+When the scene, grid bounds or sun direction changes, one rebuild is spread
+over several frames:
 
 1. **Caster bitmask**. A dense world-aligned grid (`src/shadows.rs` owns its
    bounds and indexing) is filled on the GPU with every opaque caster: analytic
    terrain (one column run per Perlin evaluation), placed-object voxels read from
    the shared per-type volume textures, and rasterised curve voxels.
-2. **Ray pass**. For each grid column, every opaque voxel with an opaque voxel
-   directly above it is marked shadowed immediately - a ray leaving its top face
-   enters that voxel. Only the top of each vertical opaque run starts a DDA ray
-   toward the sun through the caster bitmask. The result is a second bitmask
-   with one bit per voxel, set only for voxels that can see the sun.
+2. **Ray pass**. For every opaque caster voxel in a grid column, a DDA ray is
+   traced toward the sun through the caster bitmask. A voxel with a caster
+   directly above it is blocked almost immediately, so only run tops tend to
+   survive. The result is a second bitmask with one bit per voxel, set only for
+   voxels that can see the sun.
 3. The opaque and curve fragment shaders look up their world voxel's bit and
    drop the sun diffuse term in shadow, keeping the ambient term. Terrain,
    objects and curves therefore all cast onto and receive from each other.
    Translucent water is unchanged: it composites over the shadowed opaque layer
    below it.
+
+### Incremental rebuild
+
+There are two shadow sets; the render passes sample the active one. A rebuild
+writes the inactive set and swaps `active_shadow_set` only after every stage has
+been submitted. Until then the previous complete result stays visible, so a
+partially written mask is never sampled and there is no flicker.
+
+A rebuild is a small stage machine (`ShadowStage` in `src/gpu.rs`):
+
+- full rebuild: `Clear` -> `BuildCaster` -> `Scatter` -> `Rays`;
+- sun-only rebuild (same grid and scene revision): `CopyCaster` ->
+  `ClearResult` -> `Rays`.
+
+`BuildCaster` and `Rays` iterate a FIFO of linear column ranges
+(`ShadowQueue`). Each frame takes at most `--shadow-budget` columns from the
+front range, writes `(start, count)` into a `ShadowBatch` uniform, and issues
+one contiguous 1D compute dispatch. The final batch is partial, so the
+workgroup covers exactly `count` invocations; there is no padding and no
+per-column dispatch. The queue covers every column exactly once per stage, and
+a unit test asserts that batches partition the grid for several budgets.
+
+Cheap stages share a frame with the first column batch to amortise encoder and
+dispatch overhead; only the column budget is capped. `Clear`, `CopyCaster` and
+`Scatter` are not batched: they touch the grid words or the placed voxels once
+per rebuild and must complete before rays start. Their measured cost is well
+below one ray batch (scatter 0.4–0.9 ms), so they do not need a budget of their
+own.
+
+Sun-only rebuilds copy the caster section from the active set with
+`copy_buffer_to_buffer` and clear only the result section, so a rotating sun
+does not rebuild terrain casters.
+
+If the target changes while a rebuild is in flight, the new target queues
+behind it: the current job still finishes and swaps, then the next job recomputes
+the whole new target. No partial invalidation is applied mid-job, so every
+column is written exactly once with a consistent target. Rapid changes therefore
+cannot starve or corrupt the active set; they only make the displayed shadows
+lag by up to one rebuild.
+
+### Cost and trade-offs
+
+Measured in this sandbox (Intel UHD 620 through Mesa llvmpipe) on the default
+160x160 grid (25,600 columns) with the sun spinning continuously. GPU times are
+the per-batch duration reported by `--shadow-sync`; wall-clock FPS is
+present-bound here and is not a useful shadow metric.
+
+| Budget | Batches per ray stage | Measured ray batch | Terrain batch |
+|--------|----------------------|--------------------|---------------|
+| `0` (old) | 1 | 18.7–19.0 ms | 2–5 ms (all columns) |
+| `8,000` | 4 | 5.7 ms avg, 6.5–8.4 ms with scatter | 1.2–2.1 ms |
+| `3,000` | 9 | ~2.3–2.9 ms | 0.7–1.1 ms |
+
+Trade-offs:
+
+- The spike shrinks roughly with the budget, but a rebuild takes
+  `ceil(columns / budget)` frames per column stage. At 8,000 columns the rays
+  take four frames (about 0.2 s at 20 fps) and a full rebuild about eight frames
+  including terrain. Shadows lag scene or sun changes by that amount; the last
+  complete set is shown meanwhile.
+- Smaller batches cost proportionally more: 8,000 columns cost ~5.0–5.7 ms per
+  batch, while 3,000 cost ~2.3–2.9 ms, i.e. per-column throughput is lower at
+  small budgets because each batch pays dispatch and barrier overhead. The first
+  batch after startup is a few milliseconds slower (pipeline warm-up). 8,000 is
+  the default balance; lower it for latency spikes, raise it to reduce total
+  rebuild time.
+- A grid that grows while a rebuild is in flight finishes the old grid first.
+  Columns outside the old grid sample as unshadowed (lit) until the swap, so
+  newly loaded chunks can be briefly brighter. This is bounded by one rebuild.
+- `--shadow-sync` itself adds a full pipeline drain per batch and is only for
+  measurement. The normal path submits once per frame with no polling, no
+  readback and no CPU copy of the mask.
 
 The grid covers every loaded chunk plus placed objects and curves, capped at
 `SHADOW_GRID_MAX_DIM` (384) columns per axis. Rays are capped at
@@ -365,4 +455,6 @@ other or with the screen. Strategy:
 - Shadows are hard, sun-only and cached: there are no soft shadows, no other
   light sources, and a caster/object outside the bounded shadow grid is treated
   as empty. The shadow pass re-runs when the chunk set, objects or curves change
-  and whenever the sun is rotated.
+  and whenever the sun is rotated. Rebuilds are incremental, so the displayed
+  shadows lag those changes by up to one budgeted rebuild; the budget is fixed
+  at startup (`--shadow-budget`).

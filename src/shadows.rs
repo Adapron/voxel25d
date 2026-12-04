@@ -212,13 +212,8 @@ mod tests {
 
     #[test]
     fn required_chunks_remain_in_grid_when_scene_is_far_apart() {
-        let grid = ShadowGrid::covering_required(
-            [0, 0],
-            [288, 288],
-            [-1000, -1000],
-            [1000, 1000],
-        )
-        .unwrap();
+        let grid = ShadowGrid::covering_required([0, 0], [288, 288], [-1000, -1000], [1000, 1000])
+            .unwrap();
 
         assert!(grid.contains(0, 0, 0));
         assert!(grid.contains(287, 287, WORLD_LAYERS - 1));

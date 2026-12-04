@@ -1,18 +1,19 @@
 //! Incremental shadow rebuild state: column queue, stage machine, target
-//! tracking, and submission. Separated from renderer orchestration so the
-//! pacing policy can be tested and reasoned about on its own.
+//! tracking, submission, and the GPU resources those passes own. Separated from
+//! renderer orchestration so the pacing policy and the shadow resource cluster
+//! can be tested and reasoned about on their own.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use glam::Vec3;
 
-use voxel25d::objects::ObjectWorld;
+use voxel25d::objects::{ObjectType, ObjectWorld};
 use voxel25d::shadows::ShadowGrid;
-use voxel25d::world::CHUNK_SIZE;
+use voxel25d::world::{CHUNK_SIZE, ChunkPos};
 
-use super::types::{ShadowBatch, ShadowParams};
-use super::{Renderer, passes, unit_or_up};
+use super::types::{ShadowBatch, ShadowParams, VolumeGpu};
+use super::{passes, resources, unit_or_up};
 
 /// Default shadow columns processed per frame. A 160x160 grid (25,600 columns)
 /// rebuilds in four batches per column stage, and the worst-case 384x384 grid
@@ -175,16 +176,442 @@ fn shadow_stages(reuse_casters: bool) -> VecDeque<ShadowStage> {
     stages
 }
 
-impl Renderer {
+/// Resources the shadow bind groups borrow from the rest of the renderer. The
+/// renderer owns them; this bundle is passed on construction and whenever the
+/// instance or curve buffers are reallocated.
+pub(super) struct ShadowShared<'a> {
+    pub voxel_layout: &'a wgpu::BindGroupLayout,
+    pub curve_layout: &'a wgpu::BindGroupLayout,
+    pub globals: &'a wgpu::Buffer,
+    pub palette: &'a wgpu::Buffer,
+    pub layer_origins: &'a wgpu::Buffer,
+    pub instances: &'a wgpu::Buffer,
+    pub curve_voxels: &'a wgpu::Buffer,
+    pub material_textures: &'a wgpu::TextureView,
+}
+
+pub(super) struct ShadowConfig {
+    pub columns_per_frame: u32,
+    pub sync: bool,
+    pub initial_params: ShadowParams,
+}
+
+/// Cumulative shadow counters, mirrored into `RenderProfile` each frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ShadowStats {
+    pub completed_jobs: u64,
+    pub gpu_total_us: u128,
+    pub batches: u64,
+}
+
+/// This frame's shadow work, mirrored into `RenderProfile`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ShadowStep {
+    pub gpu_us: u128,
+    pub columns: u32,
+    pub remaining_columns: u32,
+    pub stage: &'static str,
+}
+
+impl ShadowStep {
+    const fn idle() -> Self {
+        Self {
+            gpu_us: 0,
+            columns: 0,
+            remaining_columns: 0,
+            stage: "idle",
+        }
+    }
+}
+
+struct ShadowPipelines {
+    clear: wgpu::ComputePipeline,
+    clear_result: wgpu::ComputePipeline,
+    build_terrain: wgpu::ComputePipeline,
+    scatter_curves: wgpu::ComputePipeline,
+    scatter_objects: wgpu::ComputePipeline,
+    rays: wgpu::ComputePipeline,
+}
+
+impl ShadowPipelines {
+    fn new(
+        device: &wgpu::Device,
+        shadow_shader: &wgpu::ShaderModule,
+        shadow_objects_shader: &wgpu::ShaderModule,
+        bind_layout: &wgpu::BindGroupLayout,
+        instances_layout: &wgpu::BindGroupLayout,
+        object_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let shadow_only_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow only pipeline layout"),
+            bind_group_layouts: &[Some(bind_layout)],
+            immediate_size: 0,
+        });
+        let compute = |label, module, entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&shadow_only_layout),
+                module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let shadow_objects_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("shadow objects pipeline layout"),
+                bind_group_layouts: &[
+                    Some(bind_layout),
+                    Some(instances_layout),
+                    Some(object_layout),
+                ],
+                immediate_size: 0,
+            });
+        let scatter_objects = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("shadow scatter objects pipeline"),
+            layout: Some(&shadow_objects_layout),
+            module: shadow_objects_shader,
+            entry_point: Some("cs_scatter_objects"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self {
+            clear: compute("shadow clear pipeline", shadow_shader, "cs_clear_scene"),
+            clear_result: compute(
+                "shadow clear result pipeline",
+                shadow_shader,
+                "cs_clear_shadow",
+            ),
+            build_terrain: compute(
+                "shadow build terrain pipeline",
+                shadow_shader,
+                "cs_build_terrain",
+            ),
+            scatter_curves: compute(
+                "shadow scatter curves pipeline",
+                shadow_shader,
+                "cs_scatter_curves",
+            ),
+            rays: compute("shadow rays pipeline", shadow_shader, "cs_shadow"),
+            scatter_objects,
+        }
+    }
+}
+
+/// One of the two shadow sets the renderer double-buffers between.
+struct ShadowSet {
+    scene_buffer: wgpu::Buffer,
+    params_buffer: wgpu::Buffer,
+    voxel_globals_bind_group: wgpu::BindGroup,
+    curve_globals_bind_group: wgpu::BindGroup,
+    compute_bind_group: wgpu::BindGroup,
+}
+
+impl ShadowSet {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: &ShadowShared<'_>,
+        layout: &wgpu::BindGroupLayout,
+        batch_buffer: &wgpu::Buffer,
+        params: ShadowParams,
+    ) -> Self {
+        let scene_buffer = resources::shadow_scene_buffer(device);
+        let params_buffer = resources::shadow_params_buffer(device, queue, params);
+        let voxel_globals_bind_group = resources::voxel_globals_bind_group(
+            device,
+            shared.voxel_layout,
+            shared.globals,
+            shared.palette,
+            shared.layer_origins,
+            shared.instances,
+            shared.material_textures,
+            &scene_buffer,
+            &params_buffer,
+        );
+        let curve_globals_bind_group = resources::curve_globals_bind_group(
+            device,
+            shared.curve_layout,
+            shared.globals,
+            shared.palette,
+            shared.layer_origins,
+            shared.curve_voxels,
+            shared.material_textures,
+            &scene_buffer,
+            &params_buffer,
+        );
+        let compute_bind_group = resources::shadow_compute_bind_group(
+            device,
+            layout,
+            &scene_buffer,
+            &params_buffer,
+            shared.curve_voxels,
+            batch_buffer,
+        );
+        Self {
+            scene_buffer,
+            params_buffer,
+            voxel_globals_bind_group,
+            curve_globals_bind_group,
+            compute_bind_group,
+        }
+    }
+}
+
+/// Owns every shadow GPU resource and all incremental-rebuild state, including
+/// the cumulative counters the renderer mirrors into `RenderProfile`.
+pub(super) struct ShadowRenderer {
+    bind_layout: wgpu::BindGroupLayout,
+    instances_layout: wgpu::BindGroupLayout,
+    // Group 2 of the object scatter entry point: one object type's volume.
+    object_layout: wgpu::BindGroupLayout,
+    pipelines: ShadowPipelines,
+    sets: [ShadowSet; 2],
+    instances_bind_group: wgpu::BindGroup,
+    batch_buffer: wgpu::Buffer,
+    active_set: usize,
+    job: Option<ShadowJob>,
+    grid: Option<ShadowGrid>,
+    params: ShadowParams,
+    sun: [f32; 3],
+    scene_revision: Option<(u64, u64)>,
+    /// Columns of shadow work allowed per frame. `0` means unlimited.
+    columns_per_frame: u32,
+    /// Synchronises around each shadow batch so `ShadowStep::gpu_us` is
+    /// meaningful. Off by default; it is a profiling aid, not the normal path.
+    sync: bool,
+    stats: ShadowStats,
+}
+
+impl ShadowRenderer {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shadow_shader: &wgpu::ShaderModule,
+        shadow_objects_shader: &wgpu::ShaderModule,
+        shared: &ShadowShared<'_>,
+        config: ShadowConfig,
+    ) -> Self {
+        // Group 0 of every shadow compute entry point: the scene bitmask, its
+        // grid parameters and the rasterised curve voxels.
+        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow bind layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        // Group 1 of the object scatter entry point: the shared instance array.
+        let instances_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow instances layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        // Group 2 of the object scatter entry point: one object type's volume.
+        let object_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow object layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipelines = ShadowPipelines::new(
+            device,
+            shadow_shader,
+            shadow_objects_shader,
+            &bind_layout,
+            &instances_layout,
+            &object_layout,
+        );
+        let batch_buffer = resources::shadow_batch_buffer(device);
+        let sets = [
+            ShadowSet::new(
+                device,
+                queue,
+                shared,
+                &bind_layout,
+                &batch_buffer,
+                config.initial_params,
+            ),
+            ShadowSet::new(
+                device,
+                queue,
+                shared,
+                &bind_layout,
+                &batch_buffer,
+                config.initial_params,
+            ),
+        ];
+        let instances_bind_group =
+            resources::shadow_instances_bind_group(device, &instances_layout, shared.instances);
+        Self {
+            bind_layout,
+            instances_layout,
+            object_layout,
+            pipelines,
+            sets,
+            instances_bind_group,
+            batch_buffer,
+            active_set: 0,
+            job: None,
+            grid: None,
+            params: config.initial_params,
+            sun: [0.0, 0.0, 1.0],
+            scene_revision: None,
+            columns_per_frame: config.columns_per_frame,
+            sync: config.sync,
+            stats: ShadowStats::default(),
+        }
+    }
+
+    /// Group 2 layout for the object scatter pass, used while building object
+    /// volumes.
+    pub(super) fn object_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.object_layout
+    }
+
+    /// Rebuilds the shadow bind groups that reference the shared instance
+    /// buffer. Called after the renderer grows that buffer.
+    pub(super) fn on_instances_changed(
+        &mut self,
+        device: &wgpu::Device,
+        shared: &ShadowShared<'_>,
+    ) {
+        for set in &mut self.sets {
+            set.voxel_globals_bind_group = resources::voxel_globals_bind_group(
+                device,
+                shared.voxel_layout,
+                shared.globals,
+                shared.palette,
+                shared.layer_origins,
+                shared.instances,
+                shared.material_textures,
+                &set.scene_buffer,
+                &set.params_buffer,
+            );
+        }
+        self.instances_bind_group = resources::shadow_instances_bind_group(
+            device,
+            &self.instances_layout,
+            shared.instances,
+        );
+    }
+
+    /// Rebuilds the shadow bind groups that reference the curve voxel buffer or
+    /// the compute batch buffer. Called after the renderer grows that buffer.
+    pub(super) fn on_curves_changed(&mut self, device: &wgpu::Device, shared: &ShadowShared<'_>) {
+        for set in &mut self.sets {
+            set.curve_globals_bind_group = resources::curve_globals_bind_group(
+                device,
+                shared.curve_layout,
+                shared.globals,
+                shared.palette,
+                shared.layer_origins,
+                shared.curve_voxels,
+                shared.material_textures,
+                &set.scene_buffer,
+                &set.params_buffer,
+            );
+            set.compute_bind_group = resources::shadow_compute_bind_group(
+                device,
+                &self.bind_layout,
+                &set.scene_buffer,
+                &set.params_buffer,
+                shared.curve_voxels,
+                &self.batch_buffer,
+            );
+        }
+    }
+
+    /// The bind groups the render passes sample: the active set's voxel and
+    /// curve globals.
+    pub(super) fn active_render_bindings(&self) -> (&wgpu::BindGroup, &wgpu::BindGroup) {
+        let set = &self.sets[self.active_set];
+        (&set.voxel_globals_bind_group, &set.curve_globals_bind_group)
+    }
+
+    pub(super) fn stats(&self) -> ShadowStats {
+        self.stats
+    }
+
     /// World-aligned grid covering every loaded terrain chunk, placed object and
     /// rasterised curve voxel. Terrain casters are analytic, but the grid still
     /// has to contain every rendered column so the shadow result can be looked
     /// up from the fragment shaders.
-    fn shadow_grid_geometry(&self, objects: &ObjectWorld) -> Option<ShadowGrid> {
+    fn grid_geometry(
+        &self,
+        objects: &ObjectWorld,
+        chunk_order: &[ChunkPos],
+        curve_bounds: Option<[i32; 4]>,
+    ) -> Option<ShadowGrid> {
         let mut required_chunks = SceneBounds::default();
         let mut preferred_scene = SceneBounds::default();
         let chunk = CHUNK_SIZE as i32;
-        for pos in &self.chunk_order {
+        for pos in chunk_order {
             let offset = pos.world_offset();
             required_chunks.include(offset[0], offset[1], offset[0] + chunk, offset[1] + chunk);
             preferred_scene.include(offset[0], offset[1], offset[0] + chunk, offset[1] + chunk);
@@ -195,7 +622,7 @@ impl Renderer {
             let y = object.position.y.round() as i32;
             preferred_scene.include(x, y, x + width as i32, y + height as i32);
         }
-        if let Some([min_x, min_y, max_x, max_y]) = self.curve_bounds {
+        if let Some([min_x, min_y, max_x, max_y]) = curve_bounds {
             preferred_scene.include(min_x, min_y, max_x, max_y);
         }
         if !preferred_scene.any {
@@ -213,14 +640,17 @@ impl Renderer {
         }
     }
 
-    pub(super) fn desired_shadow_target(
+    pub(super) fn desired_target(
         &self,
         objects: &ObjectWorld,
         sun_direction: Vec3,
+        chunk_order: &[ChunkPos],
+        curve_bounds: Option<[i32; 4]>,
+        curve_revision: u64,
     ) -> ShadowTarget {
-        let grid = self.shadow_grid_geometry(objects);
+        let grid = self.grid_geometry(objects, chunk_order, curve_bounds);
         let sun = unit_or_up(sun_direction);
-        let scene_revision = (objects.revision(), self.curve_revision);
+        let scene_revision = (objects.revision(), curve_revision);
 
         let params = match grid {
             Some(grid) => {
@@ -251,73 +681,74 @@ impl Renderer {
 
     /// Blocks until `submission` (or all queued work when `None`) finishes.
     /// Only used by the `--shadow-sync` profiling path.
-    fn wait_for_gpu(&self, submission: Option<wgpu::SubmissionIndex>) {
-        let _ = self.device.poll(wgpu::PollType::Wait {
+    fn wait_for_gpu(&self, device: &wgpu::Device, submission: Option<wgpu::SubmissionIndex>) {
+        let _ = device.poll(wgpu::PollType::Wait {
             submission_index: submission,
             timeout: Some(Duration::from_secs(10)),
         });
     }
 
     /// The target the render passes are currently sampling.
-    fn active_shadow_target(&self) -> ShadowTarget {
+    fn active_target(&self) -> ShadowTarget {
         ShadowTarget {
-            grid: self.shadow_grid,
-            scene_revision: self.shadow_scene_revision.unwrap_or((u64::MAX, u64::MAX)),
-            sun: self.shadow_sun,
-            params: self.shadow_params,
+            grid: self.grid,
+            scene_revision: self.scene_revision.unwrap_or((u64::MAX, u64::MAX)),
+            sun: self.sun,
+            params: self.params,
         }
     }
 
     /// Per-frame column budget. `0` means "no limit": the whole grid is rebuilt
     /// in one batch, which is the pre-incremental behaviour and a useful control
     /// when profiling.
-    fn shadow_budget(&self) -> u32 {
-        if self.shadow_columns_per_frame == 0 {
+    fn column_budget(&self) -> u32 {
+        if self.columns_per_frame == 0 {
             u32::MAX
         } else {
-            self.shadow_columns_per_frame
+            self.columns_per_frame
         }
     }
 
-    fn shadow_pass_context(
-        &self,
+    fn pass_context<'a>(
+        &'a self,
         set_index: usize,
+        curve_voxel_count: usize,
+        object_types: &'a HashMap<ObjectType, VolumeGpu>,
         words_per_section: u32,
-    ) -> passes::ShadowPassContext<'_> {
+    ) -> passes::ShadowPassContext<'a> {
         passes::ShadowPassContext {
-            bind_group: &self.shadow_sets[set_index].compute_bind_group,
+            bind_group: &self.sets[set_index].compute_bind_group,
             words_per_section,
-            curve_voxel_count: self.curve_voxel_count,
-            object_types: &self.object_types,
-            instances_bind_group: &self.shadow_instances_bind_group,
+            curve_voxel_count,
+            object_types,
+            instances_bind_group: &self.instances_bind_group,
         }
     }
 
     /// Publishes a target with no grid: every voxel renders lit. A rebuild in
     /// flight is dropped because there is nothing left to compute.
-    fn apply_empty_shadow_target(&mut self, target: ShadowTarget) {
-        self.shadow_job = None;
-        self.shadow_grid = None;
-        self.shadow_scene_revision = Some(target.scene_revision);
-        self.shadow_sun = target.sun;
-        self.shadow_params = target.params;
-        let set = &self.shadow_sets[self.active_shadow_set];
-        self.queue
-            .write_buffer(&set.params_buffer, 0, bytemuck::bytes_of(&target.params));
+    fn apply_empty_target(&mut self, queue: &wgpu::Queue, target: ShadowTarget) {
+        self.job = None;
+        self.grid = None;
+        self.scene_revision = Some(target.scene_revision);
+        self.sun = target.sun;
+        self.params = target.params;
+        let set = &self.sets[self.active_set];
+        queue.write_buffer(&set.params_buffer, 0, bytemuck::bytes_of(&target.params));
     }
 
     /// Starts a rebuild of `target` into the inactive set. A sun-only change
     /// (same grid and scene revision) copies the active caster section instead
     /// of rebuilding it, so only the rays have to be recomputed.
-    fn start_shadow_job(&mut self, target: &ShadowTarget) {
+    fn start_job(&mut self, queue: &wgpu::Queue, target: &ShadowTarget) {
         let Some(grid) = target.grid else {
             return;
         };
-        let set_index = 1 - self.active_shadow_set;
-        let reuse_casters = self.shadow_grid == target.grid
-            && self.shadow_scene_revision == Some(target.scene_revision);
-        self.queue.write_buffer(
-            &self.shadow_sets[set_index].params_buffer,
+        let set_index = 1 - self.active_set;
+        let reuse_casters =
+            self.grid == target.grid && self.scene_revision == Some(target.scene_revision);
+        queue.write_buffer(
+            &self.sets[set_index].params_buffer,
             0,
             bytemuck::bytes_of(&target.params),
         );
@@ -331,36 +762,41 @@ impl Renderer {
             total_columns,
         };
         job.enter_stage();
-        self.shadow_job = Some(job);
+        self.job = Some(job);
     }
 
     /// Advances the in-flight rebuild by at most one column batch and submits
     /// it. Cheap stages (clear, caster copy, scatter) may share a frame with a
     /// column batch to keep dispatch overhead down; the column budget itself is
     /// never exceeded, so a frame's shadow cost is bounded.
-    fn advance_shadow_job(&mut self) {
-        let Some(mut job) = self.shadow_job.take() else {
-            return;
+    fn advance(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        curve_voxel_count: usize,
+        object_types: &HashMap<ObjectType, VolumeGpu>,
+    ) -> ShadowStep {
+        let Some(mut job) = self.job.take() else {
+            return ShadowStep::idle();
         };
         let words = job
             .target
             .grid
             .map(|grid| grid.words_per_section())
             .unwrap_or(0);
-        let budget = self.shadow_budget();
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("shadow batch"),
-            });
+        let budget = self.column_budget();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("shadow batch"),
+        });
         let mut recorded = false;
         let mut batch_columns = 0u32;
 
         while let Some(stage) = job.stages.front().copied() {
             match stage {
                 ShadowStage::Clear => {
-                    let ctx = self.shadow_pass_context(job.set_index, words);
-                    passes::shadow_clear(&mut encoder, &self.shadow_clear_pipeline, &ctx);
+                    let ctx =
+                        self.pass_context(job.set_index, curve_voxel_count, object_types, words);
+                    passes::shadow_clear(&mut encoder, &self.pipelines.clear, &ctx);
                     job.stages.pop_front();
                     job.enter_stage();
                     recorded = true;
@@ -368,9 +804,9 @@ impl Renderer {
                 ShadowStage::CopyCaster => {
                     let bytes = u64::from(words) * 4;
                     encoder.copy_buffer_to_buffer(
-                        &self.shadow_sets[self.active_shadow_set].scene_buffer,
+                        &self.sets[self.active_set].scene_buffer,
                         0,
-                        &self.shadow_sets[job.set_index].scene_buffer,
+                        &self.sets[job.set_index].scene_buffer,
                         0,
                         bytes,
                     );
@@ -381,8 +817,8 @@ impl Renderer {
                 ShadowStage::ClearResult => {
                     passes::shadow_clear_result(
                         &mut encoder,
-                        &self.shadow_clear_result_pipeline,
-                        &self.shadow_sets[job.set_index].compute_bind_group,
+                        &self.pipelines.clear_result,
+                        &self.sets[job.set_index].compute_bind_group,
                         words,
                     );
                     job.stages.pop_front();
@@ -390,11 +826,12 @@ impl Renderer {
                     recorded = true;
                 }
                 ShadowStage::Scatter => {
-                    let ctx = self.shadow_pass_context(job.set_index, words);
+                    let ctx =
+                        self.pass_context(job.set_index, curve_voxel_count, object_types, words);
                     passes::shadow_scatter_scene(
                         &mut encoder,
-                        &self.shadow_scatter_curves_pipeline,
-                        &self.shadow_scatter_objects_pipeline,
+                        &self.pipelines.scatter_curves,
+                        &self.pipelines.scatter_objects,
                         &ctx,
                     );
                     job.stages.pop_front();
@@ -407,8 +844,8 @@ impl Renderer {
                         job.enter_stage();
                         continue;
                     };
-                    self.queue.write_buffer(
-                        &self.shadow_batch_buffer,
+                    queue.write_buffer(
+                        &self.batch_buffer,
                         0,
                         bytemuck::bytes_of(&ShadowBatch {
                             start,
@@ -419,14 +856,19 @@ impl Renderer {
                     match stage {
                         ShadowStage::BuildCaster => passes::shadow_build_terrain_batch(
                             &mut encoder,
-                            &self.shadow_build_terrain_pipeline,
-                            &self.shadow_pass_context(job.set_index, words),
+                            &self.pipelines.build_terrain,
+                            &self.pass_context(
+                                job.set_index,
+                                curve_voxel_count,
+                                object_types,
+                                words,
+                            ),
                             count,
                         ),
                         ShadowStage::Rays => passes::shadow_rays_batch(
                             &mut encoder,
-                            &self.shadow_rays_pipeline,
-                            &self.shadow_sets[job.set_index].compute_bind_group,
+                            &self.pipelines.rays,
+                            &self.sets[job.set_index].compute_bind_group,
                             count,
                         ),
                         _ => unreachable!(),
@@ -448,40 +890,46 @@ impl Renderer {
         if recorded {
             // Drain first so the measured interval only covers this batch, not
             // the frame submitted just before it.
-            if self.shadow_sync {
-                self.wait_for_gpu(None);
+            if self.sync {
+                self.wait_for_gpu(device, None);
             }
             let gpu_start = Instant::now();
-            let submission = self.queue.submit(Some(encoder.finish()));
-            if self.shadow_sync {
-                self.wait_for_gpu(Some(submission));
+            let submission = queue.submit(Some(encoder.finish()));
+            if self.sync {
+                self.wait_for_gpu(device, Some(submission));
                 shadow_gpu_us = gpu_start.elapsed().as_micros();
             }
         }
 
         if recorded {
-            self.shadow_batches += 1;
-            self.shadow_gpu_total_us += shadow_gpu_us;
+            self.stats.batches += 1;
+            self.stats.gpu_total_us += shadow_gpu_us;
         }
-        self.profile.shadow_gpu_us = shadow_gpu_us;
-        self.profile.shadow_columns = batch_columns;
-        self.profile.shadow_remaining_columns = job.queue.remaining();
-        if job.stages.is_empty() {
-            self.active_shadow_set = job.set_index;
-            self.shadow_params = job.target.params;
-            self.shadow_sun = job.target.sun;
-            self.shadow_scene_revision = Some(job.target.scene_revision);
-            self.shadow_grid = job.target.grid;
-            self.shadow_completed_jobs += 1;
-            self.profile.shadow_stage = "done";
-            self.profile.shadow_remaining_columns = 0;
-        } else {
-            self.profile.shadow_stage = job
+
+        let step = ShadowStep {
+            gpu_us: shadow_gpu_us,
+            columns: batch_columns,
+            remaining_columns: job.queue.remaining(),
+            stage: job
                 .stages
                 .front()
                 .map(|stage| stage.label())
-                .unwrap_or("idle");
-            self.shadow_job = Some(job);
+                .unwrap_or("done"),
+        };
+        if job.stages.is_empty() {
+            self.active_set = job.set_index;
+            self.params = job.target.params;
+            self.sun = job.target.sun;
+            self.scene_revision = Some(job.target.scene_revision);
+            self.grid = job.target.grid;
+            self.stats.completed_jobs += 1;
+            ShadowStep {
+                remaining_columns: 0,
+                ..step
+            }
+        } else {
+            self.job = Some(job);
+            step
         }
     }
 
@@ -490,29 +938,29 @@ impl Renderer {
     /// target queues behind the in-flight rebuild instead of aborting it: this
     /// bounds per-frame work and guarantees forward progress under continuous
     /// changes, while the renderer keeps sampling the last complete set.
-    pub(super) fn schedule_shadow_update(&mut self, desired: ShadowTarget) {
+    pub(super) fn schedule(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        desired: ShadowTarget,
+        curve_voxel_count: usize,
+        object_types: &HashMap<ObjectType, VolumeGpu>,
+    ) -> ShadowStep {
         if desired.grid.is_none() {
-            self.shadow_job = None;
-            if self.active_shadow_target() != desired {
-                self.apply_empty_shadow_target(desired);
+            self.job = None;
+            if self.active_target() != desired {
+                self.apply_empty_target(queue, desired);
             }
-            self.profile.shadow_columns = 0;
-            self.profile.shadow_remaining_columns = 0;
-            self.profile.shadow_stage = "idle";
-            return;
+            return ShadowStep::idle();
         }
-        if self.shadow_job.is_some() {
-            self.advance_shadow_job();
-            return;
+        if self.job.is_some() {
+            return self.advance(device, queue, curve_voxel_count, object_types);
         }
-        if self.active_shadow_target() == desired {
-            self.profile.shadow_columns = 0;
-            self.profile.shadow_remaining_columns = 0;
-            self.profile.shadow_stage = "idle";
-            return;
+        if self.active_target() == desired {
+            return ShadowStep::idle();
         }
-        self.start_shadow_job(&desired);
-        self.advance_shadow_job();
+        self.start_job(queue, &desired);
+        self.advance(device, queue, curve_voxel_count, object_types)
     }
 }
 

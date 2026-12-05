@@ -20,8 +20,26 @@ use super::types::{
 
 pub(super) struct Scene {
     pub chunks: HashMap<ChunkPos, VolumeGpu>,
-    /// Deterministic chunk order; matches their layout in the instance buffer.
+    /// Deterministic chunk draw order (sorted by position). Each chunk's
+    /// instance lives at its own reserved slot, not at its index here.
     pub chunk_order: Vec<ChunkPos>,
+    /// Idle chunk volumes kept for reuse. Chunks leaving the ring return here
+    /// instead of being destroyed, so crossing a chunk border does not allocate
+    /// and free two textures, three buffers and a bind group per new chunk.
+    chunk_pool: Vec<VolumeGpu>,
+    /// Instance slots reserved for terrain chunks (the high-water mark of
+    /// simultaneously resident chunks). Each chunk keeps its slot for its whole
+    /// residency, so inserting or removing one rewrites only that chunk's volume
+    /// uniform instead of shifting every later chunk's instance start.
+    chunk_region: u32,
+    /// Slots freed by chunks that left the ring, ready for the next chunk.
+    free_chunk_slots: Vec<u32>,
+    /// Bumped whenever `chunks` or `chunk_order` changes, so the per-frame
+    /// instance upload can be skipped while the chunk set is steady.
+    chunks_generation: u64,
+    /// `(chunks_generation, object revision)` of the last uploaded instance
+    /// array. `None` forces an upload after construction or a buffer growth.
+    instances_uploaded: Option<(u64, u64)>,
     pub object_types: HashMap<ObjectType, VolumeGpu>,
     pub voxel_instances_buffer: wgpu::Buffer,
     voxel_instance_capacity: usize,
@@ -37,11 +55,22 @@ pub(super) struct Scene {
     compute_pipeline: wgpu::ComputePipeline,
 }
 
+/// Chunk volumes retained for reuse. New chunks are generated at most one per
+/// frame, so a small pool absorbs normal scrolling; the cap keeps the cached
+/// chunk textures (about 1 MB each) bounded during fast camera moves when many
+/// chunks leave the ring at once.
+const CHUNK_POOL_LIMIT: usize = 32;
+
 impl Scene {
     pub fn new(device: &wgpu::Device, layouts: &BindLayouts, pipelines: &Pipelines) -> Self {
         Self {
             chunks: HashMap::new(),
             chunk_order: Vec::new(),
+            chunk_pool: Vec::new(),
+            chunk_region: 0,
+            free_chunk_slots: Vec::new(),
+            chunks_generation: 0,
+            instances_uploaded: None,
             object_types: HashMap::new(),
             voxel_instances_buffer: resources::voxel_instance_buffer(
                 device,
@@ -83,18 +112,9 @@ impl Scene {
         }
     }
 
-    fn shared<'a>(&'a self, device: &'a wgpu::Device, queue: &'a wgpu::Queue) -> VolumeShared<'a> {
-        VolumeShared {
-            device,
-            queue,
-            volume_layout: &self.volume_layout,
-            compute_bind_layout: &self.compute_layout,
-            compute_pipeline: &self.compute_pipeline,
-        }
-    }
-
     /// Loads the chunk square around the camera and frees chunks that left it.
-    /// Freed chunks are simply dropped; the generator can regenerate them later.
+    /// Freed chunks return to the pool and are regenerated in place when a new
+    /// position needs one, so leaving the ring never destroys GPU resources.
     pub fn sync_chunks(
         &mut self,
         device: &wgpu::Device,
@@ -121,28 +141,66 @@ impl Scene {
         let y0 = centre.y.saturating_sub(radius);
         let y1 = centre.y.saturating_add(radius);
 
-        self.chunks
-            .retain(|pos, _| pos.x >= x0 && pos.x <= x1 && pos.y >= y0 && pos.y <= y1);
-
-        let missing = missing_chunk_positions(&self.chunks, centre, x0, x1, y0, y1);
-        for pos in missing.into_iter().take(CHUNK_GENERATIONS_PER_FRAME) {
-            let chunk = resources::chunk_volume(&self.shared(device, queue), pos, encoder);
-            self.chunks.insert(pos, chunk);
+        let mut removed: Vec<ChunkPos> = self
+            .chunks
+            .keys()
+            .copied()
+            .filter(|pos| pos.x < x0 || pos.x > x1 || pos.y < y0 || pos.y > y1)
+            .collect();
+        removed.sort_unstable_by_key(|pos| (pos.y, pos.x));
+        let mut chunk_set_changed = !removed.is_empty();
+        for pos in removed {
+            if let Some(volume) = self.chunks.remove(&pos) {
+                self.free_chunk_slots.push(volume.info.instance_start);
+                recycle_chunk(&mut self.chunk_pool, volume);
+            }
         }
 
-        // Keep a deterministic order so chunk instance indices (and therefore
-        // their volume uniforms) are stable while the chunk set is unchanged.
-        self.chunk_order = self.chunks.keys().copied().collect();
-        self.chunk_order.sort_unstable_by_key(|pos| (pos.y, pos.x));
+        let shared = VolumeShared {
+            device,
+            queue,
+            volume_layout: &self.volume_layout,
+            compute_bind_layout: &self.compute_layout,
+            compute_pipeline: &self.compute_pipeline,
+        };
+        let missing = missing_chunk_positions(&self.chunks, centre, x0, x1, y0, y1);
+        for pos in missing.into_iter().take(CHUNK_GENERATIONS_PER_FRAME) {
+            let mut volume = match self.chunk_pool.pop() {
+                Some(mut volume) => {
+                    resources::regenerate_chunk(&shared, &mut volume, pos, encoder);
+                    volume
+                }
+                None => resources::chunk_volume(&shared, pos, encoder),
+            };
+            // The chunk keeps this slot until it leaves the ring, so no other
+            // chunk's instance start has to move.
+            let slot = take_chunk_slot(&mut self.chunk_region, &mut self.free_chunk_slots);
+            if volume.info.instance_start != slot {
+                volume.info.instance_start = slot;
+                queue.write_buffer(&volume.uniform, 0, bytemuck::bytes_of(&volume.info));
+            }
+            self.chunks.insert(pos, volume);
+            chunk_set_changed = true;
+        }
+
+        // Keep a deterministic order so chunk draws are stable frame to frame.
+        if chunk_set_changed {
+            self.chunks_generation = self.chunks_generation.wrapping_add(1);
+            self.chunk_order = self.chunks.keys().copied().collect();
+            self.chunk_order.sort_unstable_by_key(|pos| (pos.y, pos.x));
+        }
 
         self.visible_chunks = 0;
     }
 
-    /// Lays out one instance record per chunk (snapped to its world offset) and
-    /// per placed object, then points each volume's uniform at its start index.
-    /// Uniforms are only rewritten when the start actually moves, so a steady
-    /// scene uploads just the object instances. Each volume's resident textures
-    /// are never re-sent.
+    /// Lays out one instance record per chunk and per placed object. A chunk
+    /// writes into its reserved slot (assigned once in [`Self::sync_chunks`]),
+    /// so the chunk set can change without moving any other chunk's uniform;
+    /// object types take a contiguous range after the chunk region.
+    ///
+    /// The upload is skipped while the chunk set and the object world are
+    /// unchanged: nothing in the array or the volume uniforms can have moved, so
+    /// a static frame costs no staging buffer and no copy.
     ///
     /// Returns `true` when the shared instance buffer was reallocated.
     pub fn sync_volumes(
@@ -151,39 +209,37 @@ impl Scene {
         queue: &wgpu::Queue,
         objects: &ObjectWorld,
     ) -> bool {
-        let chunk_count = self.chunk_order.len();
-        let grew = self.ensure_instance_capacity(device, chunk_count + objects.len());
+        let live_instances = self.chunk_region as usize + objects.len();
+        let grew = self.ensure_instance_capacity(device, live_instances);
+        let state = (self.chunks_generation, objects.revision());
+        if !instances_need_upload(grew, self.instances_uploaded, state) {
+            return false;
+        }
+        self.instances_uploaded = Some(state);
 
-        let mut instances = Vec::with_capacity(chunk_count + objects.len());
-        let chunks = &mut self.chunks;
-        for (index, pos) in self.chunk_order.iter().enumerate() {
+        let mut instances = vec![VoxelInstanceGpu::default(); live_instances];
+        for (pos, volume) in &self.chunks {
             let offset = pos.world_offset();
-            instances.push(VoxelInstanceGpu {
+            instances[volume.info.instance_start as usize] = VoxelInstanceGpu {
                 origin: [offset[0] as f32, offset[1] as f32],
                 base_layer: 0,
                 _padding: 0,
-            });
-            if let Some(volume) = chunks.get_mut(pos)
-                && volume.info.instance_start != index as u32
-            {
-                volume.info.instance_start = index as u32;
-                queue.write_buffer(&volume.uniform, 0, bytemuck::bytes_of(&volume.info));
-            }
+            };
         }
 
-        let mut cursor = chunk_count as u32;
+        let mut cursor = self.chunk_region;
         for kind in ObjectType::all() {
             let start = cursor;
             let mut count = 0;
             for object in objects.objects().iter().filter(|o| o.kind == kind) {
-                instances.push(VoxelInstanceGpu {
+                instances[cursor as usize] = VoxelInstanceGpu {
                     origin: [object.position.x, object.position.y],
                     base_layer: object.base_layer(),
                     _padding: 0,
-                });
+                };
+                cursor += 1;
                 count += 1;
             }
-            cursor += count;
             if let Some(volume) = self.object_types.get_mut(&kind) {
                 volume.instances = count;
                 if volume.info.instance_start != start {
@@ -267,6 +323,42 @@ impl Scene {
 
 const CHUNK_GENERATIONS_PER_FRAME: usize = 1;
 
+/// Whether the shared instance array and the volume uniforms have to be
+/// rewritten. A grown buffer always needs the data re-uploaded; otherwise the
+/// chunk and object revisions decide.
+fn instances_need_upload(grew: bool, uploaded: Option<(u64, u64)>, state: (u64, u64)) -> bool {
+    grew || uploaded != Some(state)
+}
+
+/// Takes a free chunk instance slot, extending the reserved chunk region when
+/// none is free. Slots are reused so a moving camera does not grow the region.
+fn take_chunk_slot(region: &mut u32, free: &mut Vec<u32>) -> u32 {
+    match free.pop() {
+        Some(slot) => slot,
+        None => {
+            let slot = *region;
+            *region += 1;
+            slot
+        }
+    }
+}
+
+/// Returns a chunk volume to the reuse pool, dropping it once the pool is full
+/// so the cached chunk resources stay bounded.
+fn recycle_chunk(pool: &mut Vec<VolumeGpu>, volume: VolumeGpu) {
+    push_bounded(pool, volume, CHUNK_POOL_LIMIT);
+}
+
+/// Pushes `item` unless `pool` already holds `limit` entries. Returns whether
+/// the item was kept.
+fn push_bounded<T>(pool: &mut Vec<T>, item: T, limit: usize) -> bool {
+    if pool.len() >= limit {
+        return false;
+    }
+    pool.push(item);
+    true
+}
+
 fn missing_chunk_positions(
     chunks: &HashMap<ChunkPos, VolumeGpu>,
     centre: ChunkPos,
@@ -319,5 +411,35 @@ mod tests {
         assert_eq!(missing[0], ChunkPos::new(0, 0));
         assert_eq!(missing[1].x.abs().max(missing[1].y.abs()), 1);
         assert_eq!(missing.len(), 9);
+    }
+
+    #[test]
+    fn chunk_pool_drops_entries_past_its_limit() {
+        let mut pool = Vec::new();
+        for item in 0..5 {
+            push_bounded(&mut pool, item, 3);
+        }
+        assert_eq!(pool, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn instance_upload_is_skipped_only_while_the_scene_is_steady() {
+        assert!(instances_need_upload(false, None, (0, 0)));
+        assert!(!instances_need_upload(false, Some((1, 7)), (1, 7)));
+        assert!(instances_need_upload(false, Some((1, 7)), (2, 7)));
+        assert!(instances_need_upload(false, Some((1, 7)), (1, 8)));
+        assert!(instances_need_upload(true, Some((1, 7)), (1, 7)));
+    }
+
+    #[test]
+    fn chunk_slots_are_reused_before_the_region_grows() {
+        let mut region = 0;
+        let mut free = Vec::new();
+        assert_eq!(take_chunk_slot(&mut region, &mut free), 0);
+        assert_eq!(take_chunk_slot(&mut region, &mut free), 1);
+        free.push(0);
+        assert_eq!(take_chunk_slot(&mut region, &mut free), 0);
+        assert_eq!(region, 2);
+        assert_eq!(take_chunk_slot(&mut region, &mut free), 2);
     }
 }

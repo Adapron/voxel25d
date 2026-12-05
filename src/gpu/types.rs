@@ -66,7 +66,7 @@ pub struct ShadowBatch {
 /// One drawn instance of a voxel volume: a terrain chunk (a single instance
 /// snapped to its world offset) or a placed object (`origin` + `base_layer`).
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct VoxelInstanceGpu {
     /// World-space minimum corner (x, y) of the volume's footprint.
     pub origin: [f32; 2],
@@ -182,6 +182,22 @@ pub struct VolumeGpu {
     pub info: VolumeUniform,
     /// Instances drawn for this volume (1 for a chunk, placed count for a type).
     pub instances: u32,
+    /// `Some` for terrain chunks only: the buffers and compute bind group a
+    /// pooled chunk needs to be regenerated in place at a new position.
+    pub chunk: Option<ChunkVolumeGpu>,
+}
+
+/// Per-chunk GPU state that survives a chunk leaving and re-entering the loaded
+/// ring. Keeping it lets the scene regenerate a chunk volume in place instead
+/// of allocating (and later destroying) two half-megabyte textures, three
+/// buffers and a bind group every time the camera crosses a chunk border.
+pub struct ChunkVolumeGpu {
+    /// World-space offset uniform read by the generation pass.
+    pub offset: wgpu::Buffer,
+    /// Per-layer bounds storage; reset to the empty bounds before each fill.
+    pub bounds: wgpu::Buffer,
+    /// Group 0 bind group for the chunk fill compute entry point.
+    pub fill_bind_group: wgpu::BindGroup,
 }
 
 impl VolumeGpu {

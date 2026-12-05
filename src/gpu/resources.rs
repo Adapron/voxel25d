@@ -5,8 +5,8 @@ use voxel25d::textures::TextureSet;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
 
 use super::types::{
-    ChunkUniform, CurveVoxelGpu, ShadowBatch, ShadowParams, VolumeGpu, VolumeShared, VolumeUniform,
-    VoxelInstanceGpu,
+    ChunkUniform, ChunkVolumeGpu, CurveVoxelGpu, ShadowBatch, ShadowParams, VolumeGpu,
+    VolumeShared, VolumeUniform, VoxelInstanceGpu,
 };
 
 /// Storage for the dense shadow bitmask: two sections (casters and shadow
@@ -427,6 +427,7 @@ pub fn object_volume(
         uniform,
         info,
         instances: 0,
+        chunk: None,
     }
 }
 
@@ -440,31 +441,18 @@ pub fn chunk_volume(
 ) -> VolumeGpu {
     let layer_view = chunk_texture(shared.device);
     let normal_view = chunk_normal_texture(shared.device);
-    let offset = chunk.world_offset();
-    let chunk_offset = ChunkUniform {
-        offset: [offset[0] as f32, offset[1] as f32],
-        _padding: [0.0; 2],
-    };
     let chunk_offset_buffer = shared.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("chunk offset"),
         size: std::mem::size_of::<ChunkUniform>() as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    shared
-        .queue
-        .write_buffer(&chunk_offset_buffer, 0, bytemuck::bytes_of(&chunk_offset));
     let layer_bounds = shared.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("chunk layer bounds"),
         size: (WORLD_LAYERS as u64) * 16,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let mut initial_bounds = [[0u32; 4]; WORLD_LAYERS as usize];
-    initial_bounds.fill([CHUNK_SIZE, CHUNK_SIZE, 0, 0]);
-    shared
-        .queue
-        .write_buffer(&layer_bounds, 0, bytemuck::bytes_of(&initial_bounds));
     let fill_bind_group = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("chunk fill bind group"),
         layout: shared.compute_bind_layout,
@@ -487,20 +475,6 @@ pub fn chunk_volume(
             },
         ],
     });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("fill chunk pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(shared.compute_pipeline);
-        pass.set_bind_group(0, &fill_bind_group, &[]);
-        // One invocation per column; the shader walks every generated layer.
-        pass.dispatch_workgroups(
-            CHUNK_SIZE.div_ceil(super::types::FILL_WORKGROUP_SIZE),
-            CHUNK_SIZE.div_ceil(super::types::FILL_WORKGROUP_SIZE),
-            1,
-        );
-    }
     let info = VolumeUniform {
         instance_start: 0,
         layer_count: (MAX_TERRAIN_HEIGHT + 1).min(WORLD_LAYERS),
@@ -523,13 +497,61 @@ pub fn chunk_volume(
         &layer_bounds,
         &normal_view,
     );
-    VolumeGpu {
+    let mut volume = VolumeGpu {
         bind_group,
         shadow_bind_group: None,
         uniform,
         info,
         instances: 1,
-    }
+        chunk: Some(ChunkVolumeGpu {
+            offset: chunk_offset_buffer,
+            bounds: layer_bounds,
+            fill_bind_group,
+        }),
+    };
+    regenerate_chunk(shared, &mut volume, chunk, encoder);
+    volume
+}
+
+/// Points an existing chunk volume at a new world position and refills its
+/// textures. The layer bounds are reset first because the generation pass only
+/// grows them with atomics; the textures themselves are fully rewritten for
+/// every generated layer, so no clear is needed.
+pub fn regenerate_chunk(
+    shared: &VolumeShared<'_>,
+    volume: &mut VolumeGpu,
+    chunk: ChunkPos,
+    encoder: &mut wgpu::CommandEncoder,
+) {
+    let state = volume
+        .chunk
+        .as_ref()
+        .expect("regenerate_chunk requires a terrain chunk volume");
+    let offset = chunk.world_offset();
+    let chunk_offset = ChunkUniform {
+        offset: [offset[0] as f32, offset[1] as f32],
+        _padding: [0.0; 2],
+    };
+    shared
+        .queue
+        .write_buffer(&state.offset, 0, bytemuck::bytes_of(&chunk_offset));
+    let mut initial_bounds = [[0u32; 4]; WORLD_LAYERS as usize];
+    initial_bounds.fill([CHUNK_SIZE, CHUNK_SIZE, 0, 0]);
+    shared
+        .queue
+        .write_buffer(&state.bounds, 0, bytemuck::bytes_of(&initial_bounds));
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("fill chunk pass"),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(shared.compute_pipeline);
+    pass.set_bind_group(0, &state.fill_bind_group, &[]);
+    // One invocation per column; the shader walks every generated layer.
+    pass.dispatch_workgroups(
+        CHUNK_SIZE.div_ceil(super::types::FILL_WORKGROUP_SIZE),
+        CHUNK_SIZE.div_ceil(super::types::FILL_WORKGROUP_SIZE),
+        1,
+    );
 }
 
 fn chunk_texture(device: &wgpu::Device) -> wgpu::TextureView {

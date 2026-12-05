@@ -14,6 +14,7 @@ pub(super) struct Shaders {
     pub curve: wgpu::ShaderModule,
     pub shadow: wgpu::ShaderModule,
     pub shadow_objects: wgpu::ShaderModule,
+    pub shadow_harvest: wgpu::ShaderModule,
     pub rotate: wgpu::ShaderModule,
 }
 
@@ -60,6 +61,12 @@ impl Shaders {
                 include_str!("../shaders/shadows_objects.wgsl").into(),
             ),
         });
+        let shadow_harvest_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shadow harvest shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../shaders/shadows_harvest.wgsl").into(),
+            ),
+        });
         let rotate_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rotate shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/rotate.wgsl").into()),
@@ -74,6 +81,7 @@ impl Shaders {
             curve: curve_shader,
             shadow: shadow_shader,
             shadow_objects: shadow_objects_shader,
+            shadow_harvest: shadow_harvest_shader,
             rotate: rotate_shader,
         }
     }
@@ -93,6 +101,9 @@ pub(super) struct BindLayouts {
     /// Group 1 of the rotation compute pass: one placed object's destination
     /// volume and the bounds buffer it accumulates into.
     pub rotate_dest: wgpu::BindGroupLayout,
+    /// Group 1 of the shadow harvest pass: the object type's source template,
+    /// the captured rebuild pose and the object's local shadow volume.
+    pub harvest: wgpu::BindGroupLayout,
 }
 
 impl BindLayouts {
@@ -262,6 +273,16 @@ impl BindLayouts {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
         let curve_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -322,16 +343,6 @@ impl BindLayouts {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
@@ -413,6 +424,43 @@ impl BindLayouts {
                     },
                 ],
             });
+        // Shadow harvest pass, group 1: read the immutable template, the pose
+        // the mask was built with, and write the object's local shadow volume.
+        let harvest_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow harvest layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::R32Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                    },
+                    count: None,
+                },
+            ],
+        });
         Self {
             voxel: voxel_bind_layout,
             compute: compute_bind_layout,
@@ -420,6 +468,7 @@ impl BindLayouts {
             curve: curve_bind_layout,
             rotate_source: rotate_source_layout,
             rotate_dest: rotate_dest_layout,
+            harvest: harvest_layout,
         }
     }
 }

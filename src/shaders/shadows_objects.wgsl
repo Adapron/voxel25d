@@ -34,6 +34,10 @@ struct VolumeInfo {
     source_half: vec4<f32>,
     dest_half: vec4<f32>,
     texture_origin: vec4<f32>,
+    local_shadow: u32,
+    _shadow_padding0: u32,
+    _shadow_padding1: u32,
+    _shadow_padding2: u32,
 };
 
 @group(0) @binding(0) var<storage, read_write> scene: array<atomic<u32>>;

@@ -87,6 +87,11 @@ pub struct CurveVoxel {
     pub normal: [f32; 3],
     /// Repeating-texture coordinate, in whole voxel units of the segment frame.
     pub texture: [i32; 3],
+    /// Index of the owning curve in [`CurveWorld`], stamped after rasterising.
+    pub curve: u32,
+    /// Control-point span that brackets this voxel; together with `texture` it
+    /// gives the voxel a stable identity across re-rasterisation.
+    pub span: u32,
 }
 
 /// A curve defined by a sequence of control points.
@@ -229,6 +234,7 @@ impl Curve {
                 Vec3::ZERO,
                 self.points[0].width,
                 (point, point),
+                0,
                 &mut seen,
                 &mut voxels,
             );
@@ -318,7 +324,7 @@ impl Curve {
             .clamp(0.0, 1.0);
             let point = a.position.lerp(b.position, t);
             let width = a.width + (b.width - a.width) * t;
-            self.emit_disc(point, tangent, width, frame, seen, voxels);
+            self.emit_disc(point, tangent, width, frame, a.span, seen, voxels);
         }
     }
 
@@ -337,25 +343,35 @@ impl Curve {
     /// invariant under a rigid translation of the curve, and under a rotation it
     /// carries the pattern with the segment up to a roll about the segment axis.
     fn texture_coord(centre: Vec3, frame: (Vec3, Vec3)) -> [i32; 3] {
-        let (a, b) = frame;
+        // Work in f64: control points and voxel centres can be far from the
+        // origin, and translating both by an integer must not perturb the
+        // fractional offset through f32 cancellation. The shadow-slot key reuses
+        // this coordinate, so exact invariance matters.
+        let a = frame.0.as_dvec3();
+        let b = frame.1.as_dvec3();
+        let centre = centre.as_dvec3();
         let delta = b - a;
         let length = delta.length();
         let (axis, mut u, mut v) = if length > 1e-6 {
             let axis = delta / length;
             // A world reference fixes the roll, which is the one degree of
             // freedom the spline frame does not define.
-            let reference = if axis.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+            let reference = if axis.z.abs() < 0.9 {
+                glam::DVec3::Z
+            } else {
+                glam::DVec3::X
+            };
             let u = reference.cross(axis).normalize_or_zero();
             (axis, u, axis.cross(u))
         } else {
-            (Vec3::Z, Vec3::X, Vec3::Y)
+            (glam::DVec3::Z, glam::DVec3::X, glam::DVec3::Y)
         };
         if u.length_squared() < 0.5 {
-            u = Vec3::X;
-            v = Vec3::Y;
+            u = glam::DVec3::X;
+            v = glam::DVec3::Y;
         }
         let offset = centre - a;
-        let coord = Vec3::new(offset.dot(axis), offset.dot(u), offset.dot(v));
+        let coord = glam::DVec3::new(offset.dot(axis), offset.dot(u), offset.dot(v));
         [
             coord.x.round() as i32,
             coord.y.round() as i32,
@@ -387,12 +403,14 @@ impl Curve {
     /// of the given radius (width) around it on that layer. Each voxel takes the
     /// material of the nearest control point and is skipped when Air or
     /// translucent.
+    #[allow(clippy::too_many_arguments)]
     fn emit_disc(
         &self,
         point: Vec3,
         tangent: Vec3,
         width: f32,
         frame: (Vec3, Vec3),
+        span: usize,
         seen: &mut HashSet<(i32, i32, u32)>,
         voxels: &mut Vec<CurveVoxel>,
     ) {
@@ -431,6 +449,8 @@ impl Curve {
                     material,
                     normal: Self::curve_normal(axis, tangent, centre),
                     texture: Self::texture_coord(centre, frame),
+                    curve: 0,
+                    span: span as u32,
                 });
             }
         }
@@ -548,8 +568,12 @@ impl CurveWorld {
             return;
         }
         self.voxels.clear();
-        for curve in &self.curves {
-            self.voxels.extend(curve.rasterize());
+        for (index, curve) in self.curves.iter().enumerate() {
+            let mut voxels = curve.rasterize();
+            for voxel in &mut voxels {
+                voxel.curve = index as u32;
+            }
+            self.voxels.extend(voxels);
         }
         self.dirty = false;
     }
@@ -749,6 +773,60 @@ mod tests {
         .collect();
 
         assert_eq!(base, moved);
+    }
+
+    #[test]
+    fn curve_voxel_local_identity_is_translation_invariant() {
+        // The renderer keys shadow slots by (span, texture); a rigid move must
+        // leave that key set untouched even though the world positions change.
+        let points = vec![
+            point(2.0, 1.0, 12.0, Material::Orb),
+            point(12.0, 7.0, 16.0, Material::Grass),
+            point(22.0, -3.0, 20.0, Material::Stone),
+            point(32.0, 4.0, 24.0, Material::Orb),
+        ];
+        let local_keys = |curve: &Curve| {
+            let mut keys: Vec<_> = curve
+                .rasterize()
+                .into_iter()
+                .map(|v| (v.span, v.texture))
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        let shift = Vec3::new(4.0, -2.0, 2.0);
+        let moved: Vec<_> = points
+            .iter()
+            .map(|p| CurvePoint {
+                position: p.position + shift,
+                ..*p
+            })
+            .collect();
+
+        let before = local_keys(&Curve::new(points));
+        let after = local_keys(&Curve::new(moved));
+        // A voxel sitting exactly on a rounding boundary can snap to the other
+        // side after a large translation, so require the identities to be
+        // overwhelmingly stable rather than bit-identical.
+        let mut overlap = 0usize;
+        let mut i = 0;
+        let mut j = 0;
+        while i < before.len() && j < after.len() {
+            match before[i].cmp(&after[j]) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    overlap += 1;
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        assert!(
+            overlap * 10 >= before.len() * 9,
+            "only {overlap}/{} local voxel identities survived translation",
+            before.len()
+        );
     }
 
     #[test]

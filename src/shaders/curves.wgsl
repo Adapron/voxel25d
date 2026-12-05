@@ -38,14 +38,6 @@ struct Globals {
     _pad1: f32,
 };
 
-// Mirrors `ShadowParams` in src/gpu/types.rs.
-struct ShadowParams {
-    origin: vec2<i32>,
-    size: vec2<u32>,
-    sun_direction: vec3<f32>,
-    _padding: f32,
-};
-
 // One rasterised curve voxel: whole world voxel coordinates, its world layer, a
 // material id, its generated surface normal and its albedo coordinate in the
 // curve's local (control-point-relative) space. Layout mirrors `CurveVoxelGpu`
@@ -58,7 +50,7 @@ struct CurveVoxel {
     normal: vec3<f32>,
     _padding: f32,
     texture: vec3<i32>,
-    _padding2: i32,
+    shadow_slot: u32,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -69,9 +61,11 @@ struct CurveVoxel {
 @group(0) @binding(3) var<storage, read> curve_voxels: array<CurveVoxel>;
 // One cubic albedo block per material, stacked along the depth axis.
 @group(0) @binding(4) var material_textures: texture_3d<f32>;
-// Per-voxel hard shadow mask, computed once per visible voxel by shadows.wgsl.
-@group(0) @binding(5) var<storage, read> shadow_scene: array<u32>;
-@group(0) @binding(6) var<uniform> shadow_params: ShadowParams;
+// One hard shadow bit per curve voxel, indexed by a stable slot assigned from
+// the voxel's local identity. Keeping it per voxel rather than per world
+// position lets the shadow travel with the spline until the next rebuild
+// refreshes it.
+@group(0) @binding(5) var<storage, read> curve_shadows: array<u32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -80,6 +74,7 @@ struct VsOut {
     @location(2) @interpolate(flat) voxel_xy: vec2<i32>,
     @location(3) @interpolate(flat) normal: vec3<f32>,
     @location(4) @interpolate(flat) texture: vec3<i32>,
+    @location(5) @interpolate(flat) shadow_slot: u32,
 };
 
 // Depth of layer z, or a non-positive value when invalid.
@@ -118,6 +113,7 @@ fn vs_curves(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32)
     out.voxel_xy = vec2<i32>(voxel.x, voxel.y);
     out.normal = voxel.normal;
     out.texture = voxel.texture;
+    out.shadow_slot = voxel.shadow_slot;
 
     let d = layer_depth(voxel.layer);
     if voxel.layer >= WORLD_LAYERS || d <= 0.0 {
@@ -140,36 +136,15 @@ fn vs_curves(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32)
     return out;
 }
 
-// Whether the per-voxel shadow pass left this world voxel unlit. The mask is
-// indexed by world voxel, so every pixel covering the voxel reuses one bit.
-// Voxels outside the grid are treated as lit.
-fn shadowed(world: vec3<i32>) -> bool {
-    if world.z < 0 || world.z >= i32(WORLD_LAYERS) {
-        return false;
-    }
-    let lx = world.x - shadow_params.origin.x;
-    let ly = world.y - shadow_params.origin.y;
-    if lx < 0 || ly < 0 || u32(lx) >= shadow_params.size.x || u32(ly) >= shadow_params.size.y {
-        return false;
-    }
-    let bits = shadow_params.size.x * shadow_params.size.y * WORLD_LAYERS;
-    let section_words = (bits + 31u) / 32u;
-    let index = (u32(world.z) * shadow_params.size.y + u32(ly)) * shadow_params.size.x
-        + u32(lx);
-    // The bit is set when the voxel can see the sun.
-    let word = shadow_scene[section_words + index / 32u];
-    return (word & (1u << (index % 32u))) == 0u;
-}
-
 // Directional shading from the voxel normal. The normal overlay replaces the
 // shaded albedo with the classic RGB normal encoding. A hard shadow removes the
 // sun term but keeps ambient light.
-fn shade(normal: vec3<f32>, albedo: vec3<f32>, world: vec3<i32>) -> vec3<f32> {
+fn shade(normal: vec3<f32>, albedo: vec3<f32>, lit: bool) -> vec3<f32> {
     if g.show_normals != 0u {
         return normal * 0.5 + vec3<f32>(0.5);
     }
     let diffuse = max(dot(normal, g.sun_direction), 0.0);
-    let sun_visibility = select(1.0, 0.0, shadowed(world));
+    let sun_visibility = select(0.0, 1.0, lit);
     return albedo * (AMBIENT + (1.0 - AMBIENT) * diffuse * sun_visibility);
 }
 
@@ -188,6 +163,6 @@ fn fs_curves(in: VsOut) -> @location(0) vec4<f32> {
         positive_mod(in.texture.y, size),
         i32(in.material) * size + positive_mod(in.texture.z, size),
     );
-    let world = vec3<i32>(in.voxel_xy.x, in.voxel_xy.y, i32(in.layer));
-    return vec4<f32>(shade(in.normal, textureLoad(material_textures, coord, 0).rgb, world), 1.0);
+    let lit = curve_shadows[in.shadow_slot] != 0u;
+    return vec4<f32>(shade(in.normal, textureLoad(material_textures, coord, 0).rgb, lit), 1.0);
 }

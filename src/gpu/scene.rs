@@ -19,6 +19,57 @@ use super::types::{
     ObjectVolumeGpu, RotateParams, VolumeGpu, VolumeShared, VoxelInstanceGpu,
 };
 
+/// Local identity of a curve voxel. The segment span and the control-point
+/// relative texture coordinate survive translation and most deformations, so a
+/// voxel keeps its shadow slot even when the rasterised list is reordered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CurveShadowKey {
+    curve: u32,
+    span: u32,
+    texture: [i32; 3],
+}
+
+impl CurveShadowKey {
+    fn of(voxel: &CurveVoxel) -> Self {
+        Self {
+            curve: voxel.curve,
+            span: voxel.span,
+            texture: voxel.texture,
+        }
+    }
+}
+
+/// Persistent curve-voxel identity -> shadow-slot map. Slots are never reused
+/// while the renderer lives, so a voxel that disappears and reappears (for
+/// example when a control point oscillates) recovers its previous shadow bit.
+#[derive(Default)]
+struct CurveShadowSlots {
+    slots: HashMap<CurveShadowKey, u32>,
+    next: u32,
+}
+
+impl CurveShadowSlots {
+    /// Assigns a slot to every voxel, allocating new slots in list order.
+    /// Returns the slots plus the first slot allocated by this call.
+    fn assign(&mut self, voxels: &[CurveVoxel]) -> (Vec<u32>, u32) {
+        let first_new = self.next;
+        let slots = voxels
+            .iter()
+            .map(|voxel| {
+                *self
+                    .slots
+                    .entry(CurveShadowKey::of(voxel))
+                    .or_insert_with(|| {
+                        let slot = self.next;
+                        self.next += 1;
+                        slot
+                    })
+            })
+            .collect();
+        (slots, first_new)
+    }
+}
+
 pub(super) struct Scene {
     pub chunks: HashMap<ChunkPos, VolumeGpu>,
     /// Deterministic chunk draw order (sorted by position). Each chunk's
@@ -49,12 +100,22 @@ pub(super) struct Scene {
     pub voxel_instances_buffer: wgpu::Buffer,
     voxel_instance_capacity: usize,
     pub curve_voxels_buffer: wgpu::Buffer,
+    /// One shadow bit per stable curve-voxel slot. Slots outlive a
+    /// re-rasterisation so a moved spline keeps its shadows.
+    pub curve_shadows_buffer: wgpu::Buffer,
     curve_voxel_capacity: usize,
+    curve_shadow_capacity: usize,
+    /// Stable shadow slot per curve-voxel identity. Keeping the mapping in the
+    /// renderer preserves a voxel's shadow bit when the curve is re-rasterised
+    /// into a different list index.
+    curve_shadow_slots: CurveShadowSlots,
     pub curve_voxel_count: usize,
     pub curve_revision: u64,
     /// World-space AABB of the rasterised curve voxels, or `None` when empty.
     pub curve_bounds: Option<[i32; 4]>,
     pub visible_chunks: usize,
+    /// All-lit texture bound as the local shadow slot of every terrain chunk.
+    shadow_placeholder: wgpu::TextureView,
     volume_layout: wgpu::BindGroupLayout,
     compute_layout: wgpu::BindGroupLayout,
     compute_pipeline: wgpu::ComputePipeline,
@@ -65,6 +126,9 @@ pub(super) struct Scene {
     /// renderer exists; rotated object volumes build their shadow bind group
     /// from it.
     shadow_object_layout: Option<wgpu::BindGroupLayout>,
+    /// Group 1 layout of the shadow harvest pass, also set once the shadow
+    /// renderer exists.
+    harvest_layout: Option<wgpu::BindGroupLayout>,
 }
 
 /// Chunk volumes retained for reuse. New chunks are generated at most one per
@@ -74,7 +138,12 @@ pub(super) struct Scene {
 const CHUNK_POOL_LIMIT: usize = 32;
 
 impl Scene {
-    pub fn new(device: &wgpu::Device, layouts: &BindLayouts, pipelines: &Pipelines) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layouts: &BindLayouts,
+        pipelines: &Pipelines,
+    ) -> Self {
         Self {
             chunks: HashMap::new(),
             chunk_order: Vec::new(),
@@ -94,11 +163,19 @@ impl Scene {
                 device,
                 INITIAL_CURVE_VOXEL_CAPACITY,
             ),
+            curve_shadows_buffer: resources::curve_shadow_buffer(
+                device,
+                queue,
+                INITIAL_CURVE_VOXEL_CAPACITY,
+            ),
             curve_voxel_capacity: INITIAL_CURVE_VOXEL_CAPACITY,
+            curve_shadow_capacity: INITIAL_CURVE_VOXEL_CAPACITY,
+            curve_shadow_slots: CurveShadowSlots::default(),
             curve_voxel_count: 0,
             curve_revision: u64::MAX,
             curve_bounds: None,
             visible_chunks: 0,
+            shadow_placeholder: resources::shadow_placeholder(device, queue),
             volume_layout: layouts.volume.clone(),
             compute_layout: layouts.compute.clone(),
             compute_pipeline: pipelines.compute.clone(),
@@ -106,6 +183,7 @@ impl Scene {
             rotate_dest_layout: layouts.rotate_dest.clone(),
             rotate_pipeline: pipelines.rotate.clone(),
             shadow_object_layout: None,
+            harvest_layout: None,
         }
     }
 
@@ -117,8 +195,10 @@ impl Scene {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         shadow_object_layout: &wgpu::BindGroupLayout,
+        harvest_layout: &wgpu::BindGroupLayout,
     ) {
         self.shadow_object_layout = Some(shadow_object_layout.clone());
+        self.harvest_layout = Some(harvest_layout.clone());
         for kind in ObjectType::all() {
             let source = resources::object_source(device, queue, &self.rotate_source_layout, kind);
             self.object_sources.insert(kind, source);
@@ -193,6 +273,9 @@ impl Scene {
         let Some(shadow_layout) = self.shadow_object_layout.clone() else {
             return false;
         };
+        let Some(harvest_layout) = self.harvest_layout.clone() else {
+            return false;
+        };
         let kinds: Vec<ObjectType> = objects.objects().iter().map(|object| object.kind).collect();
         if self.object_volumes.len() == kinds.len()
             && self
@@ -205,12 +288,15 @@ impl Scene {
         }
         self.object_volumes.clear();
         for kind in kinds {
+            let source = &self.object_sources[&kind];
             self.object_volumes.push(resources::rotated_object_volume(
                 device,
                 queue,
                 &self.volume_layout,
                 &shadow_layout,
                 &self.rotate_dest_layout,
+                &harvest_layout,
+                source,
                 kind,
             ));
         }
@@ -267,6 +353,7 @@ impl Scene {
             volume_layout: &self.volume_layout,
             compute_bind_layout: &self.compute_layout,
             compute_pipeline: &self.compute_pipeline,
+            shadow_placeholder: &self.shadow_placeholder,
         };
         let missing = missing_chunk_positions(&self.chunks, centre, x0, x1, y0, y1);
         for pos in missing.into_iter().take(CHUNK_GENERATIONS_PER_FRAME) {
@@ -391,10 +478,12 @@ impl Scene {
         if voxels.is_empty() {
             return false;
         }
-        let grew = self.ensure_curve_capacity(device, voxels.len());
+        let mut grew = self.ensure_curve_capacity(device, voxels.len());
+        let (slots, first_new_slot) = self.curve_shadow_slots.assign(voxels);
         let gpu: Vec<CurveVoxelGpu> = voxels
             .iter()
-            .map(|voxel| CurveVoxelGpu {
+            .zip(slots)
+            .map(|(voxel, slot)| CurveVoxelGpu {
                 x: voxel.x,
                 y: voxel.y,
                 layer: voxel.layer,
@@ -402,10 +491,28 @@ impl Scene {
                 normal: voxel.normal,
                 _padding: 0.0,
                 texture: voxel.texture,
-                _padding2: 0,
+                shadow_slot: slot,
             })
             .collect();
         queue.write_buffer(&self.curve_voxels_buffer, 0, bytemuck::cast_slice(&gpu));
+        let new_slots = self.curve_shadow_slots.next - first_new_slot;
+        if new_slots > 0 {
+            let needed = self.curve_shadow_slots.next as usize;
+            if needed > self.curve_shadow_capacity {
+                let capacity = needed.next_power_of_two().max(INITIAL_CURVE_VOXEL_CAPACITY);
+                self.curve_shadows_buffer = resources::curve_shadow_buffer(device, queue, capacity);
+                self.curve_shadow_capacity = capacity;
+                grew = true;
+            } else {
+                // New slots have no harvested shadow yet; start them lit.
+                let lit = vec![1u32; new_slots as usize];
+                queue.write_buffer(
+                    &self.curve_shadows_buffer,
+                    (first_new_slot as usize * std::mem::size_of::<u32>()) as u64,
+                    bytemuck::cast_slice(&lit),
+                );
+            }
+        }
         grew
     }
 
@@ -558,5 +665,72 @@ mod tests {
         assert_eq!(take_chunk_slot(&mut region, &mut free), 0);
         assert_eq!(region, 2);
         assert_eq!(take_chunk_slot(&mut region, &mut free), 2);
+    }
+
+    #[test]
+    fn curve_shadow_slots_follow_local_identity_across_moves() {
+        use glam::Vec3;
+        use voxel25d::curves::{Curve, CurvePoint};
+        use voxel25d::world::Material;
+
+        let points: Vec<_> = [
+            (2.0, 1.0, 12.0),
+            (12.0, 7.0, 16.0),
+            (22.0, -3.0, 20.0),
+            (32.0, 4.0, 24.0),
+        ]
+        .into_iter()
+        .map(|(x, y, z)| CurvePoint::new(Vec3::new(x, y, z), Material::Orb))
+        .collect();
+        let mut world = CurveWorld::new();
+        world.add(Curve::new(points));
+        let mut slots = CurveShadowSlots::default();
+
+        let (first, _) = {
+            let voxels = world.voxels();
+            slots.assign(voxels)
+        };
+        let previous: HashMap<_, _> = world
+            .voxels()
+            .iter()
+            .zip(&first)
+            .map(|(voxel, slot)| (CurveShadowKey::of(voxel), *slot))
+            .collect();
+
+        let shift = Vec3::new(4.0, -2.0, 2.0);
+        for point in 0..4 {
+            assert!(world.translate_point(0, point, shift));
+        }
+        let (moved, first_new) = {
+            let voxels = world.voxels();
+            slots.assign(voxels)
+        };
+        assert!(first_new > 0, "moving the spline allocates new slots");
+        let mut retained = 0;
+        for (voxel, slot) in world.voxels().iter().zip(moved) {
+            if let Some(old) = previous.get(&CurveShadowKey::of(voxel)) {
+                assert_eq!(*old, slot, "a moved voxel changed its shadow slot");
+                retained += 1;
+            }
+        }
+        assert!(
+            retained * 10 >= previous.len() * 9,
+            "only {retained}/{} curve shadow slots survived a move",
+            previous.len()
+        );
+
+        // Returning to the original pose must recover the exact same slots.
+        for point in 0..4 {
+            assert!(world.translate_point(0, point, -shift));
+        }
+        let (returned, _) = {
+            let voxels = world.voxels();
+            slots.assign(voxels)
+        };
+        for (voxel, slot) in world.voxels().iter().zip(returned) {
+            if let Some(old) = previous.get(&CurveShadowKey::of(voxel)) {
+                assert_eq!(*old, slot);
+            }
+        }
     }
 }

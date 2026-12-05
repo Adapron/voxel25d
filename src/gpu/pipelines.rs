@@ -345,6 +345,7 @@ pub(super) struct Pipelines {
     pub curve: wgpu::RenderPipeline,
     pub compute: wgpu::ComputePipeline,
     pub text: wgpu::RenderPipeline,
+    pub panel: wgpu::RenderPipeline,
     pub graph: wgpu::RenderPipeline,
     pub blit: wgpu::RenderPipeline,
     pub text_layout: wgpu::BindGroupLayout,
@@ -506,6 +507,16 @@ impl Pipelines {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -515,9 +526,19 @@ impl Pipelines {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 1,
+                    binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -539,6 +560,36 @@ impl Pipelines {
             fragment: Some(wgpu::FragmentState {
                 module: &shaders.text,
                 entry_point: Some("fs_text"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        // The debug panel is the same pass's background: one full-screen
+        // triangle, discarded outside the panel rectangle.
+        let panel_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("text panel pipeline"),
+            layout: Some(&text_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shaders.text,
+                entry_point: Some("vs_panel"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shaders.text,
+                entry_point: Some("fs_panel"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
@@ -676,6 +727,7 @@ impl Pipelines {
             curve: curve_pipeline,
             compute: compute_pipeline,
             text: text_pipeline,
+            panel: panel_pipeline,
             graph: graph_pipeline,
             blit: blit_pipeline,
             text_layout: text_bind_layout,

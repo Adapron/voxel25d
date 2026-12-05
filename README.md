@@ -68,22 +68,47 @@ Example:
 PROFILE 1920x1004 | 47.0 fps | mode=Mailbox latency=1 | render=24207us sync=45us upload=248us surface=18925us encode=618us submit=4027us present=339us graph=0us | chunks=49 loaded/28 visible | draws=28 opaque/28 transparent/1 curve | instances=1708 opaque/1708 transparent/2300 curve voxels | shadow cpu=180us gpu=0us gpu_total=0us batches=412 cols=8000 left=17600 stage=rays jobs=53
 ```
 
+### Debug panel
+
+The debug panel is shown by default in the top-left corner; press `F4` to toggle
+it. It is a retained list of text lines drawn by the shared glyph-atlas renderer
+(`src/gpu/text.rs`, `src/shaders/text.wgsl`), so it supports arbitrary ASCII,
+multiple lines, per-line scale and colour, and real-viewport placement and
+clipping. It shows:
+
+- smoothed FPS plus average `dt_us` and `render_us` in milliseconds;
+- `dt_us` and `render_us` average, p95 and max over the last 120 frames;
+- loaded and viewport-visible chunk counts;
+- opaque, transparent and curve draw calls and instance/voxel counts;
+- camera `x`, `y`, zoom and the debug focus layer (`F4` toggles the panel,
+  `,` / `.` move the focus layer);
+- the containing chunk coordinate and the camera's voxel coordinate;
+- incremental shadow state: stage, columns covered this frame, columns still
+  queued, batch count, completed jobs and cumulative measured GPU time;
+- present mode, frame latency and the current surface size.
+
+The panel only uploads when its text or the viewport changes, and hidden panels
+do no layout, upload or draw work. It moves the FPS readout that used to be a
+separate hardcoded blitter.
+
 ### Frame-time graph
 
-Press `F3` (or start with `--frame-graph`) to show a compact graph under the FPS
-text. It keeps the last 120 frames (`FRAME_HISTORY`, about 2 s at 60 FPS) and
-draws one stacked bar per frame, oldest on the left. Bar segments are the CPU
-stages measured inside `Renderer::render` (`sync`, `upload`, `surface`, `encode`,
-`submit`, `present`, shadow-CPU scheduling), plus unattributed render time
+Press `F3` (or start with `--frame-graph`) to show a compact graph below the
+debug panel (or directly below the top edge when the panel is hidden). It keeps
+the last 120 frames (`FRAME_HISTORY`, about 2 s at 60 FPS) and draws one stacked
+bar per frame, oldest on the left. Bar segments are the CPU stages measured
+inside `Renderer::render` (`sync`, `upload`, `surface`, `encode`, `submit`,
+`present`, shadow-CPU scheduling), plus unattributed render time
 (`other_render_us`) and time spent outside `render` (`outside_render_us`), so a
 bar's total is `max(dt_us, render_us)`. A light horizontal line marks the
 16.67 ms (60 FPS) budget, a red cap marks frames where `render_us > dt_us`, and a
-yellow dash marks the measured shadow-GPU duration when `--shadow-sync` is on.
+lime marker marks the measured shadow-GPU duration when `--shadow-sync` is on.
 The numeric label at the top is the Y-scale in milliseconds. A legend under the
-plot shows a coloured square, a colon and the source name for every segment and
-marker. The panel is positioned from the real viewport, so it follows window
-resizes. It is drawn by
-`src/shaders/graph.wgsl` from a small per-frame storage buffer; no
+plot shows a coloured square plus the source name for every segment and marker.
+The scale label and legend names are drawn by the same shared text renderer as
+the debug panel; `graph.wgsl` only draws the panel, bars, grid, reference line
+and legend squares. The panel is positioned from the real viewport, so it
+follows window resizes. It is drawn from a small per-frame storage buffer; no
 full-resolution texture is uploaded per frame. Its CPU cost is reported
 separately as `graph_us` in the `PROFILE` line and is also included in
 `upload_us`/`encode_us`. Because the graph draws the samples collected before the
@@ -166,10 +191,15 @@ The GPU implementation is split into focused modules under `src/gpu/`:
   and text render passes. This is the place to add or change a frame pass.
 - `src/gpu/resources.rs` creates and rebuilds GPU buffers, textures, bind groups,
   object resources, and chunk resources.
-- `src/gpu/text.rs` owns text-atlas creation and FPS text rasterization.
-- `src/gpu/graph.rs` owns the frame-time graph's uniform, per-frame storage
-  buffer, bind group and uploads; `src/shaders/graph.wgsl` draws the stacked
-  bars, reference line and scale.
+- `src/gpu/text.rs` owns the reusable text renderer: it bakes the bundled
+  monospace face into one glyph atlas, lays retained `TextLine`s out into glyph
+  quads, and owns the shared instance/uniform buffers and the panel/text
+  pipelines. `src/shaders/text.wgsl` draws the panel and the glyphs.
+- `src/gpu/debug.rs` builds the debug panel's text lines from the frame history,
+  the current `RenderProfile`, chunk counts and the camera. `src/gpu/graph.rs`
+  owns the frame-time graph's uniform, per-frame storage buffer, bind group,
+  panel layout and text lines; `src/shaders/graph.wgsl` draws the stacked bars,
+  reference line and legend squares.
 - `src/gpu/types.rs` holds shared constants and CPU-layout mirror structs used
   across GPU resource and pass code.
 - `src/profile.rs` holds the pure `FrameSample`/`FrameHistory` model, percentiles,
@@ -193,6 +223,8 @@ shadow pacing/queue logic in `shadows.rs` rather than growing `gpu.rs`.
 | `P`               | Toggle pixel snapping (on by default), for comparing shimmer |
 | `N`               | Toggle the normal overlay                           |
 | `F3`              | Toggle the frame-time graph                         |
+| `F4`              | Toggle the debug panel                              |
+| `,` / `.`         | Move the debug focus layer down / up                |
 | `[` / `]`         | Rotate the sun direction (hold to sweep continuously) |
 | `Esc`             | Quit                                                |
 

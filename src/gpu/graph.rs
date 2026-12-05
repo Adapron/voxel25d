@@ -1,9 +1,10 @@
-//! In-app frame-time graph resources.
+//! In-app frame-time graph resources and layout.
 //!
 //! A small uniform places the panel from the real viewport and a storage buffer
 //! holds one stacked sample per frame; `graph.wgsl` rasterizes the bars, the
-//! 16.67 ms reference line and a numeric scale. No full-resolution CPU texture
-//! is uploaded per frame.
+//! 16.67 ms reference line and the legend squares. The scale label and legend
+//! names are emitted through the shared text renderer, so this module also
+//! describes their pixel positions and returns them as [`TextLine`]s.
 
 use glam::Vec2;
 
@@ -12,16 +13,135 @@ use voxel25d::profile::{
 };
 
 use super::pipelines::Pipelines;
+use super::text::TextLine;
 use super::types::{GraphParams, GraphSampleGpu};
 
-/// Distance from the top of the window to the panel, leaving room for the FPS
-/// text panel above it.
-const PANEL_TOP: f32 = 44.0;
 const PANEL_LEFT: f32 = 6.0;
 const PANEL_MAX_WIDTH: f32 = 384.0;
 const PANEL_MAX_HEIGHT: f32 = 232.0;
 const PANEL_MIN_WIDTH: f32 = 280.0;
 const PANEL_MIN_HEIGHT: f32 = 168.0;
+/// Space between the graph panel and whatever is above it.
+pub const PANEL_GAP: f32 = 6.0;
+
+pub const LEGEND_COLS: usize = 3;
+pub const LEGEND_ROWS: usize = 4;
+pub const LEGEND_ITEMS: usize = 12;
+/// Must match `LEGEND_ROW_H` in `graph.wgsl`.
+pub const LEGEND_ROW_H: f32 = 15.0;
+
+const LABEL_SCALE: f32 = 0.42;
+const LEGEND_SCALE: f32 = 0.40;
+const LABEL_COLOR: [f32; 4] = [0.92, 0.95, 1.0, 1.0];
+
+pub struct LegendItem {
+    pub name: &'static str,
+    pub color: [f32; 3],
+}
+
+/// Legend order matches the shader's item indices.
+pub const LEGEND: [LegendItem; LEGEND_ITEMS] = [
+    LegendItem {
+        name: "SYNC",
+        color: [0.231, 0.510, 0.965],
+    },
+    LegendItem {
+        name: "UPLOAD",
+        color: [0.024, 0.714, 0.831],
+    },
+    LegendItem {
+        name: "SURFACE",
+        color: [0.961, 0.620, 0.043],
+    },
+    LegendItem {
+        name: "ENCODE",
+        color: [0.133, 0.773, 0.369],
+    },
+    LegendItem {
+        name: "SUBMIT",
+        color: [0.925, 0.282, 0.600],
+    },
+    LegendItem {
+        name: "PRESENT",
+        color: [0.918, 0.702, 0.031],
+    },
+    LegendItem {
+        name: "SHADOW",
+        color: [0.659, 0.333, 0.969],
+    },
+    LegendItem {
+        name: "OTHER",
+        color: [0.580, 0.639, 0.722],
+    },
+    LegendItem {
+        name: "OUTSIDE",
+        color: [0.118, 0.227, 0.373],
+    },
+    LegendItem {
+        name: "BUDGET",
+        color: [0.90, 0.90, 0.90],
+    },
+    LegendItem {
+        name: "OVER",
+        color: [1.0, 0.2, 0.2],
+    },
+    LegendItem {
+        name: "GPU",
+        color: [0.639, 0.902, 0.208],
+    },
+];
+
+/// Where the graph panel and its contents were placed this frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphLayout {
+    pub origin: [f32; 2],
+    pub size: [f32; 2],
+    /// Plot rectangle `(left, top, right, bottom)` in pixels.
+    pub plot: [f32; 4],
+    pub legend_top: f32,
+    pub label: String,
+}
+
+impl GraphLayout {
+    pub fn clip(&self) -> [f32; 4] {
+        [
+            self.origin[0],
+            self.origin[1],
+            self.origin[0] + self.size[0],
+            self.origin[1] + self.size[1],
+        ]
+    }
+
+    /// Scale label plus one name per legend item, ready for the text renderer.
+    pub fn text_lines(&self) -> Vec<TextLine> {
+        let clip = self.clip();
+        let mut lines = Vec::with_capacity(1 + LEGEND_ITEMS);
+        lines.push(
+            TextLine::new(
+                Vec2::new(self.plot[0], self.origin[1] + 5.0),
+                LABEL_SCALE,
+                LABEL_COLOR,
+                self.label.clone(),
+            )
+            .with_clip(clip),
+        );
+        let col_w = (self.plot[2] - self.plot[0]) / LEGEND_COLS as f32;
+        for (index, item) in LEGEND.iter().enumerate() {
+            let x = self.plot[0] + (index % LEGEND_COLS) as f32 * col_w + 10.0;
+            let y = self.legend_top + (index / LEGEND_COLS) as f32 * LEGEND_ROW_H - 1.0;
+            lines.push(
+                TextLine::new(
+                    Vec2::new(x, y),
+                    LEGEND_SCALE,
+                    [item.color[0], item.color[1], item.color[2], 1.0],
+                    format!(": {}", item.name),
+                )
+                .with_clip(clip),
+            );
+        }
+        lines
+    }
+}
 
 /// The graph's uniform, storage buffer, bind group and pipeline.
 pub(super) struct GraphOverlay {
@@ -67,56 +187,73 @@ impl GraphOverlay {
         }
     }
 
-    /// Uploads the history and returns whether the graph pass should run. The
-    /// panel is placed from `viewport`, so it follows any window size.
+    /// Uploads the history and returns the panel layout, or `None` when hidden
+    /// or when the space below `panel_top` is too small for a readable panel.
     pub fn sync(
         &mut self,
         queue: &wgpu::Queue,
         history: &FrameHistory,
         viewport: Vec2,
+        panel_top: f32,
         visible: bool,
-    ) -> bool {
-        let Some(params) = graph_params(history, viewport, visible) else {
-            return false;
-        };
+    ) -> Option<GraphLayout> {
+        let (params, layout) = graph_params(history, viewport, panel_top, visible)?;
 
         let gpu_samples: Vec<GraphSampleGpu> = history.iter().map(sample_to_gpu).collect();
         if !gpu_samples.is_empty() {
             queue.write_buffer(&self.samples, 0, bytemuck::cast_slice(&gpu_samples));
         }
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
-        true
+        Some(layout)
     }
 }
 
-/// Builds the panel uniform, or `None` when the graph is hidden or the window is
-/// too small to show a readable panel.
-fn graph_params(history: &FrameHistory, viewport: Vec2, visible: bool) -> Option<GraphParams> {
-    if !visible {
+/// Builds the panel uniform and layout, or `None` when the graph is hidden or
+/// the window is too small to show a readable panel below `panel_top`.
+fn graph_params(
+    history: &FrameHistory,
+    viewport: Vec2,
+    panel_top: f32,
+    visible: bool,
+) -> Option<(GraphParams, GraphLayout)> {
+    if !visible || !panel_top.is_finite() {
         return None;
     }
     let width = (viewport.x - PANEL_LEFT * 2.0).min(PANEL_MAX_WIDTH);
-    let height = (viewport.y - PANEL_TOP - 8.0).min(PANEL_MAX_HEIGHT);
+    let height = (viewport.y - panel_top - 8.0).min(PANEL_MAX_HEIGHT);
     if width < PANEL_MIN_WIDTH || height < PANEL_MIN_HEIGHT {
         return None;
     }
 
     let max_total_us = history.iter().map(|s| s.bar_total_us()).max().unwrap_or(0);
     let scale_us = nice_scale_us(max_total_us, FRAME_BUDGET_60_US);
-    let (label_lo, label_len) = pack_label(&format!("{:.1}ms", scale_us as f64 / 1000.0));
+    let label = format!("{:.1} ms", scale_us as f64 / 1000.0);
 
-    Some(GraphParams {
+    let plot_left = PANEL_LEFT + 8.0;
+    let plot_right = PANEL_LEFT + width - 8.0;
+    let plot_top = panel_top + 24.0;
+    let legend_h = LEGEND_ROWS as f32 * LEGEND_ROW_H + 4.0;
+    let plot_bottom = panel_top + height - legend_h - 4.0;
+
+    let params = GraphParams {
         viewport: viewport.to_array(),
-        panel_origin: [PANEL_LEFT, PANEL_TOP],
+        panel_origin: [PANEL_LEFT, panel_top],
         panel_size: [width, height],
         count: history.len() as u32,
         scale_us: scale_us as f32,
         reference_us: FRAME_BUDGET_60_US as f32,
-        max_ms: scale_us as f32 / 1000.0,
-        label_len,
-        label_lo,
-        _padding: [0.0; 4],
-    })
+        _pad0: 0.0,
+        _pad1: 0.0,
+        _pad2: 0.0,
+    };
+    let layout = GraphLayout {
+        origin: [PANEL_LEFT, panel_top],
+        size: [width, height],
+        plot: [plot_left, plot_top, plot_right, plot_bottom],
+        legend_top: plot_bottom + 4.0,
+        label,
+    };
+    Some((params, layout))
 }
 
 /// Converts a sample into the shader's stacked-bar layout. `shadow_gpu_us` is
@@ -138,31 +275,6 @@ fn sample_to_gpu(sample: &FrameSample) -> GraphSampleGpu {
     }
 }
 
-/// Packs up to eight label characters into four-bit nibbles. Digits map to
-/// `0..=9`, `.` to `10`, `m` to `11` and `s` to `12`, matching `graph.wgsl`.
-fn pack_label(text: &str) -> (u32, u32) {
-    let mut packed = 0u32;
-    let mut len = 0u32;
-    for (index, ch) in text.chars().take(8).enumerate() {
-        let Some(nibble) = label_nibble(ch) else {
-            continue;
-        };
-        packed |= nibble << (index as u32 * 4);
-        len = index as u32 + 1;
-    }
-    (packed, len)
-}
-
-fn label_nibble(ch: char) -> Option<u32> {
-    match ch {
-        '0'..='9' => Some(ch as u32 - '0' as u32),
-        '.' => Some(10),
-        'm' => Some(11),
-        's' => Some(12),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,25 +292,6 @@ mod tests {
             shadow_cpu_us: 7,
             ..FrameSample::default()
         }
-    }
-
-    #[test]
-    fn labels_pack_into_nibbles() {
-        // "16.7ms" -> 1 6 . 7 m s
-        let (packed, len) = pack_label("16.7ms");
-        assert_eq!(len, 6);
-        assert_eq!(packed & 0xF, 1);
-        assert_eq!((packed >> 4) & 0xF, 6);
-        assert_eq!((packed >> 8) & 0xF, 10);
-        assert_eq!((packed >> 12) & 0xF, 7);
-        assert_eq!((packed >> 16) & 0xF, 11);
-        assert_eq!((packed >> 20) & 0xF, 12);
-    }
-
-    #[test]
-    fn labels_are_capped_at_eight_characters() {
-        let (_, len) = pack_label("1234567890");
-        assert_eq!(len, 8);
     }
 
     #[test]
@@ -233,11 +326,41 @@ mod tests {
     fn panel_is_hidden_when_toggled_off_or_too_small() {
         let mut history = FrameHistory::new();
         history.push(sample(16_800, 6_900));
-        assert!(graph_params(&history, Vec2::new(1280.0, 720.0), false).is_none());
-        assert!(graph_params(&history, Vec2::new(100.0, 100.0), true).is_none());
-        let params = graph_params(&history, Vec2::new(1280.0, 720.0), true).expect("visible");
+        assert!(graph_params(&history, Vec2::new(1280.0, 720.0), 220.0, false).is_none());
+        assert!(graph_params(&history, Vec2::new(100.0, 100.0), 6.0, true).is_none());
+        let (params, layout) =
+            graph_params(&history, Vec2::new(1280.0, 720.0), 220.0, true).expect("visible");
         assert_eq!(params.count, 1);
-        assert_eq!(params.panel_origin, [PANEL_LEFT, PANEL_TOP]);
+        assert_eq!(layout.origin, [PANEL_LEFT, 220.0]);
         assert!(params.scale_us >= FRAME_BUDGET_60_US as f32);
+        assert!(layout.plot[3] < 220.0 + layout.size[1]);
+    }
+
+    #[test]
+    fn text_lines_cover_the_scale_and_every_legend_item() {
+        let mut history = FrameHistory::new();
+        history.push(sample(16_800, 6_900));
+        let (_, layout) =
+            graph_params(&history, Vec2::new(1280.0, 720.0), 220.0, true).expect("visible");
+        let lines = layout.text_lines();
+        assert_eq!(lines.len(), 1 + LEGEND_ITEMS);
+        assert!(lines[0].text.ends_with(" ms"));
+        assert_eq!(lines[1].text, ": SYNC");
+        assert_eq!(lines[LEGEND_ITEMS].text, ": GPU");
+        for line in &lines {
+            assert_eq!(line.clip, layout.clip());
+        }
+    }
+
+    #[test]
+    fn legend_names_match_the_shader_item_order() {
+        let names: Vec<&str> = LEGEND.iter().map(|item| item.name).collect();
+        assert_eq!(
+            names,
+            [
+                "SYNC", "UPLOAD", "SURFACE", "ENCODE", "SUBMIT", "PRESENT", "SHADOW", "OTHER",
+                "OUTSIDE", "BUDGET", "OVER", "GPU"
+            ]
+        );
     }
 }

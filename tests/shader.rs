@@ -114,6 +114,34 @@ fn rust_and_wgsl_agree_on_material_texture_size() {
 }
 
 #[test]
+fn albedo_is_sampled_in_local_space() {
+    // A rigid volume maps the drawn voxel back into its own texture space, so
+    // translating or rotating a placed object cannot slide its texture.
+    for source in [
+        include_str!("../src/shaders/opaque.wgsl"),
+        include_str!("../src/shaders/transparent.wgsl"),
+    ] {
+        assert!(source.contains("fn texture_coord("));
+        assert!(source.contains("inverse: array<vec4<f32>, 3>"));
+        assert!(source.contains("volume.inverse"));
+        assert!(source.contains("volume.source_half"));
+        assert!(source.contains("volume.dest_half"));
+        assert!(source.contains("volume.texture_origin"));
+    }
+
+    // Curves carry their own control-point-relative coordinate instead of
+    // sampling the world position.
+    let curves = include_str!("../src/shaders/curves.wgsl");
+    assert!(curves.contains("texture: vec3<i32>"));
+    assert!(curves.contains("out.texture = voxel.texture;"));
+    assert!(curves.contains("positive_mod(in.texture.x, size)"));
+
+    // The shadow caster pass reads the same buffer, so its record must keep the
+    // same stride.
+    assert!(include_str!("../src/shaders/shadows.wgsl").contains("texture: vec3<i32>"));
+}
+
+#[test]
 fn opaque_shader_layer_stack_matches_rust() {
     let expected = format!(
         "const WORLD_LAYERS: u32 = {}u;",

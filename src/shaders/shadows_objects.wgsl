@@ -24,11 +24,16 @@ struct VoxelInstance {
     _padding: u32,
 };
 
-// Mirrors `VolumeUniform` in src/gpu/types.rs.
+// Mirrors `VolumeUniform` in src/gpu/types.rs. This pass only needs the prefix;
+// the rest is the draw pass's albedo transform.
 struct VolumeInfo {
     instance_start: u32,
     layer_count: u32,
     size: vec2<u32>,
+    inverse: array<vec4<f32>, 3>,
+    source_half: vec4<f32>,
+    dest_half: vec4<f32>,
+    texture_origin: vec4<f32>,
 };
 
 @group(0) @binding(0) var<storage, read_write> scene: array<atomic<u32>>;

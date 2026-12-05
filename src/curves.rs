@@ -73,7 +73,9 @@ impl CurvePoint {
 
 /// One opaque voxel produced by rasterising a curve. Coordinates are whole
 /// world voxels and `layer` is the world layer, so the renderer can project the
-/// voxel with the shared layer projection.
+/// voxel with the shared layer projection. `texture` is the voxel's albedo
+/// coordinate in the curve's local space, relative to its bracketing control
+/// points, so the material texture stays glued to the curve when it moves.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CurveVoxel {
     pub x: i32,
@@ -83,6 +85,8 @@ pub struct CurveVoxel {
     /// Surface normal of the curve tube at this voxel. See
     /// [`Curve::curve_normal`] for the method.
     pub normal: [f32; 3],
+    /// Repeating-texture coordinate, in whole voxel units of the segment frame.
+    pub texture: [i32; 3],
 }
 
 /// A curve defined by a sequence of control points.
@@ -91,11 +95,14 @@ pub struct Curve {
     points: Vec<CurvePoint>,
 }
 
-/// One evaluated spline sample: position plus the width interpolated there.
+/// One evaluated spline sample: position plus the width interpolated there and
+/// the control-point span that brackets it.
 #[derive(Clone, Copy, Debug)]
 struct Sample {
     position: Vec3,
     width: f32,
+    /// Index of the first of the two control points bracketing this sample.
+    span: usize,
 }
 
 impl Curve {
@@ -166,13 +173,23 @@ impl Curve {
         if count == 1 {
             return sanitise_width(self.points[0].width);
         }
-        // Map the curve parameter onto the control-point sequence [0, count-1].
-        let scaled = t.clamp(0.0, 1.0) * (count - 1) as f32;
-        let index = (scaled.floor() as usize).min(count - 2);
-        let local = (scaled - index as f32).clamp(0.0, 1.0);
+        let (index, local) = self.span_at(t);
         let a = sanitise_width(self.points[index].width);
         let b = sanitise_width(self.points[index + 1].width);
         a + (b - a) * local
+    }
+
+    /// The pair of control points bracketing a normalised curve parameter
+    /// `t` in `[0, 1]`, as `(index, local)` with `local` in `[0, 1)` inside the
+    /// span from `points[index]` to `points[index + 1]`.
+    fn span_at(&self, t: f32) -> (usize, f32) {
+        let count = self.points.len();
+        if count < 2 {
+            return (0, 0.0);
+        }
+        let scaled = t.clamp(0.0, 1.0) * (count - 1) as f32;
+        let index = (scaled.floor() as usize).min(count - 2);
+        (index, (scaled - index as f32).clamp(0.0, 1.0))
     }
 
     /// Evaluates the clamped uniform cubic B-spline at `segments`/`t`.
@@ -206,10 +223,12 @@ impl Curve {
         if self.points.len() == 1 {
             let mut voxels = Vec::new();
             let mut seen = HashSet::new();
+            let point = self.points[0].position;
             self.emit_disc(
-                self.points[0].position,
+                point,
                 Vec3::ZERO,
                 self.points[0].width,
+                (point, point),
                 &mut seen,
                 &mut voxels,
             );
@@ -223,7 +242,8 @@ impl Curve {
 
         // Sample the spline densely. Consecutive samples are then walked across
         // layers so a steep segment still fills every layer it crosses. Each
-        // sample also carries the width lerped between its two control points.
+        // sample also carries the width lerped between its two control points
+        // and the control-point span that brackets it.
         let mut samples = Vec::with_capacity(segments * (SAMPLES_PER_SEGMENT as usize + 1));
         for segment in 0..segments {
             for step in 0..=SAMPLES_PER_SEGMENT {
@@ -232,6 +252,7 @@ impl Curve {
                 samples.push(Sample {
                     position: bspline_point(&control, segment, t),
                     width: self.width_at(global),
+                    span: self.span_at(global).0,
                 });
             }
         }
@@ -287,6 +308,7 @@ impl Curve {
         }
         let dz = b.position.z - a.position.z;
         let tangent = b.position - a.position;
+        let frame = self.span_frame(a.span);
         for layer in lo as i32..=hi as i32 {
             let t = if dz.abs() > f32::EPSILON {
                 (layer as f32 - a.position.z) / dz
@@ -296,8 +318,49 @@ impl Curve {
             .clamp(0.0, 1.0);
             let point = a.position.lerp(b.position, t);
             let width = a.width + (b.width - a.width) * t;
-            self.emit_disc(point, tangent, width, seen, voxels);
+            self.emit_disc(point, tangent, width, frame, seen, voxels);
         }
+    }
+
+    /// The control-point pair bracketing a span: the texture is expressed
+    /// relative to this segment, so translating (or rotating) the curve moves
+    /// the pattern with it.
+    fn span_frame(&self, span: usize) -> (Vec3, Vec3) {
+        let last = self.points.len().saturating_sub(1);
+        let index = span.min(last);
+        let next = (index + 1).min(last);
+        (self.points[index].position, self.points[next].position)
+    }
+
+    /// Albedo coordinate of a voxel centre in a segment's frame: distance
+    /// along the segment axis, then the two perpendicular components. This is
+    /// invariant under a rigid translation of the curve, and under a rotation it
+    /// carries the pattern with the segment up to a roll about the segment axis.
+    fn texture_coord(centre: Vec3, frame: (Vec3, Vec3)) -> [i32; 3] {
+        let (a, b) = frame;
+        let delta = b - a;
+        let length = delta.length();
+        let (axis, mut u, mut v) = if length > 1e-6 {
+            let axis = delta / length;
+            // A world reference fixes the roll, which is the one degree of
+            // freedom the spline frame does not define.
+            let reference = if axis.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+            let u = reference.cross(axis).normalize_or_zero();
+            (axis, u, axis.cross(u))
+        } else {
+            (Vec3::Z, Vec3::X, Vec3::Y)
+        };
+        if u.length_squared() < 0.5 {
+            u = Vec3::X;
+            v = Vec3::Y;
+        }
+        let offset = centre - a;
+        let coord = Vec3::new(offset.dot(axis), offset.dot(u), offset.dot(v));
+        [
+            coord.x.round() as i32,
+            coord.y.round() as i32,
+            coord.z.round() as i32,
+        ]
     }
 
     /// Surface normal for a curve voxel.
@@ -329,6 +392,7 @@ impl Curve {
         point: Vec3,
         tangent: Vec3,
         width: f32,
+        frame: (Vec3, Vec3),
         seen: &mut HashSet<(i32, i32, u32)>,
         voxels: &mut Vec<CurveVoxel>,
     ) {
@@ -366,6 +430,7 @@ impl Curve {
                     layer,
                     material,
                     normal: Self::curve_normal(axis, tangent, centre),
+                    texture: Self::texture_coord(centre, frame),
                 });
             }
         }
@@ -504,6 +569,7 @@ impl CurveWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Quat;
 
     fn point(x: f32, y: f32, z: f32, material: Material) -> CurvePoint {
         CurvePoint::new(Vec3::new(x, y, z), material)
@@ -617,6 +683,72 @@ mod tests {
         let right = voxels.iter().find(|v| v.x >= 30).expect("right voxels");
         assert_eq!(left.material, Material::Grass);
         assert_eq!(right.material, Material::Stone);
+    }
+
+    #[test]
+    fn curve_texture_is_translation_invariant() {
+        let frame = (Vec3::new(1.3, 2.7, 3.1), Vec3::new(11.3, 2.7, 3.1));
+        let centre = Vec3::new(5.5, 3.5, 4.5);
+        let base = Curve::texture_coord(centre, frame);
+
+        let shift = Vec3::new(16.0, -32.0, 8.0);
+        let moved = Curve::texture_coord(centre + shift, (frame.0 + shift, frame.1 + shift));
+        assert_eq!(moved, base);
+    }
+
+    #[test]
+    fn curve_texture_rotates_with_its_segment() {
+        // A quarter turn about +z maps the axis, perpendicular basis and offset
+        // exactly, so the local coordinate is unchanged.
+        let frame = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0));
+        let centre = Vec3::new(4.4, 2.3, 7.4);
+        let base = Curve::texture_coord(centre, frame);
+
+        let rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let rotated_frame = (rotation * frame.0, rotation * frame.1);
+        let rotated = Curve::texture_coord(rotation * centre, rotated_frame);
+        assert_eq!(rotated, base);
+    }
+
+    #[test]
+    fn translated_two_point_curve_keeps_its_texture() {
+        // Moving both endpoints without changing their separation must behave
+        // like translating a rigid stick: the same voxels carry the same albedo
+        // coordinate.
+        let a = point(4.0, 6.0, 20.0, Material::Orb);
+        let b = point(24.0, 14.0, 24.0, Material::Orb);
+        let base: std::collections::HashMap<_, _> = Curve::new(vec![a, b])
+            .rasterize()
+            .into_iter()
+            .map(|v| ((v.x, v.y, v.layer), v.texture))
+            .collect();
+
+        let shift = Vec3::new(16.0, -8.0, 4.0);
+        let moved: std::collections::HashMap<_, _> = Curve::new(vec![
+            CurvePoint {
+                position: a.position + shift,
+                ..a
+            },
+            CurvePoint {
+                position: b.position + shift,
+                ..b
+            },
+        ])
+        .rasterize()
+        .into_iter()
+        .map(|v| {
+            (
+                (
+                    v.x - shift.x as i32,
+                    v.y - shift.y as i32,
+                    v.layer - shift.z as u32,
+                ),
+                v.texture,
+            )
+        })
+        .collect();
+
+        assert_eq!(base, moved);
     }
 
     #[test]

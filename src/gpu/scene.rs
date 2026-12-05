@@ -151,6 +151,14 @@ impl Scene {
             let source = &sources[&volume.kind];
             let params = RotateParams::new(object.rotation, source.size, volume.extent());
             queue.write_buffer(&volume.rotate_uniform, 0, bytemuck::bytes_of(&params));
+            // The draw pass samples albedo in template space, so it needs the
+            // same inverse rotation the rotate pass just used.
+            volume.draw.info.set_rotation(&params);
+            queue.write_buffer(
+                &volume.draw.uniform,
+                0,
+                bytemuck::bytes_of(&volume.draw.info),
+            );
             queue.write_buffer(
                 &volume.bounds,
                 0,
@@ -393,6 +401,8 @@ impl Scene {
                 material: voxel.material.id() as u32,
                 normal: voxel.normal,
                 _padding: 0.0,
+                texture: voxel.texture,
+                _padding2: 0,
             })
             .collect();
         queue.write_buffer(&self.curve_voxels_buffer, 0, bytemuck::cast_slice(&gpu));

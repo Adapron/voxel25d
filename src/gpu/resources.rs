@@ -468,11 +468,7 @@ pub fn rotated_object_volume(
     let empty_bounds = vec![[extent, extent, 0, 0]; extent as usize];
     queue.write_buffer(&bounds, 0, bytemuck::cast_slice(&empty_bounds));
 
-    let info = VolumeUniform {
-        instance_start: 0,
-        layer_count: extent,
-        size: [extent, extent],
-    };
+    let info = VolumeUniform::object_space(extent, kind.dimensions());
     let uniform = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("rotated object uniform"),
         size: std::mem::size_of::<VolumeUniform>() as u64,
@@ -583,11 +579,11 @@ pub fn chunk_volume(
             },
         ],
     });
-    let info = VolumeUniform {
-        instance_start: 0,
-        layer_count: (MAX_TERRAIN_HEIGHT + 1).min(WORLD_LAYERS),
-        size: [CHUNK_SIZE, CHUNK_SIZE],
-    };
+    let info = VolumeUniform::world_space(
+        [CHUNK_SIZE, CHUNK_SIZE],
+        (MAX_TERRAIN_HEIGHT + 1).min(WORLD_LAYERS),
+        chunk.world_offset().map(|v| v as f32),
+    );
     let uniform = shared.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("chunk volume uniform"),
         size: std::mem::size_of::<VolumeUniform>() as u64,
@@ -643,6 +639,13 @@ pub fn regenerate_chunk(
     shared
         .queue
         .write_buffer(&state.offset, 0, bytemuck::bytes_of(&chunk_offset));
+    // Keep the world-space albedo lookup aligned with the chunk's new position.
+    volume
+        .info
+        .set_world_origin([offset[0] as f32, offset[1] as f32]);
+    shared
+        .queue
+        .write_buffer(&volume.uniform, 0, bytemuck::bytes_of(&volume.info));
     let mut initial_bounds = [[0u32; 4]; WORLD_LAYERS as usize];
     initial_bounds.fill([CHUNK_SIZE, CHUNK_SIZE, 0, 0]);
     shared

@@ -26,7 +26,7 @@ pub(super) struct Gpu {
 }
 
 impl Gpu {
-    pub async fn new(window: Arc<Window>) -> Result<Self, String> {
+    pub async fn new(window: Arc<Window>, vsync: bool) -> Result<Self, String> {
         let size = window.inner_size();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance
@@ -56,14 +56,18 @@ impl Gpu {
             .find(|f| !f.is_srgb())
             .or_else(|| caps.formats.first().copied())
             .ok_or("surface reports no supported formats")?;
-        let (present_mode, present_mode_name) =
-            if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-                (wgpu::PresentMode::Mailbox, "Mailbox")
-            } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
-                (wgpu::PresentMode::Immediate, "Immediate")
-            } else {
-                (wgpu::PresentMode::Fifo, "Fifo")
-            };
+        // `--vsync` locks presentation to the vertical blank (Fifo). Otherwise
+        // prefer Mailbox/Immediate so profiling measures uncapped frame times.
+        // Fifo is supported on every platform.
+        let (present_mode, present_mode_name) = if vsync {
+            (wgpu::PresentMode::Fifo, "Fifo")
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            (wgpu::PresentMode::Mailbox, "Mailbox")
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+            (wgpu::PresentMode::Immediate, "Immediate")
+        } else {
+            (wgpu::PresentMode::Fifo, "Fifo")
+        };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,

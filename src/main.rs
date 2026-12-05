@@ -6,6 +6,9 @@
 mod gpu;
 
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,6 +25,7 @@ use voxel25d::camera::Camera;
 use voxel25d::curves::{Curve, CurvePoint, CurveWorld};
 use voxel25d::object_defs;
 use voxel25d::objects::{Object, ObjectType, ObjectWorld};
+use voxel25d::profile::{CSV_HEADER, FrameHistory, FrameSample, FrameStats, slowest};
 use voxel25d::projection::Projection;
 use voxel25d::sun::{ROTATE_STEP, Sun};
 use voxel25d::world::{self, Material};
@@ -112,6 +116,122 @@ impl FrameProfiler {
     }
 }
 
+/// Where `--frame-log` writes its CSV rows.
+enum FrameLogTarget {
+    Stdout,
+    File(PathBuf),
+}
+
+/// Streams one CSV row per rendered frame and prints a run summary on exit.
+///
+/// Rows are flushed immediately so an agent run still yields usable data if the
+/// process is killed. When the CSV itself is on stdout, the summary moves to
+/// stderr so stdout stays machine-parseable.
+struct FrameLogger {
+    writer: Box<dyn Write>,
+    to_stdout: bool,
+    samples: Vec<FrameSample>,
+    top: usize,
+    finished: bool,
+}
+
+impl FrameLogger {
+    fn new(target: FrameLogTarget, top: usize) -> io::Result<Self> {
+        let (writer, to_stdout): (Box<dyn Write>, bool) = match target {
+            FrameLogTarget::Stdout => (Box::new(io::stdout()), true),
+            FrameLogTarget::File(path) => (Box::new(BufWriter::new(File::create(path)?)), false),
+        };
+        let mut logger = Self {
+            writer,
+            to_stdout,
+            samples: Vec::new(),
+            top: top.max(1),
+            finished: false,
+        };
+        writeln!(logger.writer, "{CSV_HEADER}")?;
+        logger.writer.flush()?;
+        Ok(logger)
+    }
+
+    fn to_stdout(&self) -> bool {
+        self.to_stdout
+    }
+
+    fn record(&mut self, sample: FrameSample) {
+        if self.finished {
+            return;
+        }
+        let index = self.samples.len() as u64;
+        self.samples.push(sample);
+        if writeln!(self.writer, "{}", sample.csv_row(index)).is_ok() {
+            let _ = self.writer.flush();
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let _ = self.writer.flush();
+
+        let stats = FrameStats::from_samples(&self.samples);
+        let ranked = slowest(&self.samples, self.top);
+        let mut out: Box<dyn Write> = if self.to_stdout {
+            Box::new(io::stderr())
+        } else {
+            Box::new(io::stdout())
+        };
+        let _ = writeln!(
+            out,
+            "FRAME-LOG frames={} | dt avg={}us p50={}us p95={}us p99={}us max={}us | render avg={}us p50={}us p95={}us p99={}us max={}us | over16.67ms={} over33.33ms={}",
+            stats.frames,
+            stats.dt_us.avg,
+            stats.dt_us.p50,
+            stats.dt_us.p95,
+            stats.dt_us.p99,
+            stats.dt_us.max,
+            stats.render_us.avg,
+            stats.render_us.p50,
+            stats.render_us.p95,
+            stats.render_us.p99,
+            stats.render_us.max,
+            stats.over_16_67,
+            stats.over_33_33,
+        );
+        for (index, sample) in ranked {
+            let shadow_gpu = match sample.shadow_gpu_us {
+                Some(us) => format!("{us}us"),
+                None => "na".to_string(),
+            };
+            let _ = writeln!(
+                out,
+                "SLOW frame={index} dt={}us render={}us sync={}us upload={}us surface={}us encode={}us submit={}us present={}us shadow_cpu={}us shadow_gpu={shadow_gpu} other={}us outside={}us | draws={} opaque/{} transparent/{} curve | instances={} opaque/{} transparent/{} curve | chunks={} loaded/{} visible",
+                sample.dt_us,
+                sample.render_us,
+                sample.sync_us,
+                sample.upload_us,
+                sample.surface_us,
+                sample.encode_us,
+                sample.submit_us,
+                sample.present_us,
+                sample.shadow_cpu_us,
+                sample.other_render_us(),
+                sample.outside_render_us(),
+                sample.opaque_draw_calls,
+                sample.transparent_draw_calls,
+                sample.curve_draw_calls,
+                sample.opaque_instances,
+                sample.transparent_instances,
+                sample.curve_instances,
+                sample.chunks_loaded,
+                sample.chunks_visible,
+            );
+        }
+        let _ = out.flush();
+    }
+}
+
 struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
@@ -137,9 +257,18 @@ struct App {
     spin_sun: bool,
     /// Drain the queue around each shadow batch to measure its GPU duration.
     shadow_sync: bool,
+    /// Present with `Fifo` (vsync on) instead of Mailbox/Immediate.
+    vsync: bool,
+    /// Whether the in-app frame-time graph is shown.
+    show_graph: bool,
+    /// Last `FRAME_HISTORY` samples, drawn by the graph pass.
+    frame_history: FrameHistory,
+    /// `--frame-log` CSV writer and run accumulator.
+    frame_logger: Option<FrameLogger>,
 }
 
 impl App {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         profile_seconds: Option<f32>,
         window_size: (u32, u32),
@@ -147,6 +276,9 @@ impl App {
         shadow_budget: u32,
         spin_sun: bool,
         shadow_sync: bool,
+        vsync: bool,
+        show_graph: bool,
+        frame_logger: Option<FrameLogger>,
     ) -> Self {
         // The world is infinite, so start at the centre of chunk (0, 0).
         let centre = Vec2::new(world::CHUNK_SIZE as f32, world::CHUNK_SIZE as f32) * 0.5;
@@ -196,6 +328,17 @@ impl App {
             shadow_budget,
             spin_sun,
             shadow_sync,
+            vsync,
+            show_graph,
+            frame_history: FrameHistory::new(),
+            frame_logger,
+        }
+    }
+
+    /// Prints the `--frame-log` summary once, on any exit path.
+    fn finish_logging(&mut self) {
+        if let Some(logger) = &mut self.frame_logger {
+            logger.finish();
         }
     }
 
@@ -251,6 +394,7 @@ impl ApplicationHandler for App {
             window.clone(),
             self.shadow_budget,
             self.shadow_sync,
+            self.vsync,
         )) {
             Ok(r) => self.renderer = Some(r),
             Err(e) => {
@@ -296,6 +440,15 @@ impl ApplicationHandler for App {
                                     ));
                                 }
                             }
+                            if code == KeyCode::F3 && !event.repeat {
+                                self.show_graph = !self.show_graph;
+                                if let Some(w) = &self.window {
+                                    let mode = if self.show_graph { "on" } else { "off" };
+                                    w.set_title(&format!(
+                                        "GPU 2.5D voxel renderer - frame graph {mode}"
+                                    ));
+                                }
+                            }
                             // Holding either key sweeps the sun around +z.
                             if code == KeyCode::BracketLeft {
                                 self.sun.rotate(ROTATE_STEP);
@@ -338,9 +491,12 @@ impl ApplicationHandler for App {
                 self.last_frame = now;
                 let instant_fps = if dt > 0.0 { 1.0 / dt } else { self.fps };
                 self.fps = (self.fps * 0.9 + instant_fps.clamp(0.0, 999.0) * 0.1).min(999.0);
+                let dt_us = (dt as f64 * 1_000_000.0).round() as u64;
                 self.update(dt);
+
+                let mut frame = None;
                 if let Some(r) = &mut self.renderer {
-                    r.render(
+                    let submitted = r.render(
                         &self.camera,
                         &self.projection,
                         self.snap,
@@ -349,14 +505,29 @@ impl ApplicationHandler for App {
                         self.sun.direction(),
                         &self.objects,
                         &mut self.curves,
+                        &self.frame_history,
+                        self.show_graph,
                     );
+                    let (loaded, visible, profile) = r.profile_stats();
+                    frame = Some((submitted, r.viewport(), loaded, visible, profile));
+                }
+
+                if let Some((submitted, viewport, loaded, visible, profile)) = frame {
+                    // A surface failure returns before presenting; it is not a
+                    // rendered frame, so it must not produce a CSV row.
+                    if submitted {
+                        let sample = profile.frame_sample(dt_us, loaded, visible);
+                        self.frame_history.push(sample);
+                        if let Some(logger) = &mut self.frame_logger {
+                            logger.record(sample);
+                        }
+                    }
+
                     if let Some(profiler) = &mut self.profiler
                         && let Some(average_fps) = profiler.sample(dt)
                     {
-                        let viewport = r.viewport();
-                        let (loaded, visible, profile) = r.profile_stats();
-                        println!(
-                            "PROFILE {}x{} | {:.1} fps | mode={} latency={} | render={}us sync={}us upload={}us surface={}us encode={}us submit={}us present={}us | chunks={} loaded/{} visible | draws={} opaque/{} transparent/{} curve | instances={} opaque/{} transparent/{} curve voxels | shadow cpu={}us gpu={}us gpu_total={}us batches={} cols={} left={} stage={} jobs={}",
+                        let line = format!(
+                            "PROFILE {}x{} | {:.1} fps | mode={} latency={} | render={}us sync={}us upload={}us surface={}us encode={}us submit={}us present={}us graph={}us | chunks={} loaded/{} visible | draws={} opaque/{} transparent/{} curve | instances={} opaque/{} transparent/{} curve voxels | shadow cpu={}us gpu={}us gpu_total={}us batches={} cols={} left={} stage={} jobs={}",
                             viewport.x as u32,
                             viewport.y as u32,
                             average_fps,
@@ -369,6 +540,7 @@ impl ApplicationHandler for App {
                             profile.encoding_us,
                             profile.submit_us,
                             profile.present_us,
+                            profile.graph_us,
                             loaded,
                             visible,
                             profile.opaque_draw_calls,
@@ -386,6 +558,16 @@ impl ApplicationHandler for App {
                             profile.shadow_stage,
                             profile.shadow_completed_jobs,
                         );
+                        // Keep stdout parseable when the CSV itself is on stdout.
+                        if self
+                            .frame_logger
+                            .as_ref()
+                            .is_some_and(FrameLogger::to_stdout)
+                        {
+                            eprintln!("{line}");
+                        } else {
+                            println!("{line}");
+                        }
                         event_loop.exit();
                     }
                 }
@@ -409,6 +591,10 @@ fn main() {
     let mut shadow_budget = DEFAULT_SHADOW_COLUMNS_PER_FRAME;
     let mut spin_sun = false;
     let mut shadow_sync = false;
+    let mut vsync = false;
+    let mut show_graph = false;
+    let mut frame_log: Option<FrameLogTarget> = None;
+    let mut frame_top = 5usize;
     let args = std::env::args().skip(1);
     for arg in args {
         if let Some(value) = arg.strip_prefix("--profile=") {
@@ -441,6 +627,26 @@ fn main() {
             spin_sun = true;
         } else if arg == "--shadow-sync" {
             shadow_sync = true;
+        } else if arg == "--vsync" {
+            vsync = true;
+        } else if arg == "--frame-graph" {
+            show_graph = true;
+        } else if arg == "--frame-log" {
+            frame_log = Some(FrameLogTarget::Stdout);
+        } else if let Some(value) = arg.strip_prefix("--frame-log=") {
+            if value.is_empty() {
+                eprintln!("--frame-log needs a file path");
+                std::process::exit(2);
+            }
+            frame_log = Some(FrameLogTarget::File(PathBuf::from(value)));
+        } else if let Some(value) = arg.strip_prefix("--frame-top=") {
+            match value.parse::<usize>() {
+                Ok(value) if value > 0 => frame_top = value,
+                _ => {
+                    eprintln!("invalid --frame-top: {value}");
+                    std::process::exit(2);
+                }
+            }
         } else if let Some(value) = arg.strip_prefix("--shadow-budget=") {
             match value.parse::<u32>() {
                 Ok(value) => shadow_budget = value,
@@ -463,6 +669,16 @@ fn main() {
         }
     };
     event_loop.set_control_flow(ControlFlow::Poll);
+    let frame_logger = match frame_log {
+        Some(target) => match FrameLogger::new(target, frame_top) {
+            Ok(logger) => Some(logger),
+            Err(e) => {
+                eprintln!("failed to open --frame-log output: {e}");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
     let mut app = App::new(
         profile_seconds,
         (width, height),
@@ -470,8 +686,14 @@ fn main() {
         shadow_budget,
         spin_sun,
         shadow_sync,
+        vsync,
+        show_graph,
+        frame_logger,
     );
-    if let Err(e) = event_loop.run_app(&mut app) {
+    let run_result = event_loop.run_app(&mut app);
+    // Print the frame-log summary on every exit path, including Esc/close.
+    app.finish_logging();
+    if let Err(e) = run_result {
         eprintln!("event loop error: {e}");
         std::process::exit(1);
     }

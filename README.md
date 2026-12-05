@@ -31,6 +31,11 @@ cargo run -- --profile=5 --width=1280 --height=720
 Add `--normals` to start with the normal overlay enabled (it can be toggled
 at runtime with `N`).
 
+Present mode is chosen automatically: `Mailbox` or `Immediate` when available
+(uncapped, which is best for profiling), otherwise `Fifo`. Pass `--vsync` to
+force `Fifo` (vsync on). The active mode is reported as `mode=` in the `PROFILE`
+line.
+
 Shadow recalculation is incremental and budgeted. These flags help profile it:
 
 ```sh
@@ -48,7 +53,7 @@ The profile line reports:
 - observed FPS and the window client size;
 - selected present mode and frame latency;
 - CPU-side timing for chunk sync, uploads, surface acquisition, command encoding,
-  queue submission and presentation;
+  queue submission and presentation, plus the frame graph's own CPU cost;
 - loaded and viewport-visible chunk counts;
 - opaque and transparent draw-call counts and instance counts, plus the single
   curve draw call and its voxel count;
@@ -60,13 +65,90 @@ The profile line reports:
 Example:
 
 ```text
-PROFILE 1920x1004 | 47.0 fps | mode=Mailbox latency=1 | render=24207us sync=45us upload=248us surface=18925us encode=618us submit=4027us present=339us | chunks=49 loaded/28 visible | draws=28 opaque/28 transparent/1 curve | instances=1708 opaque/1708 transparent/2300 curve voxels | shadow cpu=180us gpu=0us gpu_total=0us batches=412 cols=8000 left=17600 stage=rays jobs=53
+PROFILE 1920x1004 | 47.0 fps | mode=Mailbox latency=1 | render=24207us sync=45us upload=248us surface=18925us encode=618us submit=4027us present=339us graph=0us | chunks=49 loaded/28 visible | draws=28 opaque/28 transparent/1 curve | instances=1708 opaque/1708 transparent/2300 curve voxels | shadow cpu=180us gpu=0us gpu_total=0us batches=412 cols=8000 left=17600 stage=rays jobs=53
 ```
+
+### Frame-time graph
+
+Press `F3` (or start with `--frame-graph`) to show a compact graph under the FPS
+text. It keeps the last 120 frames (`FRAME_HISTORY`, about 2 s at 60 FPS) and
+draws one stacked bar per frame, oldest on the left. Bar segments are the CPU
+stages measured inside `Renderer::render` (`sync`, `upload`, `surface`, `encode`,
+`submit`, `present`, shadow-CPU scheduling), plus unattributed render time
+(`other_render_us`) and time spent outside `render` (`outside_render_us`), so a
+bar's total is `max(dt_us, render_us)`. A light horizontal line marks the
+16.67 ms (60 FPS) budget, a red cap marks frames where `render_us > dt_us`, and a
+yellow dash marks the measured shadow-GPU duration when `--shadow-sync` is on.
+The numeric label at the top is the Y-scale in milliseconds. A legend under the
+plot shows a coloured square, a colon and the source name for every segment and
+marker. The panel is positioned from the real viewport, so it follows window
+resizes. It is drawn by
+`src/shaders/graph.wgsl` from a small per-frame storage buffer; no
+full-resolution texture is uploaded per frame. Its CPU cost is reported
+separately as `graph_us` in the `PROFILE` line and is also included in
+`upload_us`/`encode_us`. Because the graph draws the samples collected before the
+current frame, its own cost never inflates the bars it displays.
+
+Colour map (segments stack bottom → top in this order):
+
+| Graph element | Colour | Represents |
+| --- | --- | --- |
+| `sync` | Blue | `sync_us` — command-encoder creation and chunk sync |
+| `upload` | Cyan | `upload_us` — uniform, scene/text and graph uploads |
+| `surface` | Orange | `surface_us` — `get_current_texture()`, may include swapchain waits |
+| `encode` | Green | `encode_us` — render-pass recording, blit, text and graph passes |
+| `submit` | Pink | `submit_us` — `queue.submit` |
+| `present` | Yellow | `present_us` — `queue.present` |
+| `shadow_cpu` | Purple | `shadow_cpu_us` — shadow batch scheduling after present |
+| `other_render` | Grey | `other_render_us` — render time not attributed to a stage |
+| `outside_render` | Navy | `outside_render_us` — `dt_us - render_us`, waits outside `render` |
+| 16.67 ms line | White | 60 FPS frame-budget reference line |
+| overflow cap | Red | marker on a bar where `render_us > dt_us` |
+| shadow GPU marker | Lime | measured `shadow_gpu_us` (only with `--shadow-sync`) |
+
+The nine stacked segments together total `max(dt_us, render_us)`.
+
+### Per-frame CSV log
+
+`--frame-log` writes one row per rendered frame to stdout; `--frame-log=<path>`
+writes to a file. It composes with `--profile=<seconds>`:
+
+```sh
+cargo run --release -- --profile=10 --frame-log=frames.csv
+cargo run --release -- --profile=10 --frame-log
+```
+
+When the CSV goes to stdout, the aggregate `PROFILE` line and the end-of-run
+summary go to stderr so stdout stays parseable. Rows are flushed individually so
+a killed process still leaves usable data.
+
+The header is stable:
+
+```text
+frame,dt_us,render_us,sync_us,upload_us,surface_us,encode_us,submit_us,present_us,shadow_cpu_us,shadow_gpu_us,other_render_us,outside_render_us
+```
+
+All times are microseconds. `dt_us` is the wall-clock interval between redraws;
+`render_us` is the whole `Renderer::render` call, and the stage columns are
+nested inside it (do not add them to `dt_us` again). `other_render_us` is
+`render_us - (sync+upload+surface+encode+submit+present+shadow_cpu)` clamped to
+zero; `outside_render_us` is `dt_us - render_us` clamped to zero.
+`shadow_gpu_us` is a GPU duration, not CPU wall time, and is only measured with
+`--shadow-sync`; it is left empty otherwise and is never stacked into the graph
+bars.
+
+On exit the logger prints a `FRAME-LOG` summary with frame count,
+avg/p50/p95/p99/max of `dt_us` and `render_us`, the number of frames over
+16.67 ms and 33.33 ms, and the slowest frames (default 5, set with
+`--frame-top=N`), each with its full breakdown, draw/instance counts and chunk
+counts. `--profile` still prints its single `PROFILE` line; the CSV log is
+additive.
 
 On Wayland or other desktop environments, the requested outer window height can
 differ from the client viewport height. Use the reported client size for
 comparisons. Without `--profile=<seconds>`, the application keeps running until
-`Esc` or the window is closed.
+`Esc` or the window is closed. Add `--frame-graph` to start with the graph
+visible.
 
 Needs a recent stable Rust (developed on 1.100) and a Vulkan / Metal / DX12 GPU.
 
@@ -85,8 +167,13 @@ The GPU implementation is split into focused modules under `src/gpu/`:
 - `src/gpu/resources.rs` creates and rebuilds GPU buffers, textures, bind groups,
   object resources, and chunk resources.
 - `src/gpu/text.rs` owns text-atlas creation and FPS text rasterization.
+- `src/gpu/graph.rs` owns the frame-time graph's uniform, per-frame storage
+  buffer, bind group and uploads; `src/shaders/graph.wgsl` draws the stacked
+  bars, reference line and scale.
 - `src/gpu/types.rs` holds shared constants and CPU-layout mirror structs used
   across GPU resource and pass code.
+- `src/profile.rs` holds the pure `FrameSample`/`FrameHistory` model, percentiles,
+  slowest-frame selection and CSV formatting shared by the graph and the CLI.
 - `src/shadows.rs` owns the pure shadow-grid bounds and world-voxel indexing;
   `src/shaders/shadows.wgsl` builds the caster bitmask and traces the sun rays,
   and `src/shaders/shadows_objects.wgsl` scatters object voxels into it.
@@ -105,6 +192,7 @@ shadow pacing/queue logic in `shadows.rs` rather than growing `gpu.rs`.
 | `Z` / `X`         | Raise / lower a demo curve control point (runtime mutation) |
 | `P`               | Toggle pixel snapping (on by default), for comparing shimmer |
 | `N`               | Toggle the normal overlay                           |
+| `F3`              | Toggle the frame-time graph                         |
 | `[` / `]`         | Rotate the sun direction (hold to sweep continuously) |
 | `Esc`             | Quit                                                |
 

@@ -14,10 +14,12 @@ use winit::window::Window;
 use voxel25d::camera::Camera;
 use voxel25d::curves::CurveWorld;
 use voxel25d::objects::ObjectWorld;
+use voxel25d::profile::{FrameHistory, FrameSample};
 use voxel25d::projection::{Projection, gpu_layer_origins};
 use voxel25d::world::{MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
 
 mod frame;
+mod graph;
 mod passes;
 mod pipelines;
 mod resources;
@@ -27,6 +29,7 @@ mod text;
 mod types;
 
 use frame::{Frame, Gpu};
+use graph::GraphOverlay;
 use scene::Scene;
 use shadows::{ShadowConfig, ShadowRenderer, ShadowShared};
 use text::TextOverlay;
@@ -43,6 +46,9 @@ pub struct RenderProfile {
     pub encoding_us: u128,
     pub submit_us: u128,
     pub present_us: u128,
+    /// CPU time spent uploading and recording the frame graph overlay. This is
+    /// also included in `upload_us`/`encoding_us`, which is documented.
+    pub graph_us: u128,
     pub opaque_draw_calls: usize,
     pub transparent_draw_calls: usize,
     pub opaque_instances: u32,
@@ -68,6 +74,42 @@ pub struct RenderProfile {
     pub shadow_completed_jobs: u64,
     pub present_mode: &'static str,
     pub frame_latency: u32,
+}
+
+impl RenderProfile {
+    /// Converts this frame's profile into the shared [`FrameSample`] used by the
+    /// graph and the CSV logger. Stage times are nested in `render_us`.
+    pub fn frame_sample(
+        &self,
+        dt_us: u64,
+        chunks_loaded: usize,
+        chunks_visible: usize,
+    ) -> FrameSample {
+        FrameSample {
+            dt_us,
+            render_us: micros(self.render_us),
+            sync_us: micros(self.sync_us),
+            upload_us: micros(self.upload_us),
+            surface_us: micros(self.surface_us),
+            encode_us: micros(self.encoding_us),
+            submit_us: micros(self.submit_us),
+            present_us: micros(self.present_us),
+            shadow_cpu_us: micros(self.shadow_batch_us),
+            shadow_gpu_us: (self.shadow_gpu_us > 0).then(|| micros(self.shadow_gpu_us)),
+            opaque_draw_calls: self.opaque_draw_calls as u32,
+            transparent_draw_calls: self.transparent_draw_calls as u32,
+            curve_draw_calls: self.curve_draw_calls as u32,
+            opaque_instances: self.opaque_instances,
+            transparent_instances: self.transparent_instances,
+            curve_instances: self.curve_instances,
+            chunks_loaded,
+            chunks_visible,
+        }
+    }
+}
+
+fn micros(value: u128) -> u64 {
+    value.min(u64::MAX as u128) as u64
 }
 
 /// Unit sun direction for the shader, falling back to straight up when the
@@ -104,6 +146,7 @@ pub struct Renderer {
     scene: Scene,
     shadows: ShadowRenderer,
     text: TextOverlay,
+    graph: GraphOverlay,
     profile: RenderProfile,
 }
 
@@ -112,8 +155,9 @@ impl Renderer {
         window: Arc<Window>,
         shadow_columns_per_frame: u32,
         shadow_sync: bool,
+        vsync: bool,
     ) -> Result<Self, String> {
-        let gpu = Gpu::new(window).await?;
+        let gpu = Gpu::new(window, vsync).await?;
         let frame = Frame::new(&gpu)?;
         let mut scene = Scene::new(&gpu.device, &gpu.layouts, &gpu.pipelines);
 
@@ -138,6 +182,7 @@ impl Renderer {
         // Object volumes need the shadow scatter pass's group 2 layout.
         scene.create_object_types(&gpu.device, &gpu.queue, shadows.object_layout());
         let text = TextOverlay::new(&gpu.device, &gpu.pipelines);
+        let graph = GraphOverlay::new(&gpu.device, &gpu.pipelines);
         let present_mode_name = gpu.present_mode_name;
 
         Ok(Self {
@@ -146,6 +191,7 @@ impl Renderer {
             scene,
             shadows,
             text,
+            graph,
             profile: RenderProfile {
                 render_us: 0,
                 sync_us: 0,
@@ -154,6 +200,7 @@ impl Renderer {
                 encoding_us: 0,
                 submit_us: 0,
                 present_us: 0,
+                graph_us: 0,
                 opaque_draw_calls: 0,
                 transparent_draw_calls: 0,
                 opaque_instances: 0,
@@ -206,7 +253,9 @@ impl Renderer {
         sun_direction: Vec3,
         objects: &ObjectWorld,
         curves: &mut CurveWorld,
-    ) {
+        frame_history: &FrameHistory,
+        show_graph: bool,
+    ) -> bool {
         let render_start = Instant::now();
         let sync_start = Instant::now();
         let viewport = self.gpu.viewport();
@@ -268,6 +317,13 @@ impl Renderer {
         );
 
         self.text.sync(&self.gpu.queue, fps);
+        // The graph shows the samples collected before this frame, so its own
+        // cost never contaminates the bars it draws.
+        let graph_start = Instant::now();
+        let graph_visible = self
+            .graph
+            .sync(&self.gpu.queue, frame_history, viewport, show_graph);
+        let mut graph_us = graph_start.elapsed().as_micros();
         let instances_changed = self
             .scene
             .sync_volumes(&self.gpu.device, &self.gpu.queue, objects);
@@ -303,11 +359,11 @@ impl Renderer {
                 self.gpu
                     .surface
                     .configure(&self.gpu.device, &self.gpu.config);
-                return;
+                return false;
             }
             wgpu::CurrentSurfaceTexture::Timeout
             | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => return,
+            | wgpu::CurrentSurfaceTexture::Validation => return false,
         };
         let view = frame
             .texture
@@ -378,6 +434,16 @@ impl Renderer {
             &self.text.pipeline,
             &self.text.bind_group,
         );
+        if graph_visible {
+            let graph_pass_start = Instant::now();
+            passes::graph_overlay(
+                &mut encoder,
+                &view,
+                &self.graph.pipeline,
+                &self.graph.bind_group,
+            );
+            graph_us += graph_pass_start.elapsed().as_micros();
+        }
         let encoding_us = encoding_start.elapsed().as_micros();
 
         let submit_start = Instant::now();
@@ -408,6 +474,7 @@ impl Renderer {
         self.profile.encoding_us = encoding_us;
         self.profile.submit_us = submit_us;
         self.profile.present_us = present_us;
+        self.profile.graph_us = graph_us;
         self.profile.shadow_batch_us = shadow_batch_us;
         self.profile.shadow_gpu_us = shadow_step.gpu_us;
         self.profile.shadow_columns = shadow_step.columns;
@@ -418,5 +485,6 @@ impl Renderer {
         self.profile.shadow_gpu_total_us = shadow_stats.gpu_total_us;
         self.profile.shadow_batches = shadow_stats.batches;
         self.profile.present_mode = self.gpu.present_mode_name;
+        true
     }
 }

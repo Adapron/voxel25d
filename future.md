@@ -5,14 +5,14 @@ Rendering foundations
 
 Make existing functionality robust enough to support a real world.
 - [x] Object transformations: yaw, pitch, roll
-- [ ] Establish local/world/view coordinate conventions
+- [-] Establish local/world/view coordinate conventions
 - [ ] Fix central layer position instead of the top one (in the offsets)
-- [ ] Local UVs and texture coordinates
-- [ ] Correct shadow transformation and invalidation
-- [ ] Object scaling
-- [ ] Depth ordering and occlusion edge cases
-- [ ] Camera movement and zoom
-- [ ] Chunk boundary rendering tests
+- [x] Local UVs and texture coordinates
+- [x] Correct shadow transformation and invalidation
+- [-] Object scaling
+- [-] Depth ordering and occlusion edge cases
+- [x] Camera movement and zoom
+- [-] Chunk boundary rendering tests
 
 
 Milestone 2

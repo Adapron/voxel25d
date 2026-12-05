@@ -19,9 +19,9 @@ use super::types::{GraphParams, GraphSampleGpu};
 const PANEL_TOP: f32 = 44.0;
 const PANEL_LEFT: f32 = 6.0;
 const PANEL_MAX_WIDTH: f32 = 384.0;
-const PANEL_MAX_HEIGHT: f32 = 176.0;
-const PANEL_MIN_WIDTH: f32 = 140.0;
-const PANEL_MIN_HEIGHT: f32 = 92.0;
+const PANEL_MAX_HEIGHT: f32 = 232.0;
+const PANEL_MIN_WIDTH: f32 = 280.0;
+const PANEL_MIN_HEIGHT: f32 = 168.0;
 
 /// The graph's uniform, storage buffer, bind group and pipeline.
 pub(super) struct GraphOverlay {

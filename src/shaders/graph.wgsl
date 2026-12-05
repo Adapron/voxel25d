@@ -4,7 +4,8 @@
 // segments are CPU stages measured inside `render`, followed by unattributed
 // render time and time spent outside `render`; together they stack to
 // `max(dt, render)`. A 16.67 ms reference line and a numeric millisecond scale
-// are drawn on top. The panel is placed from the real viewport uniform, never a
+// are drawn on top, and a legend below the plot pairs a coloured square with
+// the source name. The panel is placed from the real viewport uniform, never a
 // hardcoded resolution.
 
 struct GraphParams {
@@ -45,6 +46,11 @@ struct GraphSample {
 
 const SEGMENTS: u32 = 9u;
 const TEXT_SCALE: f32 = 2.0;
+const LEGEND_COLS: u32 = 3u;
+const LEGEND_ROWS: u32 = 4u;
+const LEGEND_ITEMS: u32 = 12u;
+const LEGEND_ROW_H: f32 = 13.0;
+const LEGEND_SQUARE: f32 = 7.0;
 
 @vertex
 fn vs_graph(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
@@ -107,28 +113,139 @@ fn glyph_bits(ch: u32) -> u32 {
         case 10u: { return rows(0u, 0u, 0u, 0u, 2u); } // .
         case 11u: { return rows(0u, 5u, 7u, 7u, 5u); } // m
         case 12u: { return rows(3u, 4u, 2u, 1u, 6u); } // s
+        case 13u: { return rows(2u, 5u, 7u, 5u, 5u); } // A
+        case 14u: { return rows(6u, 5u, 6u, 5u, 6u); } // B
+        case 15u: { return rows(3u, 4u, 4u, 4u, 3u); } // C
+        case 16u: { return rows(6u, 5u, 5u, 5u, 6u); } // D
+        case 17u: { return rows(7u, 4u, 6u, 4u, 7u); } // E
+        case 18u: { return rows(7u, 4u, 6u, 4u, 4u); } // F
+        case 19u: { return rows(3u, 4u, 5u, 5u, 3u); } // G
+        case 20u: { return rows(5u, 5u, 7u, 5u, 5u); } // H
+        case 21u: { return rows(7u, 2u, 2u, 2u, 7u); } // I
+        case 22u: { return rows(4u, 4u, 4u, 4u, 7u); } // L
+        case 23u: { return rows(5u, 7u, 7u, 5u, 5u); } // M
+        case 24u: { return rows(5u, 7u, 5u, 5u, 5u); } // N
+        case 25u: { return rows(7u, 5u, 5u, 5u, 7u); } // O
+        case 26u: { return rows(6u, 5u, 6u, 4u, 4u); } // P
+        case 27u: { return rows(6u, 5u, 6u, 5u, 5u); } // R
+        case 28u: { return rows(3u, 4u, 2u, 1u, 6u); } // S
+        case 29u: { return rows(7u, 2u, 2u, 2u, 2u); } // T
+        case 30u: { return rows(5u, 5u, 5u, 5u, 7u); } // U
+        case 31u: { return rows(5u, 5u, 5u, 5u, 2u); } // V
+        case 32u: { return rows(5u, 5u, 7u, 7u, 5u); } // W
+        case 33u: { return rows(5u, 5u, 2u, 2u, 2u); } // Y
+        case 34u: { return rows(0u, 2u, 0u, 2u, 0u); } // :
         default: { return 0u; }
     }
+}
+
+fn glyph_hit(pos: vec2<f32>, origin: vec2<f32>, ch: u32) -> bool {
+    if pos.x < origin.x || pos.y < origin.y {
+        return false;
+    }
+    let rel = pos - origin;
+    if rel.x >= 4.0 * TEXT_SCALE || rel.y >= 5.0 * TEXT_SCALE {
+        return false;
+    }
+    let col = u32(floor(rel.x / TEXT_SCALE));
+    let row = u32(floor(rel.y / TEXT_SCALE));
+    if col >= 3u {
+        return false;
+    }
+    let shift = row * 3u + (2u - col);
+    return ((glyph_bits(ch) >> shift) & 1u) == 1u;
 }
 
 fn text_hit(pos: vec2<f32>, origin: vec2<f32>) -> bool {
     if pos.x < origin.x || pos.y < origin.y {
         return false;
     }
-    let rel = pos - origin;
     let char_w = 4.0 * TEXT_SCALE;
-    let ci = u32(floor(rel.x / char_w));
-    if ci >= params.label_len || rel.y >= 5.0 * TEXT_SCALE {
-        return false;
-    }
-    let col = u32(floor((rel.x - f32(ci) * char_w) / TEXT_SCALE));
-    let row = u32(floor(rel.y / TEXT_SCALE));
-    if col >= 3u {
+    let ci = u32(floor((pos.x - origin.x) / char_w));
+    if ci >= params.label_len {
         return false;
     }
     let ch = (params.label_lo >> (ci * 4u)) & 0xFu;
-    let shift = row * 3u + (2u - col);
-    return ((glyph_bits(ch) >> shift) & 1u) == 1u;
+    return glyph_hit(pos, origin + vec2<f32>(f32(ci) * char_w, 0.0), ch);
+}
+
+// Legend labels are packed as five 6-bit character codes per word.
+fn legend_lo(item: u32) -> u32 {
+    switch item {
+        case 0u: { return 0x003D885Cu; } // SYNC
+        case 1u: { return 0x0D65669Eu; } // UPLOAD
+        case 2u: { return 0x0D49B79Cu; } // SURFACE
+        case 3u: { return 0x1064F611u; } // ENCODE
+        case 4u: { return 0x155CE79Cu; } // SUBMIT
+        case 5u: { return 0x117116DAu; } // PRESENT
+        case 6u: { return 0x1940D51Cu; } // SHADOW
+        case 7u: { return 0x1B454759u; } // OTHER
+        case 8u: { return 0x1571D799u; } // OUTSIDE
+        case 9u: { return 0x114D078Eu; } // BUDGET
+        case 10u: { return 0x006D17D9u; } // OVER
+        case 11u: { return 0x0001E693u; } // GPU
+        default: { return 0u; }
+    }
+}
+
+fn legend_hi(item: u32) -> u32 {
+    switch item {
+        case 1u: { return 0x00000010u; } // UPLOAD: D
+        case 2u: { return 0x0000044Fu; } // SURFACE: CE
+        case 3u: { return 0x00000011u; } // ENCODE: E
+        case 4u: { return 0x0000001Du; } // SUBMIT: T
+        case 5u: { return 0x00000758u; } // PRESENT: NT
+        case 6u: { return 0x00000020u; } // SHADOW: W
+        case 8u: { return 0x00000450u; } // OUTSIDE: DE
+        case 9u: { return 0x0000001Du; } // BUDGET: T
+        default: { return 0u; }
+    }
+}
+
+fn legend_len(item: u32) -> u32 {
+    switch item {
+        case 0u: { return 4u; } // SYNC
+        case 1u: { return 6u; } // UPLOAD
+        case 2u: { return 7u; } // SURFACE
+        case 3u: { return 6u; } // ENCODE
+        case 4u: { return 6u; } // SUBMIT
+        case 5u: { return 7u; } // PRESENT
+        case 6u: { return 6u; } // SHADOW
+        case 7u: { return 5u; } // OTHER
+        case 8u: { return 7u; } // OUTSIDE
+        case 9u: { return 6u; } // BUDGET
+        case 10u: { return 4u; } // OVER
+        case 11u: { return 3u; } // GPU
+        default: { return 0u; }
+    }
+}
+
+fn legend_char(item: u32, ci: u32) -> u32 {
+    if ci < 5u {
+        return (legend_lo(item) >> (ci * 6u)) & 0x3Fu;
+    }
+    return (legend_hi(item) >> ((ci - 5u) * 6u)) & 0x3Fu;
+}
+
+fn legend_color(item: u32) -> vec3<f32> {
+    switch item {
+        case 9u: { return vec3<f32>(0.90, 0.90, 0.90); } // 16.67 ms line
+        case 10u: { return vec3<f32>(1.0, 0.2, 0.2); } // overflow cap
+        case 11u: { return vec3<f32>(0.639, 0.902, 0.208); } // shadow GPU marker
+        default: { return segment_color(item); }
+    }
+}
+
+fn label_hit(pos: vec2<f32>, origin: vec2<f32>, item: u32) -> bool {
+    if pos.x < origin.x || pos.y < origin.y {
+        return false;
+    }
+    let char_w = 4.0 * TEXT_SCALE;
+    let ci = u32(floor((pos.x - origin.x) / char_w));
+    if ci >= legend_len(item) {
+        return false;
+    }
+    return glyph_hit(pos, origin + vec2<f32>(f32(ci) * char_w, 0.0), legend_char(item, ci));
 }
 
 @fragment
@@ -151,7 +268,8 @@ fn fs_graph(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let plot_left = origin.x + 8.0;
     let plot_right = origin.x + size.x - 8.0;
     let plot_top = origin.y + 24.0;
-    let plot_bottom = origin.y + size.y - 17.0;
+    let legend_h = f32(LEGEND_ROWS) * LEGEND_ROW_H + 4.0;
+    let plot_bottom = origin.y + size.y - legend_h - 4.0;
     let plot_w = max(plot_right - plot_left, 1.0);
     let plot_h = max(plot_bottom - plot_top, 1.0);
     let in_plot = pos.x >= plot_left && pos.x <= plot_right && pos.y >= plot_top && pos.y <= plot_bottom;
@@ -208,15 +326,23 @@ fn fs_graph(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
 
-    // Fixed-order colour key along the bottom edge.
-    let key_top = plot_bottom + 3.0;
-    let key_bottom = origin.y + size.y - 3.0;
-    if pos.y >= key_top && pos.y < key_bottom && pos.x >= plot_left {
-        let key_w = 13.0;
-        let key_idx = u32(floor((pos.x - plot_left) / key_w));
-        let within = (pos.x - plot_left) - f32(key_idx) * key_w;
-        if key_idx < SEGMENTS && within < 8.0 {
-            color = vec4<f32>(segment_color(key_idx), 1.0);
+    // Legend under the plot: coloured square, colon and source name.
+    let legend_top = plot_bottom + 4.0;
+    if pos.y >= legend_top && pos.y < origin.y + size.y - 2.0 && pos.x >= plot_left {
+        let col_w = plot_w / f32(LEGEND_COLS);
+        for (var i = 0u; i < LEGEND_ITEMS; i = i + 1u) {
+            let item_x = plot_left + f32(i % LEGEND_COLS) * col_w;
+            let item_y = legend_top + f32(i / LEGEND_COLS) * LEGEND_ROW_H;
+            if pos.x >= item_x && pos.x < item_x + LEGEND_SQUARE
+                && pos.y >= item_y + 1.0 && pos.y < item_y + 1.0 + LEGEND_SQUARE {
+                color = vec4<f32>(legend_color(i), 1.0);
+            }
+            if glyph_hit(pos.xy, vec2<f32>(item_x + 10.0, item_y), 34u) {
+                color = vec4<f32>(0.70, 0.76, 0.85, 1.0);
+            }
+            if label_hit(pos.xy, vec2<f32>(item_x + 18.0, item_y), i) {
+                color = vec4<f32>(0.90, 0.93, 0.98, 1.0);
+            }
         }
     }
 

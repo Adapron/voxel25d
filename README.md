@@ -79,9 +79,10 @@ stages measured inside `Renderer::render` (`sync`, `upload`, `surface`, `encode`
 bar's total is `max(dt_us, render_us)`. A light horizontal line marks the
 16.67 ms (60 FPS) budget, a red cap marks frames where `render_us > dt_us`, and a
 yellow dash marks the measured shadow-GPU duration when `--shadow-sync` is on.
-The numeric label at the top is the Y-scale in milliseconds; the colour key at
-the bottom lists the segments in the same stacked order. The panel is positioned
-from the real viewport, so it follows window resizes. It is drawn by
+The numeric label at the top is the Y-scale in milliseconds. A legend under the
+plot shows a coloured square, a colon and the source name for every segment and
+marker. The panel is positioned from the real viewport, so it follows window
+resizes. It is drawn by
 `src/shaders/graph.wgsl` from a small per-frame storage buffer; no
 full-resolution texture is uploaded per frame. Its CPU cost is reported
 separately as `graph_us` in the `PROFILE` line and is also included in

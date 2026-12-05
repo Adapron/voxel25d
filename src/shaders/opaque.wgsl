@@ -29,6 +29,13 @@ const TEXTURE_SIZE: u32 = 16u;
 const DEPTH_BIAS: f32 = 2e-5;
 // Fraction of the albedo kept where the surface faces away from the sun.
 const AMBIENT: f32 = 0.35;
+// Shadow source selectors stored in `VolumeInfo.local_shadow`. Chunks read the
+// shared world-space mask, objects their own local volume, and objects with
+// shadow reception disabled are always lit. Mirrors the `SHADOW_SOURCE_*`
+// constants in src/gpu/types.rs.
+const SHADOW_SOURCE_WORLD: u32 = 0u;
+const SHADOW_SOURCE_LOCAL: u32 = 1u;
+const SHADOW_SOURCE_NONE: u32 = 2u;
 
 struct Globals {
     viewport: vec2<f32>,
@@ -82,8 +89,8 @@ struct VolumeInfo {
     dest_half: vec4<f32>,
     // World offset added to the sampled coordinate (chunks only).
     texture_origin: vec4<f32>,
-    // Non-zero for rotated objects, which receive shadows through their own
-    // local shadow volume instead of the world-space mask.
+    // Shadow source selector: 0 = world-space mask (chunks), 1 = this volume's
+    // local shadow volume (objects), 2 = shadows disabled (always lit).
     local_shadow: u32,
     _shadow_padding0: u32,
     _shadow_padding1: u32,
@@ -303,9 +310,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let world_xy = vec2<i32>(round(in.origin)) + local;
     let world = vec3<i32>(world_xy.x, world_xy.y, i32(in.layer));
     let albedo = material_color(material, texture_coord(local, in.local_layer)).rgb;
-    var color = shade(normal, albedo, world);
-    if volume.local_shadow != 0u {
+    var color: vec3<f32>;
+    if volume.local_shadow == SHADOW_SOURCE_LOCAL {
         color = shade_lit(normal, albedo, !local_shadowed(local, in.local_layer));
+    } else if volume.local_shadow == SHADOW_SOURCE_NONE {
+        // Shadow reception disabled: keep the sun term but never sample a
+        // shadow. Directional shading from the normal still applies.
+        color = shade_lit(normal, albedo, true);
+    } else {
+        color = shade(normal, albedo, world);
     }
     return vec4<f32>(color, 1.0);
 }

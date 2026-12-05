@@ -257,6 +257,11 @@ fn objects_store_shadows_in_local_space() {
     assert!(opaque.contains("fn local_shadowed("));
     assert!(opaque.contains("volume.local_shadow"));
     assert!(opaque.contains("shade_lit(normal, albedo, !local_shadowed(local, in.local_layer))"));
+    // A per-object flag can disable shadow reception: the tri-state selector
+    // falls back to fully lit shading while keeping the normal-based sun term.
+    assert!(opaque.contains("const SHADOW_SOURCE_NONE: u32 = 2u;"));
+    assert!(opaque.contains("volume.local_shadow == SHADOW_SOURCE_NONE"));
+    assert!(opaque.contains("shade_lit(normal, albedo, true)"));
 
     // The harvest resolves the exact destination texel the rotate pass sampled
     // each solid template voxel from, then copies the world result bit into that

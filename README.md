@@ -227,6 +227,7 @@ shadow pacing/queue logic in `shadows.rs` rather than growing `gpu.rs`.
 | `F4`              | Toggle the debug panel                              |
 | `,` / `.`         | Move the debug focus layer down / up                |
 | `[` / `]`         | Rotate the sun direction (hold to sweep continuously) |
+| `R`               | Toggle shadow reception on the tumbling cube (it still casts) |
 | —                 | The demo cube tumbles on all three axes automatically |
 | `Esc`             | Quit                                                |
 
@@ -298,10 +299,14 @@ frame, so a burst of new chunks cannot stall a frame. Swap `height` and/or
 ## Objects
 
 A placed object is its type, a world position and an orientation:
-`Object { kind, position, rotation }` in `src/objects.rs`. `position.xy` is the
-object's minimum corner in world voxel coordinates, `position.z` is its base
-layer, and `rotation` is a quaternion about the object's centre. The CPU keeps
-no per-instance voxels; only this small record ever crosses to the GPU.
+`Object { kind, position, rotation, receives_shadows }` in `src/objects.rs`.
+`position.xy` is the object's minimum corner in world voxel coordinates,
+`position.z` is its base layer, and `rotation` is a quaternion about the
+object's centre. `receives_shadows` (default `true`) selects whether the object
+samples shadows: with it off every voxel is lit but still shaded by its normal
+and the sun, while the object keeps casting shadows onto everything else. The
+CPU keeps no per-instance voxels; only this small record ever crosses to the
+GPU.
 
 Object types live in `src/object_defs.rs`: one `fn() -> ObjectTemplate` builder
 per shape, plus an entry in `DEFINITIONS`. The registry builds each template

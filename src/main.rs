@@ -2,8 +2,8 @@
 //!
 //! Controls: WASD / arrows move, mouse wheel zooms, P toggles pixel snapping,
 //! N toggles the normal overlay, F3 toggles the frame graph, F4 toggles the
-//! debug panel, `,` / `.` move its focus layer, `[` / `]` rotate the sun, Esc
-//! quits.
+//! debug panel, `,` / `.` move its focus layer, `[` / `]` rotate the sun, R
+//! toggles shadow reception on the tumbling cube, Esc quits.
 
 mod gpu;
 
@@ -496,6 +496,19 @@ impl ApplicationHandler for App {
                             if code == KeyCode::KeyE || code == KeyCode::KeyQ {
                                 let delta = if code == KeyCode::KeyE { 1 } else { -1 };
                                 self.objects.nudge_layer(self.demo_object, delta);
+                            }
+                            // Debug toggle: make the tumbling cube ignore
+                            // shadows (it still casts them) to compare shading.
+                            if code == KeyCode::KeyR
+                                && !event.repeat
+                                && let Some(receives) =
+                                    self.objects.toggle_receives_shadows(self.spinning_object)
+                                && let Some(w) = &self.window
+                            {
+                                let mode = if receives { "on" } else { "off" };
+                                w.set_title(&format!(
+                                    "GPU 2.5D voxel renderer - cube receives shadows {mode}"
+                                ));
                             }
                             // Mutate a demo curve control point at runtime; the
                             // renderer re-rasterises it on the next frame.

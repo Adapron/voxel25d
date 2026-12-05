@@ -9,6 +9,13 @@ pub const SCENE_RESOLUTION_SCALE: f32 = 0.5;
 pub const INITIAL_INSTANCE_CAPACITY: usize = 16;
 pub const INITIAL_CURVE_VOXEL_CAPACITY: usize = 1024;
 
+/// Shadow source selectors stored in `VolumeUniform::local_shadow`. Chunks use
+/// the shared world-space mask; objects use their own template-space volume,
+/// unless shadow reception is disabled and every voxel is lit.
+pub const SHADOW_SOURCE_WORLD: u32 = 0;
+pub const SHADOW_SOURCE_LOCAL: u32 = 1;
+pub const SHADOW_SOURCE_NONE: u32 = 2;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct Globals {
@@ -108,9 +115,10 @@ pub struct VolumeUniform {
     /// World voxel offset added to the sampled coordinate. Chunks use their
     /// world offset; objects use zero because template space is already local.
     pub texture_origin: [f32; 4],
-    /// Non-zero when the volume owns a local shadow volume. Objects receive
-    /// shadows through it so a moved object keeps its previous shadows until the
-    /// next rebuild; chunks sample the shared world-space mask instead.
+    /// Shadow source selector: [`SHADOW_SOURCE_WORLD`] for a terrain chunk's
+    /// shared world-space mask, [`SHADOW_SOURCE_LOCAL`] for an object's own
+    /// template-space shadow volume, or [`SHADOW_SOURCE_NONE`] when the object
+    /// does not receive shadows and every voxel is lit.
     pub local_shadow: u32,
     /// Keeps the struct a multiple of the `vec4` 16-byte alignment.
     pub _shadow_padding: [u32; 3],
@@ -175,7 +183,7 @@ impl VolumeUniform {
             source_half: half,
             dest_half: half,
             texture_origin: [offset[0], offset[1], 0.0, 0.0],
-            local_shadow: 0,
+            local_shadow: SHADOW_SOURCE_WORLD,
             _shadow_padding: [0; 3],
         }
     }
@@ -198,7 +206,7 @@ impl VolumeUniform {
             ],
             dest_half: [half, half, half, 0.0],
             texture_origin: [0.0; 4],
-            local_shadow: 1,
+            local_shadow: SHADOW_SOURCE_LOCAL,
             _shadow_padding: [0; 3],
         }
     }
@@ -721,6 +729,7 @@ mod tests {
     #[test]
     fn chunk_texture_space_matches_world_coordinates() {
         let info = VolumeUniform::world_space([32, 32], 61, [-64.0, 96.0]);
+        assert_eq!(info.local_shadow, SHADOW_SOURCE_WORLD);
         for local in [[0, 0, 0], [7, 19, 3], [31, 31, 60]] {
             assert_eq!(
                 texture_coord(&info, local),
@@ -737,6 +746,7 @@ mod tests {
             extent as u32,
             [source[0] as u32, source[1] as u32, source[2] as u32],
         );
+        assert_eq!(info.local_shadow, SHADOW_SOURCE_LOCAL);
         info.set_rotation(&RotateParams::new(
             Quat::IDENTITY,
             [source[0] as u32, source[1] as u32, source[2] as u32],

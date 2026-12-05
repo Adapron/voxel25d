@@ -259,8 +259,9 @@ impl ObjectType {
     }
 }
 
-/// A placed object. The CPU stores only its type, position and rotation; the
-/// rotated voxel layers are generated on the GPU every frame.
+/// A placed object. The CPU stores only its type, position, rotation and
+/// whether it receives shadows; the rotated voxel layers are generated on the
+/// GPU every frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Object {
     pub kind: ObjectType,
@@ -270,6 +271,10 @@ pub struct Object {
     /// Orientation of the object about its centre. Identity for an unrotated
     /// object.
     pub rotation: Quat,
+    /// Whether the object samples shadows. When `false` every voxel is lit
+    /// (directional shading from its normal still applies) while the object
+    /// keeps casting shadows onto everything else.
+    pub receives_shadows: bool,
 }
 
 /// A rotation with non-finite or near-zero length is replaced by identity so a
@@ -288,11 +293,19 @@ impl Object {
             kind,
             position,
             rotation: Quat::IDENTITY,
+            receives_shadows: true,
         }
     }
 
     pub fn with_rotation(mut self, rotation: Quat) -> Self {
         self.rotation = sanitised_rotation(rotation);
+        self
+    }
+
+    /// Sets whether this object receives shadows. Builders start with shadow
+    /// reception enabled.
+    pub fn with_receives_shadows(mut self, receives_shadows: bool) -> Self {
+        self.receives_shadows = receives_shadows;
         self
     }
 
@@ -427,6 +440,28 @@ impl ObjectWorld {
         let current = self.objects.get(index)?.base_layer();
         let target = (i64::from(current) + i64::from(delta)).clamp(0, i64::from(u32::MAX)) as u32;
         self.set_base_layer(index, target)
+    }
+
+    /// Sets whether object `index` receives shadows. Returns the new value, or
+    /// `None` if `index` is out of range. The object still casts shadows.
+    pub fn set_receives_shadows(&mut self, index: usize, receives: bool) -> Option<bool> {
+        let changed = {
+            let object = self.objects.get_mut(index)?;
+            let changed = object.receives_shadows != receives;
+            object.receives_shadows = receives;
+            changed
+        };
+        if changed {
+            self.mark_dirty();
+        }
+        Some(receives)
+    }
+
+    /// Flips whether object `index` receives shadows. Returns the new value, or
+    /// `None` if `index` is out of range.
+    pub fn toggle_receives_shadows(&mut self, index: usize) -> Option<bool> {
+        let receives = self.objects.get(index)?.receives_shadows;
+        self.set_receives_shadows(index, !receives)
     }
 
     fn mark_dirty(&mut self) {
@@ -693,6 +728,32 @@ mod tests {
 
         assert_eq!(world.set_rotation(9, Quat::IDENTITY), None);
         assert_eq!(world.rotate(9, Quat::IDENTITY), None);
+    }
+
+    #[test]
+    fn shadow_reception_defaults_on_and_toggles() {
+        let mut world = ObjectWorld::new();
+        let index = world.add(Object::new(sphere(), Vec3::ZERO));
+        assert!(world.objects()[index].receives_shadows);
+        assert!(
+            !Object::new(sphere(), Vec3::ZERO)
+                .with_receives_shadows(false)
+                .receives_shadows
+        );
+
+        let after_add = world.revision();
+        assert_eq!(world.toggle_receives_shadows(index), Some(false));
+        assert!(!world.objects()[index].receives_shadows);
+        assert_ne!(world.revision(), after_add);
+
+        let after_toggle = world.revision();
+        assert_eq!(world.set_receives_shadows(index, false), Some(false));
+        assert_eq!(world.revision(), after_toggle, "unchanged value is a no-op");
+
+        assert_eq!(world.toggle_receives_shadows(index), Some(true));
+        assert!(world.objects()[index].receives_shadows);
+        assert_eq!(world.toggle_receives_shadows(9), None);
+        assert_eq!(world.set_receives_shadows(9, false), None);
     }
 
     #[test]

@@ -155,8 +155,9 @@ impl Renderer {
         window: Arc<Window>,
         shadow_columns_per_frame: u32,
         shadow_sync: bool,
+        vsync: bool,
     ) -> Result<Self, String> {
-        let gpu = Gpu::new(window).await?;
+        let gpu = Gpu::new(window, vsync).await?;
         let frame = Frame::new(&gpu)?;
         let mut scene = Scene::new(&gpu.device, &gpu.layouts, &gpu.pipelines);
 

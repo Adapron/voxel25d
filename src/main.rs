@@ -257,6 +257,8 @@ struct App {
     spin_sun: bool,
     /// Drain the queue around each shadow batch to measure its GPU duration.
     shadow_sync: bool,
+    /// Present with `Fifo` (vsync on) instead of Mailbox/Immediate.
+    vsync: bool,
     /// Whether the in-app frame-time graph is shown.
     show_graph: bool,
     /// Last `FRAME_HISTORY` samples, drawn by the graph pass.
@@ -274,6 +276,7 @@ impl App {
         shadow_budget: u32,
         spin_sun: bool,
         shadow_sync: bool,
+        vsync: bool,
         show_graph: bool,
         frame_logger: Option<FrameLogger>,
     ) -> Self {
@@ -325,6 +328,7 @@ impl App {
             shadow_budget,
             spin_sun,
             shadow_sync,
+            vsync,
             show_graph,
             frame_history: FrameHistory::new(),
             frame_logger,
@@ -390,6 +394,7 @@ impl ApplicationHandler for App {
             window.clone(),
             self.shadow_budget,
             self.shadow_sync,
+            self.vsync,
         )) {
             Ok(r) => self.renderer = Some(r),
             Err(e) => {
@@ -586,6 +591,7 @@ fn main() {
     let mut shadow_budget = DEFAULT_SHADOW_COLUMNS_PER_FRAME;
     let mut spin_sun = false;
     let mut shadow_sync = false;
+    let mut vsync = false;
     let mut show_graph = false;
     let mut frame_log: Option<FrameLogTarget> = None;
     let mut frame_top = 5usize;
@@ -621,6 +627,8 @@ fn main() {
             spin_sun = true;
         } else if arg == "--shadow-sync" {
             shadow_sync = true;
+        } else if arg == "--vsync" {
+            vsync = true;
         } else if arg == "--frame-graph" {
             show_graph = true;
         } else if arg == "--frame-log" {
@@ -678,6 +686,7 @@ fn main() {
         shadow_budget,
         spin_sun,
         shadow_sync,
+        vsync,
         show_graph,
         frame_logger,
     );

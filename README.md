@@ -92,18 +92,18 @@ Colour map (segments stack bottom → top in this order):
 
 | Graph element | Colour | Represents |
 | --- | --- | --- |
-| `sync` | `#4D8CF2` | `sync_us` — command-encoder creation and chunk sync |
-| `upload` | `#4DCCD9` | `upload_us` — uniform, scene/text and graph uploads |
-| `surface` | `#F28C33` | `surface_us` — `get_current_texture()`, may include swapchain waits |
-| `encode` | `#8CD959` | `encode_us` — render-pass recording, blit, text and graph passes |
-| `submit` | `#D959B3` | `submit_us` — `queue.submit` |
-| `present` | `#F2D94D` | `present_us` — `queue.present` |
-| `shadow_cpu` | `#B373F2` | `shadow_cpu_us` — shadow batch scheduling after present |
-| `other_render` | `#8C99B3` | `other_render_us` — render time not attributed to a stage |
-| `outside_render` | `#2E384D` | `outside_render_us` — `dt_us - render_us`, waits outside `render` |
-| 16.67 ms line | `#E6E6E6` | 60 FPS frame-budget reference line |
-| overflow cap | `#FF3333` | marker on a bar where `render_us > dt_us` |
-| shadow GPU marker | `#FFD940` | measured `shadow_gpu_us` (only with `--shadow-sync`) |
+| `sync` | Blue | `sync_us` — command-encoder creation and chunk sync |
+| `upload` | Cyan | `upload_us` — uniform, scene/text and graph uploads |
+| `surface` | Orange | `surface_us` — `get_current_texture()`, may include swapchain waits |
+| `encode` | Green | `encode_us` — render-pass recording, blit, text and graph passes |
+| `submit` | Pink | `submit_us` — `queue.submit` |
+| `present` | Yellow | `present_us` — `queue.present` |
+| `shadow_cpu` | Purple | `shadow_cpu_us` — shadow batch scheduling after present |
+| `other_render` | Grey | `other_render_us` — render time not attributed to a stage |
+| `outside_render` | Navy | `outside_render_us` — `dt_us - render_us`, waits outside `render` |
+| 16.67 ms line | White | 60 FPS frame-budget reference line |
+| overflow cap | Red | marker on a bar where `render_us > dt_us` |
+| shadow GPU marker | Lime | measured `shadow_gpu_us` (only with `--shadow-sync`) |
 
 The nine stacked segments together total `max(dt_us, render_us)`.
 

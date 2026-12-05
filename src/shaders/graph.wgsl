@@ -73,15 +73,15 @@ fn segment_us(sample: GraphSample, index: u32) -> f32 {
 
 fn segment_color(index: u32) -> vec3<f32> {
     switch index {
-        case 0u: { return vec3<f32>(0.30, 0.55, 0.95); } // sync
-        case 1u: { return vec3<f32>(0.30, 0.80, 0.85); } // upload
-        case 2u: { return vec3<f32>(0.95, 0.55, 0.20); } // surface
-        case 3u: { return vec3<f32>(0.55, 0.85, 0.35); } // encode
-        case 4u: { return vec3<f32>(0.85, 0.35, 0.70); } // submit
-        case 5u: { return vec3<f32>(0.95, 0.85, 0.30); } // present
-        case 6u: { return vec3<f32>(0.70, 0.45, 0.95); } // shadow cpu
-        case 7u: { return vec3<f32>(0.55, 0.60, 0.70); } // other render
-        case 8u: { return vec3<f32>(0.18, 0.22, 0.30); } // outside render
+        case 0u: { return vec3<f32>(0.231, 0.510, 0.965); } // sync - blue
+        case 1u: { return vec3<f32>(0.024, 0.714, 0.831); } // upload - cyan
+        case 2u: { return vec3<f32>(0.961, 0.620, 0.043); } // surface - orange
+        case 3u: { return vec3<f32>(0.133, 0.773, 0.369); } // encode - green
+        case 4u: { return vec3<f32>(0.925, 0.282, 0.600); } // submit - pink
+        case 5u: { return vec3<f32>(0.918, 0.702, 0.031); } // present - yellow
+        case 6u: { return vec3<f32>(0.659, 0.333, 0.969); } // shadow cpu - purple
+        case 7u: { return vec3<f32>(0.580, 0.639, 0.722); } // other render - grey
+        case 8u: { return vec3<f32>(0.118, 0.227, 0.373); } // outside render - navy
         default: { return vec3<f32>(0.0, 0.0, 0.0); }
     }
 }
@@ -192,7 +192,7 @@ fn fs_graph(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 if sample.shadow_gpu_us >= 0.0 {
                     let marker_y = plot_bottom - (sample.shadow_gpu_us / params.scale_us) * plot_h;
                     if abs(pos.y - marker_y) < 0.8 {
-                        color = vec4<f32>(1.0, 0.85, 0.25, 1.0);
+                        color = vec4<f32>(0.639, 0.902, 0.208, 1.0);
                     }
                 }
             }

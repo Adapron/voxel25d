@@ -43,6 +43,18 @@ fn text_pass_parses_and_validates() {
 }
 
 #[test]
+fn graph_pass_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/graph.wgsl"));
+    assert!(entry_points.contains(&"vs_graph".to_string()));
+    assert!(entry_points.contains(&"fs_graph".to_string()));
+    // The panel must be placed from the viewport uniform, not a hardcoded size.
+    let source = include_str!("../src/shaders/graph.wgsl");
+    assert!(source.contains("var<uniform> params: GraphParams;"));
+    assert!(source.contains("viewport: vec2<f32>"));
+    assert!(source.contains("var<storage, read> samples: array<GraphSample>;"));
+}
+
+#[test]
 fn terrain_compute_parses_and_validates() {
     let entry_points = validate(include_str!("../src/shaders/terrain.wgsl"));
     assert!(entry_points.contains(&"cs_fill".to_string()));

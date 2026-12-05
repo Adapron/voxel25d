@@ -7,6 +7,7 @@ pub mod curves;
 pub mod normals;
 pub mod object_defs;
 pub mod objects;
+pub mod profile;
 pub mod projection;
 pub mod shadows;
 pub mod sun;

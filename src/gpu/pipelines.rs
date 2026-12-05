@@ -8,6 +8,7 @@ pub(super) struct Shaders {
     pub opaque: wgpu::ShaderModule,
     pub transparent: wgpu::ShaderModule,
     pub text: wgpu::ShaderModule,
+    pub graph: wgpu::ShaderModule,
     pub terrain: wgpu::ShaderModule,
     pub blit: wgpu::ShaderModule,
     pub curve: wgpu::ShaderModule,
@@ -31,6 +32,10 @@ impl Shaders {
         let text_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("text shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/text.wgsl").into()),
+        });
+        let graph_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("graph shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/graph.wgsl").into()),
         });
         let terrain_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("terrain shader"),
@@ -58,6 +63,7 @@ impl Shaders {
             opaque: opaque_shader,
             transparent: transparent_shader,
             text: text_shader,
+            graph: graph_shader,
             terrain: terrain_shader,
             blit: blit_shader,
             curve: curve_shader,
@@ -339,8 +345,10 @@ pub(super) struct Pipelines {
     pub curve: wgpu::RenderPipeline,
     pub compute: wgpu::ComputePipeline,
     pub text: wgpu::RenderPipeline,
+    pub graph: wgpu::RenderPipeline,
     pub blit: wgpu::RenderPipeline,
     pub text_layout: wgpu::BindGroupLayout,
+    pub graph_layout: wgpu::BindGroupLayout,
     pub blit_layout: wgpu::BindGroupLayout,
 }
 
@@ -548,6 +556,66 @@ impl Pipelines {
             cache: None,
         });
 
+        let graph_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("graph bind layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let graph_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("graph pipeline layout"),
+                bind_group_layouts: &[Some(&graph_bind_layout)],
+                immediate_size: 0,
+            });
+        let graph_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("graph pipeline"),
+            layout: Some(&graph_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shaders.graph,
+                entry_point: Some("vs_graph"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shaders.graph,
+                entry_point: Some("fs_graph"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let blit_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blit bind layout"),
             entries: &[
@@ -608,8 +676,10 @@ impl Pipelines {
             curve: curve_pipeline,
             compute: compute_pipeline,
             text: text_pipeline,
+            graph: graph_pipeline,
             blit: blit_pipeline,
             text_layout: text_bind_layout,
+            graph_layout: graph_bind_layout,
             blit_layout: blit_bind_layout,
         }
     }

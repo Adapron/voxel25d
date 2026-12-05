@@ -100,6 +100,48 @@ pub struct CurveVoxelGpu {
     pub _padding: f32,
 }
 
+/// Placement and scale for the frame-time graph overlay. Mirrors `GraphParams`
+/// in `graph.wgsl`; the panel is positioned from the real viewport rather than
+/// a hardcoded window size.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct GraphParams {
+    pub viewport: [f32; 2],
+    pub panel_origin: [f32; 2],
+    pub panel_size: [f32; 2],
+    pub count: u32,
+    pub scale_us: f32,
+    pub reference_us: f32,
+    pub max_ms: f32,
+    /// Number of characters in `label_lo`.
+    pub label_len: u32,
+    /// Up to eight label characters, four bits each. `0..=9` are digits,
+    /// `10` is `.`, `11` is `m` and `12` is `s`.
+    pub label_lo: u32,
+    pub _padding: [f32; 4],
+}
+
+/// One frame's stacked-bar values for the graph storage buffer. Mirrors
+/// `GraphSample` in `graph.wgsl`; `shadow_gpu_us` is negative when unmeasured.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct GraphSampleGpu {
+    pub sync_us: f32,
+    pub upload_us: f32,
+    pub surface_us: f32,
+    pub encode_us: f32,
+    pub submit_us: f32,
+    pub present_us: f32,
+    pub shadow_cpu_us: f32,
+    pub other_render_us: f32,
+    pub outside_render_us: f32,
+    pub total_us: f32,
+    /// Negative when `--shadow-sync` did not measure it; not stacked into bars.
+    pub shadow_gpu_us: f32,
+    /// `1.0` when `render_us > dt_us`, so the graph can mark the overflow.
+    pub render_over_dt: f32,
+}
+
 /// GPU resources for one voxel volume: the material and normal layer textures,
 /// the per-layer bounds table and the uniform that locates its instances. Group
 /// 1 is bound from here. A terrain chunk owns its textures (generated on the
@@ -162,5 +204,18 @@ mod tests {
         // Uniform buffers need 16-byte alignment; the WGSL struct matches.
         assert_eq!(std::mem::size_of::<ShadowBatch>(), 16);
         assert_eq!(std::mem::offset_of!(ShadowBatch, count), 4);
+
+        // `graph.wgsl` mirrors these exactly. The params struct is padded to a
+        // 16-byte multiple so the uniform binding size has no hidden tail.
+        assert_eq!(std::mem::size_of::<GraphParams>(), 64);
+        assert_eq!(std::mem::offset_of!(GraphParams, count), 24);
+        assert_eq!(std::mem::offset_of!(GraphParams, scale_us), 28);
+        assert_eq!(std::mem::offset_of!(GraphParams, label_lo), 44);
+
+        assert_eq!(std::mem::size_of::<GraphSampleGpu>(), 48);
+        assert_eq!(std::mem::offset_of!(GraphSampleGpu, encode_us), 12);
+        assert_eq!(std::mem::offset_of!(GraphSampleGpu, total_us), 36);
+        assert_eq!(std::mem::offset_of!(GraphSampleGpu, shadow_gpu_us), 40);
+        assert_eq!(std::mem::offset_of!(GraphSampleGpu, render_over_dt), 44);
     }
 }

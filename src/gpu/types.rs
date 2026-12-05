@@ -515,6 +515,163 @@ mod tests {
         assert_eq!(std::mem::offset_of!(HarvestParams, base_layer), 136);
     }
 
+    /// Applies the rows of a rotation matrix to a vector, mirroring the shader's
+    /// `transform`.
+    fn apply_rows(rows: [[f32; 4]; 3], v: glam::Vec3) -> glam::Vec3 {
+        glam::Vec3::new(
+            rows[0][0] * v.x + rows[0][1] * v.y + rows[0][2] * v.z,
+            rows[1][0] * v.x + rows[1][1] * v.y + rows[1][2] * v.z,
+            rows[2][0] * v.x + rows[2][1] * v.y + rows[2][2] * v.z,
+        )
+    }
+
+    /// Mirrors `template_cell` in `shadows_harvest.wgsl` and the sampling in
+    /// `rotate.wgsl`: destination texel -> template voxel.
+    fn rotate_template_cell(params: &RotateParams, dest: [i32; 3]) -> [i32; 3] {
+        let dest_size = glam::Vec3::new(
+            params.dest_size[0],
+            params.dest_size[1],
+            params.dest_size[2],
+        );
+        let source_size = glam::Vec3::new(
+            params.source_size[0],
+            params.source_size[1],
+            params.source_size[2],
+        );
+        let centre = glam::Vec3::new(
+            dest[0] as f32 + 0.5,
+            dest[1] as f32 + 0.5,
+            dest[2] as f32 + 0.5,
+        ) - dest_size * 0.5;
+        let src = apply_rows(params.inverse, centre) + source_size * 0.5;
+        [
+            src.x.floor() as i32,
+            src.y.floor() as i32,
+            src.z.floor() as i32,
+        ]
+    }
+
+    /// Mirrors `dest_cell` in `shadows_harvest.wgsl`: template voxel -> the
+    /// destination texel the rotate pass sampled it from.
+    fn harvest_dest_cell(params: &RotateParams, source: [i32; 3]) -> Option<[i32; 3]> {
+        let dest_size = glam::Vec3::new(
+            params.dest_size[0],
+            params.dest_size[1],
+            params.dest_size[2],
+        );
+        let source_size = glam::Vec3::new(
+            params.source_size[0],
+            params.source_size[1],
+            params.source_size[2],
+        );
+        let centre = glam::Vec3::new(
+            source[0] as f32 + 0.5,
+            source[1] as f32 + 0.5,
+            source[2] as f32 + 0.5,
+        ) - source_size * 0.5;
+        let dest_centre = apply_rows(params.forward, centre) + dest_size * 0.5;
+        let base = [
+            (dest_centre.x - 0.5).floor() as i32,
+            (dest_centre.y - 0.5).floor() as i32,
+            (dest_centre.z - 0.5).floor() as i32,
+        ];
+        let in_dest = |cell: [i32; 3]| {
+            (0..params.dest_size[0] as i32).contains(&cell[0])
+                && (0..params.dest_size[1] as i32).contains(&cell[1])
+                && (0..params.dest_size[2] as i32).contains(&cell[2])
+        };
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let candidate = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    if in_dest(candidate) && rotate_template_cell(params, candidate) == source {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn harvest_mapping_matches_the_rotation_pass() {
+        let rotations = [
+            Quat::IDENTITY,
+            Quat::from_axis_angle(glam::Vec3::X, 0.7),
+            Quat::from_axis_angle(glam::Vec3::new(0.3, 0.5, 0.8).normalize(), 1.1),
+            Quat::from_euler(glam::EulerRot::XYZ, 0.4, 1.2, -0.6),
+        ];
+        for kind in ObjectType::all() {
+            let [w, h, l] = kind.dimensions();
+            let extent = kind.rotation_extent();
+            for rotation in rotations {
+                let params = RotateParams::new(rotation, [w, h, l], extent);
+
+                // Every template voxel the rotation pass samples must resolve to
+                // a destination texel that samples that same voxel back.
+                let mut sampled = vec![false; (w * h * l) as usize];
+                for z in 0..extent as i32 {
+                    for y in 0..extent as i32 {
+                        for x in 0..extent as i32 {
+                            let cell = rotate_template_cell(&params, [x, y, z]);
+                            if (0..w as i32).contains(&cell[0])
+                                && (0..h as i32).contains(&cell[1])
+                                && (0..l as i32).contains(&cell[2])
+                            {
+                                let index = ((cell[2] as u32 * h + cell[1] as u32) * w
+                                    + cell[0] as u32)
+                                    as usize;
+                                sampled[index] = true;
+                            }
+                        }
+                    }
+                }
+                for z in 0..l as i32 {
+                    for y in 0..h as i32 {
+                        for x in 0..w as i32 {
+                            let index = ((z as u32 * h + y as u32) * w + x as u32) as usize;
+                            if !sampled[index] {
+                                continue;
+                            }
+                            let source = [x, y, z];
+                            let dest = harvest_dest_cell(&params, source).unwrap_or_else(|| {
+                                panic!("{}: no destination for {source:?}", kind.name())
+                            });
+                            assert_eq!(
+                                rotate_template_cell(&params, dest),
+                                source,
+                                "{}: harvest dest {dest:?} does not sample {source:?}",
+                                kind.name()
+                            );
+                        }
+                    }
+                }
+
+                // Identity is the regression case: the old forward-round mapping
+                // landed one texel past the cell the rotate pass sampled.
+                if rotation == Quat::IDENTITY {
+                    for z in 0..l as i32 {
+                        for y in 0..h as i32 {
+                            for x in 0..w as i32 {
+                                let expected = [
+                                    x + (extent as i32 - w as i32) / 2,
+                                    y + (extent as i32 - h as i32) / 2,
+                                    z + (extent as i32 - l as i32) / 2,
+                                ];
+                                assert_eq!(
+                                    harvest_dest_cell(&params, [x, y, z]),
+                                    Some(expected),
+                                    "{}: identity pose for ({x}, {y}, {z})",
+                                    kind.name()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn rotate_params_hold_inverse_and_forward_rotations() {
         let rotation = Quat::from_axis_angle(glam::Vec3::new(0.3, 0.5, 0.8).normalize(), 0.7);

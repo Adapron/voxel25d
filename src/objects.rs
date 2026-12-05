@@ -6,6 +6,8 @@
 //! every placed instance resamples into its own rotated volume each frame. The
 //! CPU never stores a copy of the world or of placed objects' voxels.
 
+use std::collections::VecDeque;
+
 use glam::{IVec3, Quat, Vec2, Vec3};
 
 use crate::normals;
@@ -21,7 +23,10 @@ pub struct ObjectTemplate {
     pub voxels: Vec<u32>,
     /// Per-voxel surface normal, same order as `voxels`. Computed during
     /// generation from the 26-neighbourhood, so voxels exposed only
-    /// diagonally get a diagonal normal and enclosed ones fall back to `+z`.
+    /// diagonally get a diagonal normal. Fully enclosed voxels inherit the
+    /// normal of the nearest exposed voxel: the 2.5D projection lets interior
+    /// voxels peek out around an object's silhouette, so they must shade like
+    /// the surface above them instead of falling back to a flat `+z`.
     pub normals: Vec<[f32; 3]>,
     /// Tight `[min_x, min_y, max_x, max_y]` (max exclusive) per local layer.
     /// Empty layers are `[width, height, 0, 0]` so the renderer culls them.
@@ -108,28 +113,102 @@ fn layer_bounds(size: [u32; 3], voxels: &[u32]) -> Vec<[u32; 4]> {
 
 /// Per-voxel normals for an object template. The template floats in air, so
 /// neighbours outside its local extent count as open.
+///
+/// Exposed voxels use the 26-neighbourhood average. A fully enclosed voxel has
+/// no open neighbour, so a flat `+z` fallback would shade it unlike the surface
+/// around it; that is visible because the 2.5D projection draws every layer at
+/// its own scale, letting interior voxels peek out at the silhouette. Instead we
+/// flood the nearest exposed voxel's normal inward, so subsurface voxels shade
+/// as a continuation of the surface they sit under. The template is uploaded
+/// once and the GPU rotation pass rotates these normals with the rest of the
+/// volume.
 fn template_normals(size: [u32; 3], voxels: &[u32]) -> Vec<[f32; 3]> {
     let [width, height, layers] = size;
     let (w, h, l) = (width as i32, height as i32, layers as i32);
-    voxels
-        .iter()
-        .enumerate()
-        .map(|(index, &material)| {
-            if material == Material::Air.id() as u32 {
-                return normals::UP;
-            }
-            let x = (index as u32 % width) as i32;
-            let y = ((index as u32 / width) % height) as i32;
-            let z = (index as u32 / (width * height)) as i32;
-            normals::open_direction_normal(IVec3::new(x, y, z), |p: IVec3| {
-                if p.x < 0 || p.y < 0 || p.z < 0 || p.x >= w || p.y >= h || p.z >= l {
-                    return true;
+    let air = Material::Air.id() as u32;
+    let index_of = |p: IVec3| ((p.z * h + p.y) * w + p.x) as usize;
+    let open_at = |p: IVec3| {
+        p.x < 0
+            || p.y < 0
+            || p.z < 0
+            || p.x >= w
+            || p.y >= h
+            || p.z >= l
+            || voxels[index_of(p)] == air
+    };
+    let coords_of = |index: usize| {
+        let x = (index as u32 % width) as i32;
+        let y = ((index as u32 / width) % height) as i32;
+        let z = (index as u32 / (width * height)) as i32;
+        IVec3::new(x, y, z)
+    };
+
+    let mut computed = vec![normals::UP; voxels.len()];
+    let mut filled = vec![false; voxels.len()];
+    let mut frontier = VecDeque::new();
+
+    // Seed with every solid voxel that touches open space (26-neighbourhood), so
+    // diagonal-only exposure still gets a real diagonal normal.
+    for (index, &material) in voxels.iter().enumerate() {
+        if material == air {
+            continue;
+        }
+        let centre = coords_of(index);
+        let mut exposed = false;
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        continue;
+                    }
+                    if open_at(centre + IVec3::new(dx, dy, dz)) {
+                        exposed = true;
+                    }
                 }
-                let index = ((p.z * h + p.y) * w + p.x) as usize;
-                voxels[index] == Material::Air.id() as u32
-            })
-        })
-        .collect()
+            }
+        }
+        if exposed {
+            computed[index] = normals::open_direction_normal(centre, open_at);
+            filled[index] = true;
+            frontier.push_back(index);
+        }
+    }
+
+    // Flood the nearest seed's normal into enclosed voxels. Seeds are visited in
+    // index order and the frontier expands over face neighbours, so the result is
+    // deterministic.
+    while let Some(index) = frontier.pop_front() {
+        let normal = computed[index];
+        let centre = coords_of(index);
+        for step in [
+            IVec3::X,
+            IVec3::NEG_X,
+            IVec3::Y,
+            IVec3::NEG_Y,
+            IVec3::Z,
+            IVec3::NEG_Z,
+        ] {
+            let neighbour = centre + step;
+            if neighbour.x < 0
+                || neighbour.y < 0
+                || neighbour.z < 0
+                || neighbour.x >= w
+                || neighbour.y >= h
+                || neighbour.z >= l
+            {
+                continue;
+            }
+            let neighbour_index = index_of(neighbour);
+            if filled[neighbour_index] || voxels[neighbour_index] == air {
+                continue;
+            }
+            filled[neighbour_index] = true;
+            computed[neighbour_index] = normal;
+            frontier.push_back(neighbour_index);
+        }
+    }
+
+    computed
 }
 
 /// Handle to a registered object type.
@@ -450,7 +529,8 @@ mod tests {
                     if template.voxel(x, y, z) == air {
                         continue;
                     }
-                    // Enclosed voxels fall back to +z and are never visible.
+                    // Fully enclosed voxels inherit a nearby surface normal;
+                    // they are only visible through the 2.5D layer parallax.
                     let mut exposed = false;
                     for (dx, dy, dz) in [
                         (1i32, 0i32, 0i32),
@@ -503,6 +583,47 @@ mod tests {
             (normal - glam::Vec3::splat(expected)).length() < 1e-5,
             "{normal:?}"
         );
+    }
+
+    #[test]
+    fn enclosed_voxels_inherit_the_nearest_surface_normal() {
+        // A solid 5x5x5 block: only the boundary is exposed. Interior voxels are
+        // one step under a face and must adopt that face's normal, so a rotated
+        // object's visible subsurface voxels shade like the surface around them.
+        let orb = Material::Orb.id() as u32;
+        let block = ObjectTemplate::new([5, 5, 5], vec![orb; 125]);
+        let close = |a: [f32; 3], b: [f32; 3]| {
+            (glam::Vec3::from_array(a) - glam::Vec3::from_array(b)).length() < 1e-5
+        };
+        assert!(close(block.normal(3, 2, 2), [1.0, 0.0, 0.0]), "+x interior");
+        assert!(
+            close(block.normal(1, 2, 2), [-1.0, 0.0, 0.0]),
+            "-x interior"
+        );
+        assert!(close(block.normal(2, 2, 3), [0.0, 0.0, 1.0]), "+z interior");
+        assert!(
+            close(block.normal(2, 2, 1), [0.0, 0.0, -1.0]),
+            "-z interior"
+        );
+
+        // Every solid voxel now carries a unit normal; Air keeps the fallback.
+        let air = Material::Air.id() as u32;
+        for z in 0..5 {
+            for y in 0..5 {
+                for x in 0..5 {
+                    let normal = block.normal(x, y, z);
+                    assert!(
+                        (glam::Vec3::from_array(normal).length() - 1.0).abs() < 1e-4,
+                        "non-unit normal at ({x}, {y}, {z}): {normal:?}"
+                    );
+                    assert_eq!(block.voxel(x, y, z), orb);
+                }
+            }
+        }
+        let mut with_air = vec![orb; 125];
+        with_air[0] = air;
+        let hollow = ObjectTemplate::new([5, 5, 5], with_air);
+        assert_eq!(hollow.normal(0, 0, 0), normals::UP);
     }
 
     #[test]

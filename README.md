@@ -397,9 +397,13 @@ orientation**, not the face of a cube: a voxel is only ever a single pixel.
   flat `+z` normal; fully enclosed and isolated voxels fall back to `+z`.
 - **Objects** compute their normals while the template is generated
   (`ObjectTemplate::new`), using the same 26-neighbourhood average over the
-  object's voxel mask. A sphere gets smooth outward-facing normals, a cube gets
-  axis-aligned face normals, and enclosed interior voxels fall back to `+z`.
-  The normals are uploaded once per object type alongside its material texture.
+  object's voxel mask. A sphere gets smooth outward-facing normals and a cube
+  gets axis-aligned face normals. Fully enclosed voxels inherit the normal of
+  the nearest exposed voxel instead of a flat `+z`: the layer-at-a-time
+  projection lets interior voxels peek out around the silhouette, so a
+  subsurface voxel must shade like the surface it sits under. The normals are
+  uploaded once per object type alongside its material texture, and the rotation
+  pass rotates every one of them with the object.
 - **Curves** have no occupancy field, so their normals come from the spline
   geometry: the radial direction from the curve's voxelised axis to the voxel,
   made perpendicular to the local tangent and biased toward `+z` so the visible
@@ -493,15 +497,21 @@ over several frames:
    shadows travel with the spline. Terrain and curves therefore all cast onto and
    receive from each other, and objects cast onto them.
 4. **Harvest**. Placed objects do not sample the world-space mask directly.
-   Once a rebuild's rays are complete, a final pass maps every solid voxel of
-   each object's original template through the pose the rebuild scattered its
-   casters with, and stores the world result bit in that object's own *local*
-   shadow volume, in template space. The opaque pass samples it through the same
-   inverse rotation it uses for albedo, so moving or rotating an object carries
-   its previous shadows along instead of reading uninitialised world bits at the
-   new position. The same pass copies each rasterised curve voxel's world result
-   into a stable slot keyed by its control-point span and local texture
-   coordinate, so moving or deforming a spline keeps its previous shadows.
+   Once a rebuild's rays are complete, a final pass resolves, for every solid
+   voxel of each object's original template, the destination texel the rotation
+   pass actually sampled it from at the pose the rebuild scattered its casters
+   with, and stores that world result bit in the object's own *local* shadow
+   volume, in template space. The opaque pass samples it through the same inverse
+   rotation it uses for albedo, so moving or rotating an object carries its
+   previous shadows along instead of reading uninitialised world bits at the new
+   position. The destination texel is found with a round-trip search, not a plain
+   forward round: `floor(inverse(...))` and a forward round are not exact
+   inverses, and the old mismatch harvested a neighbouring voxel's bit and could
+   leave stale shadows behind while an object turned. Template voxels the pose
+   culls are written lit, so no stale bit survives a rotation. The same pass
+   copies each rasterised curve voxel's world result into a stable slot keyed by
+   its control-point span and local texture coordinate, so moving or deforming a
+   spline keeps its previous shadows.
    The harvest is skipped only when the placed volume set changed shape (the next
    rebuild recreates it), so the object simply keeps its last shadows until then.
    Translucent water is unchanged: it composites over the shadowed opaque layer

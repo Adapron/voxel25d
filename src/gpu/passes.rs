@@ -416,8 +416,9 @@ pub fn shadow_scatter_scene(
 
 /// Copies the finished world-space shadow result into every object's local
 /// shadow volume. Runs after the last ray batch. Each solid template voxel is
-/// mapped through the pose the rebuild scattered its casters with, and the world
-/// result bit at that pose is stored in the template texel the draw pass samples.
+/// resolved to the destination texel the rotation pass sampled it from at the
+/// pose the rebuild scattered its casters with, and that world result bit is
+/// stored in the template texel the draw pass samples.
 pub fn shadow_harvest_objects(
     encoder: &mut wgpu::CommandEncoder,
     pipeline: &wgpu::ComputePipeline,

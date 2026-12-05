@@ -414,6 +414,33 @@ pub fn shadow_scatter_scene(
     }
 }
 
+/// Copies the finished world-space shadow result into every object's local
+/// shadow volume. Runs after the last ray batch. Each solid template voxel is
+/// mapped through the pose the rebuild scattered its casters with, and the world
+/// result bit at that pose is stored in the template texel the draw pass samples.
+pub fn shadow_harvest_objects(
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::ComputePipeline,
+    ctx: &ShadowPassContext,
+) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("shadow harvest objects"),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, ctx.bind_group, &[]);
+    for volume in ctx.object_volumes {
+        let [width, height, layers] = volume.kind.dimensions();
+        let voxels = width * height * layers;
+        if voxels == 0 {
+            continue;
+        }
+        let groups = voxels.div_ceil(SHADOW_WORKGROUP_SIZE);
+        pass.set_bind_group(1, &volume.harvest_bind_group, &[]);
+        pass.dispatch_workgroups(groups, 1, 1);
+    }
+}
+
 /// Casts one sun ray per grid column in `[start, start + count)` after the
 /// caster section is complete. A batch is independent because each invocation
 /// writes only its own column's result bits.

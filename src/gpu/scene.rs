@@ -55,6 +55,8 @@ pub(super) struct Scene {
     /// World-space AABB of the rasterised curve voxels, or `None` when empty.
     pub curve_bounds: Option<[i32; 4]>,
     pub visible_chunks: usize,
+    /// All-lit texture bound as the local shadow slot of every terrain chunk.
+    shadow_placeholder: wgpu::TextureView,
     volume_layout: wgpu::BindGroupLayout,
     compute_layout: wgpu::BindGroupLayout,
     compute_pipeline: wgpu::ComputePipeline,
@@ -65,6 +67,9 @@ pub(super) struct Scene {
     /// renderer exists; rotated object volumes build their shadow bind group
     /// from it.
     shadow_object_layout: Option<wgpu::BindGroupLayout>,
+    /// Group 1 layout of the shadow harvest pass, also set once the shadow
+    /// renderer exists.
+    harvest_layout: Option<wgpu::BindGroupLayout>,
 }
 
 /// Chunk volumes retained for reuse. New chunks are generated at most one per
@@ -74,7 +79,12 @@ pub(super) struct Scene {
 const CHUNK_POOL_LIMIT: usize = 32;
 
 impl Scene {
-    pub fn new(device: &wgpu::Device, layouts: &BindLayouts, pipelines: &Pipelines) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layouts: &BindLayouts,
+        pipelines: &Pipelines,
+    ) -> Self {
         Self {
             chunks: HashMap::new(),
             chunk_order: Vec::new(),
@@ -99,6 +109,7 @@ impl Scene {
             curve_revision: u64::MAX,
             curve_bounds: None,
             visible_chunks: 0,
+            shadow_placeholder: resources::shadow_placeholder(device, queue),
             volume_layout: layouts.volume.clone(),
             compute_layout: layouts.compute.clone(),
             compute_pipeline: pipelines.compute.clone(),
@@ -106,6 +117,7 @@ impl Scene {
             rotate_dest_layout: layouts.rotate_dest.clone(),
             rotate_pipeline: pipelines.rotate.clone(),
             shadow_object_layout: None,
+            harvest_layout: None,
         }
     }
 
@@ -117,8 +129,10 @@ impl Scene {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         shadow_object_layout: &wgpu::BindGroupLayout,
+        harvest_layout: &wgpu::BindGroupLayout,
     ) {
         self.shadow_object_layout = Some(shadow_object_layout.clone());
+        self.harvest_layout = Some(harvest_layout.clone());
         for kind in ObjectType::all() {
             let source = resources::object_source(device, queue, &self.rotate_source_layout, kind);
             self.object_sources.insert(kind, source);
@@ -193,6 +207,9 @@ impl Scene {
         let Some(shadow_layout) = self.shadow_object_layout.clone() else {
             return false;
         };
+        let Some(harvest_layout) = self.harvest_layout.clone() else {
+            return false;
+        };
         let kinds: Vec<ObjectType> = objects.objects().iter().map(|object| object.kind).collect();
         if self.object_volumes.len() == kinds.len()
             && self
@@ -205,12 +222,15 @@ impl Scene {
         }
         self.object_volumes.clear();
         for kind in kinds {
+            let source = &self.object_sources[&kind];
             self.object_volumes.push(resources::rotated_object_volume(
                 device,
                 queue,
                 &self.volume_layout,
                 &shadow_layout,
                 &self.rotate_dest_layout,
+                &harvest_layout,
+                source,
                 kind,
             ));
         }
@@ -267,6 +287,7 @@ impl Scene {
             volume_layout: &self.volume_layout,
             compute_bind_layout: &self.compute_layout,
             compute_pipeline: &self.compute_pipeline,
+            shadow_placeholder: &self.shadow_placeholder,
         };
         let missing = missing_chunk_positions(&self.chunks, centre, x0, x1, y0, y1);
         for pos in missing.into_iter().take(CHUNK_GENERATIONS_PER_FRAME) {

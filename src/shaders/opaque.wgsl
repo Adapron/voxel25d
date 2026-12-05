@@ -82,6 +82,12 @@ struct VolumeInfo {
     dest_half: vec4<f32>,
     // World offset added to the sampled coordinate (chunks only).
     texture_origin: vec4<f32>,
+    // Non-zero for rotated objects, which receive shadows through their own
+    // local shadow volume instead of the world-space mask.
+    local_shadow: u32,
+    _shadow_padding0: u32,
+    _shadow_padding1: u32,
+    _shadow_padding2: u32,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -105,6 +111,9 @@ struct VolumeInfo {
 @group(1) @binding(2) var<storage, read> volume_bounds: array<vec4<u32>>;
 // Per-voxel surface normal, same layout as `volume_layers`.
 @group(1) @binding(3) var volume_normals: texture_2d_array<f32>;
+// Per-object shadow result in the object's own template space. Chunks bind a
+// dummy all-lit texture and take the world-space mask instead.
+@group(1) @binding(4) var volume_shadow: texture_2d_array<u32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -198,16 +207,37 @@ fn shadowed(world: vec3<i32>) -> bool {
     return (word & (1u << (index % 32u))) == 0u;
 }
 
+// Whether the per-object shadow pass left the template voxel unlit. The value
+// lives in the object's own template space, so it follows the object across
+// translation and rotation until the next rebuild harvests new bits. Missing
+// texels are treated as lit; a drawn voxel always maps onto a harvested one.
+fn local_shadowed(local: vec2<i32>, local_layer: u32) -> bool {
+    let coord = texture_coord(local, local_layer);
+    let dims = vec2<i32>(textureDimensions(volume_shadow));
+    let layers = i32(textureNumLayers(volume_shadow));
+    if any(coord.xy < vec2<i32>(0))
+        || any(coord.xy >= dims)
+        || coord.z < 0
+        || coord.z >= layers {
+        return false;
+    }
+    return textureLoad(volume_shadow, coord.xy, coord.z, 0).r == 0u;
+}
+
 // Directional shading from the voxel normal. The normal overlay replaces the
 // shaded albedo with the classic RGB normal encoding so the whole field can be
 // inspected. A hard shadow removes the sun term but keeps ambient light.
-fn shade(normal: vec3<f32>, albedo: vec3<f32>, world: vec3<i32>) -> vec3<f32> {
+fn shade_lit(normal: vec3<f32>, albedo: vec3<f32>, lit: bool) -> vec3<f32> {
     if g.show_normals != 0u {
         return normal * 0.5 + vec3<f32>(0.5);
     }
     let diffuse = max(dot(normal, g.sun_direction), 0.0);
-    let sun_visibility = select(1.0, 0.0, shadowed(world));
+    let sun_visibility = select(0.0, 1.0, lit);
     return albedo * (AMBIENT + (1.0 - AMBIENT) * diffuse * sun_visibility);
+}
+
+fn shade(normal: vec3<f32>, albedo: vec3<f32>, world: vec3<i32>) -> vec3<f32> {
+    return shade_lit(normal, albedo, !shadowed(world));
 }
 
 // Opaque pass: nearest (highest) local layer first, for early depth rejection.
@@ -273,5 +303,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let world_xy = vec2<i32>(round(in.origin)) + local;
     let world = vec3<i32>(world_xy.x, world_xy.y, i32(in.layer));
     let albedo = material_color(material, texture_coord(local, in.local_layer)).rgb;
-    return vec4<f32>(shade(normal, albedo, world), 1.0);
+    var color = shade(normal, albedo, world);
+    if volume.local_shadow != 0u {
+        color = shade_lit(normal, albedo, !local_shadowed(local, in.local_layer));
+    }
+    return vec4<f32>(color, 1.0);
 }

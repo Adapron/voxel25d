@@ -5,8 +5,9 @@ use voxel25d::textures::TextureSet;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
 
 use super::types::{
-    ChunkUniform, ChunkVolumeGpu, CurveVoxelGpu, ObjectSourceGpu, ObjectVolumeGpu, RotateParams,
-    ShadowBatch, ShadowParams, VolumeGpu, VolumeShared, VolumeUniform, VoxelInstanceGpu,
+    ChunkUniform, ChunkVolumeGpu, CurveVoxelGpu, HarvestParams, ObjectSourceGpu, ObjectVolumeGpu,
+    RotateParams, ShadowBatch, ShadowParams, VolumeGpu, VolumeShared, VolumeUniform,
+    VoxelInstanceGpu,
 };
 
 /// Storage for the dense shadow bitmask: two sections (casters and shadow
@@ -278,8 +279,8 @@ pub fn shadow_instances_bind_group(
     })
 }
 
-/// Group 2 of the object scatter entry point: one volume's voxel texture and
-/// uniform.
+/// Group 2 of the object scatter entry point: one volume's rotated voxel
+/// texture and uniform.
 pub fn shadow_object_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -302,6 +303,35 @@ pub fn shadow_object_bind_group(
     })
 }
 
+/// Group 1 of the shadow harvest pass: the type's immutable template, the pose
+/// captured when the rebuild started, and the object's local shadow volume.
+fn harvest_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    source: &wgpu::TextureView,
+    params: &wgpu::Buffer,
+    local_shadow: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("shadow harvest bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(source),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(local_shadow),
+            },
+        ],
+    })
+}
+
 /// Builds the group 1 bind group shared by every volume (chunk or rotated object).
 fn volume_bind_group(
     device: &wgpu::Device,
@@ -310,6 +340,7 @@ fn volume_bind_group(
     uniform: &wgpu::Buffer,
     bounds: &wgpu::Buffer,
     normals: &wgpu::TextureView,
+    shadow: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("volume bind group"),
@@ -330,6 +361,10 @@ fn volume_bind_group(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::TextureView(normals),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(shadow),
             },
         ],
     })
@@ -411,18 +446,120 @@ pub fn object_source(
     ObjectSourceGpu {
         bind_group,
         size: template.size,
+        layers_view: view,
     }
+}
+
+/// One all-lit texel bound as the local shadow slot of a terrain chunk. Chunks
+/// have `VolumeUniform::local_shadow == 0` and never sample it, but the shared
+/// volume layout requires a texture there.
+pub fn shadow_placeholder(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("shadow placeholder"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &1u32.to_ne_bytes(),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: None,
+            rows_per_image: None,
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    })
+}
+
+/// Allocates one placed object's local shadow volume in its type's template
+/// space. Every texel starts lit so a freshly placed object is never black
+/// before the first harvest fills in real shadow bits.
+fn local_shadow_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    size: [u32; 3],
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let [width, height, layers] = size;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("object local shadow"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: layers,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    const ROW_ALIGN: u32 = 256;
+    let row_bytes = width * 4;
+    let padded_row_bytes = row_bytes.div_ceil(ROW_ALIGN) * ROW_ALIGN;
+    let words = vec![1u32; (padded_row_bytes / 4 * height * layers) as usize];
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(&words),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded_row_bytes),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: layers,
+        },
+    );
+    (texture, view)
 }
 
 /// Builds the destination volume for one placed object. It is a cube sized to
 /// hold any rotation of the type, plus the bounds/rotation buffers the compute
 /// pass writes and the draw and shadow passes read.
+#[allow(clippy::too_many_arguments)]
 pub fn rotated_object_volume(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     volume_layout: &wgpu::BindGroupLayout,
     shadow_layout: &wgpu::BindGroupLayout,
     rotate_layout: &wgpu::BindGroupLayout,
+    harvest_layout: &wgpu::BindGroupLayout,
+    source: &ObjectSourceGpu,
     kind: ObjectType,
 ) -> ObjectVolumeGpu {
     let extent = kind.rotation_extent();
@@ -476,6 +613,28 @@ pub fn rotated_object_volume(
         mapped_at_creation: false,
     });
     queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&info));
+    let (_local_shadow, local_shadow_view) = local_shadow_texture(device, queue, kind.dimensions());
+    let harvest_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("object harvest params"),
+        size: std::mem::size_of::<HarvestParams>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    // Placeholder pose; `ShadowRenderer::start_job` rewrites it with the object's
+    // real pose before the first rebuild that can harvest this volume.
+    let placeholder = HarvestParams {
+        rotate: RotateParams::new(glam::Quat::IDENTITY, kind.dimensions(), extent),
+        origin: [0.0, 0.0],
+        base_layer: 0,
+        _padding: 0,
+    };
+    queue.write_buffer(&harvest_uniform, 0, bytemuck::bytes_of(&placeholder));
+    let rotate_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("object rotate params"),
+        size: std::mem::size_of::<RotateParams>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     let draw_bind_group = volume_bind_group(
         device,
         volume_layout,
@@ -483,6 +642,7 @@ pub fn rotated_object_volume(
         &uniform,
         &bounds,
         &normals_view,
+        &local_shadow_view,
     );
     let shadow_bind_group = Some(shadow_object_bind_group(
         device,
@@ -490,12 +650,13 @@ pub fn rotated_object_volume(
         &layers_view,
         &uniform,
     ));
-    let rotate_uniform = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("object rotate params"),
-        size: std::mem::size_of::<RotateParams>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let harvest_bind_group = harvest_bind_group(
+        device,
+        harvest_layout,
+        &source.layers_view,
+        &harvest_uniform,
+        &local_shadow_view,
+    );
     let rotate_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("rotate dest bind group"),
         layout: rotate_layout,
@@ -532,6 +693,8 @@ pub fn rotated_object_volume(
         empty_bounds,
         rotate_uniform,
         rotate_bind_group,
+        harvest_uniform,
+        harvest_bind_group,
     }
 }
 
@@ -600,6 +763,7 @@ pub fn chunk_volume(
         &uniform,
         &layer_bounds,
         &normal_view,
+        shared.shadow_placeholder,
     );
     let mut volume = VolumeGpu {
         bind_group,

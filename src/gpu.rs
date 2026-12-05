@@ -162,7 +162,7 @@ impl Renderer {
     ) -> Result<Self, String> {
         let gpu = Gpu::new(window, vsync).await?;
         let frame = Frame::new(&gpu)?;
-        let mut scene = Scene::new(&gpu.device, &gpu.layouts, &gpu.pipelines);
+        let mut scene = Scene::new(&gpu.device, &gpu.queue, &gpu.layouts, &gpu.pipelines);
 
         let initial_shadow_params = ShadowParams {
             origin: [0, 0],
@@ -175,6 +175,8 @@ impl Renderer {
             &gpu.queue,
             &gpu.shaders.shadow,
             &gpu.shaders.shadow_objects,
+            &gpu.shaders.shadow_harvest,
+            &gpu.layouts.harvest,
             &shadow_shared(&gpu.layouts, &frame, &scene),
             ShadowConfig {
                 columns_per_frame: shadow_columns_per_frame,
@@ -183,7 +185,12 @@ impl Renderer {
             },
         );
         // Object volumes need the shadow scatter pass's group 2 layout.
-        scene.create_object_sources(&gpu.device, &gpu.queue, shadows.object_layout());
+        scene.create_object_sources(
+            &gpu.device,
+            &gpu.queue,
+            shadows.object_layout(),
+            &gpu.layouts.harvest,
+        );
         let text = TextRenderer::new(&gpu.device, &gpu.queue, &gpu.pipelines);
         let graph = GraphOverlay::new(&gpu.device, &gpu.pipelines);
         let present_mode_name = gpu.present_mode_name;
@@ -502,6 +509,7 @@ impl Renderer {
             &self.gpu.device,
             &self.gpu.queue,
             desired_shadow,
+            objects,
             self.scene.curve_voxel_count,
             &self.scene.object_volumes,
         );

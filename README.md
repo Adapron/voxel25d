@@ -488,10 +488,20 @@ over several frames:
    survive. The result is a second bitmask with one bit per voxel, set only for
    voxels that can see the sun.
 3. The opaque and curve fragment shaders look up their world voxel's bit and
-   drop the sun diffuse term in shadow, keeping the ambient term. Terrain,
-   objects and curves therefore all cast onto and receive from each other.
-   Translucent water is unchanged: it composites over the shadowed opaque layer
-   below it.
+   drop the sun diffuse term in shadow, keeping the ambient term. Terrain and
+   curves therefore all cast onto and receive from each other, and objects cast
+   onto them.
+4. **Harvest**. Placed objects do not sample the world-space mask directly.
+   Once a rebuild's rays are complete, a final pass maps every solid voxel of
+   each object's original template through the pose the rebuild scattered its
+   casters with, and stores the world result bit in that object's own *local*
+   shadow volume, in template space. The opaque pass samples it through the same
+   inverse rotation it uses for albedo, so moving or rotating an object carries
+   its previous shadows along instead of reading uninitialised world bits at the
+   new position. The harvest is skipped only when the placed volume set changed
+   shape (the next rebuild recreates it), so the object simply keeps its last
+   shadows until then. Translucent water is unchanged: it composites over the
+   shadowed opaque layer below it.
 
 ### Incremental rebuild
 
@@ -502,9 +512,9 @@ partially written mask is never sampled and there is no flicker.
 
 A rebuild is a small stage machine (`ShadowStage` in `src/gpu/shadows.rs`):
 
-- full rebuild: `Clear` -> `BuildCaster` -> `Scatter` -> `Rays`;
+- full rebuild: `Clear` -> `BuildCaster` -> `Scatter` -> `Rays` -> `Harvest`;
 - sun-only rebuild (same grid and scene revision): `CopyCaster` ->
-  `ClearResult` -> `Rays`.
+  `ClearResult` -> `Rays` -> `Harvest`.
 
 `BuildCaster` and `Rays` iterate a FIFO of linear column ranges
 (`ShadowQueue`). Each frame takes at most `--shadow-budget` columns from the
@@ -515,11 +525,11 @@ per-column dispatch. The queue covers every column exactly once per stage, and
 a unit test asserts that batches partition the grid for several budgets.
 
 Cheap stages share a frame with the first column batch to amortise encoder and
-dispatch overhead; only the column budget is capped. `Clear`, `CopyCaster` and
-`Scatter` are not batched: they touch the grid words or the placed voxels once
-per rebuild and must complete before rays start. Their measured cost is well
-below one ray batch (scatter 0.4–0.9 ms), so they do not need a budget of their
-own.
+dispatch overhead; only the column budget is capped. `Clear`, `CopyCaster`,
+`Scatter` and `Harvest` are not batched: they touch the grid words, the placed
+voxels or the object-local shadow volumes once per rebuild and must complete
+before or after rays. Their measured cost is well below one ray batch (scatter
+0.4–0.9 ms), so they do not need a budget of their own.
 
 Sun-only rebuilds copy the caster section from the active set with
 `copy_buffer_to_buffer` and clear only the result section, so a rotating sun

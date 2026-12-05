@@ -248,6 +248,28 @@ fn shadow_object_scatter_parses_and_validates() {
 }
 
 #[test]
+fn objects_store_shadows_in_local_space() {
+    // Objects receive shadows through a per-object volume in their template
+    // space, so a moved object keeps its previous shadows until the next
+    // harvest instead of sampling uninitialised world bits.
+    let opaque = include_str!("../src/shaders/opaque.wgsl");
+    assert!(opaque.contains("var volume_shadow: texture_2d_array<u32>;"));
+    assert!(opaque.contains("fn local_shadowed("));
+    assert!(opaque.contains("volume.local_shadow"));
+    assert!(opaque.contains("shade_lit(normal, albedo, !local_shadowed(local, in.local_layer))"));
+
+    // The harvest maps each solid template voxel through the captured rebuild
+    // pose, then copies the world result bit into that template voxel.
+    let entry_points = validate(include_str!("../src/shaders/shadows_harvest.wgsl"));
+    assert!(entry_points.contains(&"cs_harvest_objects".to_string()));
+    let harvest = include_str!("../src/shaders/shadows_harvest.wgsl");
+    assert!(harvest.contains("harvest.rotate.forward"));
+    assert!(harvest.contains("var local_shadow: texture_storage_2d_array<r32uint, write>;"));
+    assert!(harvest.contains("words_per_section()"));
+    assert!(harvest.contains("let caster = atomicLoad"));
+}
+
+#[test]
 fn object_rotation_compute_parses_and_validates() {
     let entry_points = validate(include_str!("../src/shaders/rotate.wgsl"));
     assert!(entry_points.contains(&"cs_rotate".to_string()));

@@ -108,6 +108,12 @@ pub struct VolumeUniform {
     /// World voxel offset added to the sampled coordinate. Chunks use their
     /// world offset; objects use zero because template space is already local.
     pub texture_origin: [f32; 4],
+    /// Non-zero when the volume owns a local shadow volume. Objects receive
+    /// shadows through it so a moved object keeps its previous shadows until the
+    /// next rebuild; chunks sample the shared world-space mask instead.
+    pub local_shadow: u32,
+    /// Keeps the struct a multiple of the `vec4` 16-byte alignment.
+    pub _shadow_padding: [u32; 3],
 }
 
 /// Inputs of the rotation compute pass. Mirrors `RotateParams` in
@@ -169,6 +175,8 @@ impl VolumeUniform {
             source_half: half,
             dest_half: half,
             texture_origin: [offset[0], offset[1], 0.0, 0.0],
+            local_shadow: 0,
+            _shadow_padding: [0; 3],
         }
     }
 
@@ -190,6 +198,8 @@ impl VolumeUniform {
             ],
             dest_half: [half, half, half, 0.0],
             texture_origin: [0.0; 4],
+            local_shadow: 1,
+            _shadow_padding: [0; 3],
         }
     }
 
@@ -334,12 +344,34 @@ pub struct ChunkVolumeGpu {
     pub fill_bind_group: wgpu::BindGroup,
 }
 
+/// Inputs of the object shadow harvest pass. Mirrors `HarvestParams` in
+/// `shadows_harvest.wgsl`.
+///
+/// The harvest reconstructs the pose the completed mask was built with, so a
+/// mask that finishes after the object has moved or turned is still harvested
+/// into the correct template texels instead of being sampled at the object's
+/// new world position.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct HarvestParams {
+    /// Template -> rotated cube mapping the mask's casters were scattered with.
+    pub rotate: RotateParams,
+    /// World-space minimum corner `(x, y)` of the rotated cube then.
+    pub origin: [f32; 2],
+    /// World layer of local layer 0 then.
+    pub base_layer: u32,
+    /// Keeps the struct a multiple of the `vec4` 16-byte alignment.
+    pub _padding: u32,
+}
+
 /// One object type's original template on the GPU: the immutable source the
 /// rotation compute pass resamples from. Group 0 of that pass is built from it.
 pub struct ObjectSourceGpu {
     pub bind_group: wgpu::BindGroup,
     /// Template extent `[width, height, layers]`.
     pub size: [u32; 3],
+    /// The immutable material volume, also read by the harvest pass.
+    pub layers_view: wgpu::TextureView,
 }
 
 /// One placed object's GPU volume: the per-frame rotated cube generated from its
@@ -361,6 +393,14 @@ pub struct ObjectVolumeGpu {
     pub rotate_uniform: wgpu::Buffer,
     /// Group 1 of the rotation compute pass: params and destination textures.
     pub rotate_bind_group: wgpu::BindGroup,
+    /// Pose the in-flight shadow mask was built with: captured when a rebuild
+    /// starts (matching a copied caster section) or refreshed right before a
+    /// full rebuild scatters. The harvest pass uses it to find the world cell of
+    /// each template voxel even if the object has moved since.
+    pub harvest_uniform: wgpu::Buffer,
+    /// Group 1 of the harvest pass: source template, harvest pose and local
+    /// shadow volume.
+    pub harvest_bind_group: wgpu::BindGroup,
 }
 
 impl ObjectVolumeGpu {
@@ -380,10 +420,13 @@ impl VolumeGpu {
 pub struct VolumeShared<'a> {
     pub device: &'a wgpu::Device,
     pub queue: &'a wgpu::Queue,
-    /// Group 1 layout: layers, uniform, bounds and normals.
+    /// Group 1 layout: layers, uniform, bounds, normals and local shadow.
     pub volume_layout: &'a wgpu::BindGroupLayout,
     pub compute_bind_layout: &'a wgpu::BindGroupLayout,
     pub compute_pipeline: &'a wgpu::ComputePipeline,
+    /// All-lit texture bound as a chunk's local shadow slot; chunks never sample
+    /// it because their `VolumeUniform::local_shadow` is zero.
+    pub shadow_placeholder: &'a wgpu::TextureView,
 }
 
 #[cfg(test)]
@@ -406,12 +449,13 @@ mod tests {
         // structs must match these layouts.
         assert_eq!(std::mem::size_of::<VoxelInstanceGpu>(), 16);
         assert_eq!(std::mem::offset_of!(VoxelInstanceGpu, base_layer), 8);
-        assert_eq!(std::mem::size_of::<VolumeUniform>(), 112);
+        assert_eq!(std::mem::size_of::<VolumeUniform>(), 128);
         assert_eq!(std::mem::offset_of!(VolumeUniform, size), 8);
         assert_eq!(std::mem::offset_of!(VolumeUniform, inverse), 16);
         assert_eq!(std::mem::offset_of!(VolumeUniform, source_half), 64);
         assert_eq!(std::mem::offset_of!(VolumeUniform, dest_half), 80);
         assert_eq!(std::mem::offset_of!(VolumeUniform, texture_origin), 96);
+        assert_eq!(std::mem::offset_of!(VolumeUniform, local_shadow), 112);
 
         // The WGSL `ShadowParams` struct must match this layout exactly.
         assert_eq!(std::mem::size_of::<ShadowParams>(), 32);
@@ -449,6 +493,11 @@ mod tests {
         assert_eq!(std::mem::offset_of!(RotateParams, forward), 48);
         assert_eq!(std::mem::offset_of!(RotateParams, source_size), 96);
         assert_eq!(std::mem::offset_of!(RotateParams, dest_size), 112);
+
+        // `shadows_harvest.wgsl` mirrors this exactly.
+        assert_eq!(std::mem::size_of::<HarvestParams>(), 144);
+        assert_eq!(std::mem::offset_of!(HarvestParams, origin), 128);
+        assert_eq!(std::mem::offset_of!(HarvestParams, base_layer), 136);
     }
 
     #[test]

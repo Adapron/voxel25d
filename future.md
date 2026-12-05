@@ -4,8 +4,9 @@
 Rendering foundations
 
 Make existing functionality robust enough to support a real world.
-- [ ] Object transformations: yaw, pitch, roll
+- [x] Object transformations: yaw, pitch, roll
 - [ ] Establish local/world/view coordinate conventions
+- [ ] Fix central layer position instead of the top one (in the offsets)
 - [ ] Local UVs and texture coordinates
 - [ ] Correct shadow transformation and invalidation
 - [ ] Object scaling

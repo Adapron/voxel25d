@@ -50,6 +50,10 @@ struct VolumeInfo {
     instance_start: u32,
     layer_count: u32,
     size: vec2<u32>,
+    inverse: array<vec4<f32>, 3>,
+    source_half: vec4<f32>,
+    dest_half: vec4<f32>,
+    texture_origin: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -101,14 +105,32 @@ fn positive_mod(value: i32, modulus: i32) -> i32 {
 }
 
 // Shading helpers, identical to the opaque pass.
-fn material_color(material: u32, world: vec3<i32>) -> vec4<f32> {
-    let size = i32(TEXTURE_SIZE);
-    let coord = vec3<i32>(
-        positive_mod(world.x, size),
-        positive_mod(world.y, size),
-        i32(material) * size + positive_mod(world.z, size),
+fn transform(rows: array<vec4<f32>, 3>, v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(rows[0].xyz, v),
+        dot(rows[1].xyz, v),
+        dot(rows[2].xyz, v),
     );
-    return vec4<f32>(textureLoad(material_textures, coord, 0).rgb, palette[material].a);
+}
+
+fn texture_coord(local: vec2<i32>, local_layer: u32) -> vec3<i32> {
+    let centre = vec3<f32>(f32(local.x), f32(local.y), f32(local_layer))
+        + vec3<f32>(0.5)
+        - volume.dest_half.xyz;
+    let sampled = transform(volume.inverse, centre)
+        + volume.source_half.xyz
+        + volume.texture_origin.xyz;
+    return vec3<i32>(floor(sampled));
+}
+
+fn material_color(material: u32, coord: vec3<i32>) -> vec4<f32> {
+    let size = i32(TEXTURE_SIZE);
+    let texel = vec3<i32>(
+        positive_mod(coord.x, size),
+        positive_mod(coord.y, size),
+        i32(material) * size + positive_mod(coord.z, size),
+    );
+    return vec4<f32>(textureLoad(material_textures, texel, 0).rgb, palette[material].a);
 }
 
 fn shade(normal: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
@@ -179,7 +201,6 @@ fn fs_transparent(in: VsOut) -> @location(0) vec4<f32> {
         discard; // Air and opaque materials
     }
     let normal = textureLoad(volume_normals, local, i32(in.local_layer), 0).xyz;
-    let world_xy = vec2<i32>(round(in.origin)) + local;
-    let world = vec3<i32>(world_xy.x, world_xy.y, i32(in.layer));
-    return vec4<f32>(shade(normal, material_color(material, world).rgb), alpha);
+    let albedo = material_color(material, texture_coord(local, in.local_layer)).rgb;
+    return vec4<f32>(shade(normal, albedo), alpha);
 }

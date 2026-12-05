@@ -65,6 +65,8 @@ struct CurveVoxel {
     material: u32,
     normal: vec3<f32>,
     _padding: f32,
+    texture: vec3<i32>,
+    _padding2: i32,
 };
 
 // Group 0: the dense scene bitmask, its grid parameters and the curve voxels.

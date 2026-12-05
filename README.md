@@ -267,9 +267,12 @@ voxel is already much larger than a pixel in the common zoom range.
   GPU, so these are conservative full-chunk bounds up to `MAX_TERRAIN_HEIGHT`.
 - **Material textures**: one repeating `16 x 16 x 16` RGBA8 albedo block per
   material, stacked along a single GPU `texture_3d` depth axis. A voxel of
-  material `m` at world `(x, y, z)` samples
-  `(x mod 16, y mod 16, m * 16 + z mod 16)`, so every material tiles seamlessly
-  through world space. The blocks come from `assets/textures/<material>.vtex`,
+  material `m` samples `(x mod 16, y mod 16, m * 16 + z mod 16)` in the
+  **texture space of its volume**: terrain chunks use their world voxel, so the
+  field tiles seamlessly across chunk borders, while a placed object maps the
+  drawn voxel back through its inverse rotation into its own template, so its
+  texture is glued to the body and does not slide when the object moves or
+  turns. The blocks come from `assets/textures/<material>.vtex`,
   a small raw container read by `src/textures.rs`; regenerate the dummy assets
   with `python3 tools/generate_textures.py`.
 - **Palette**: a uniform array of `vec4` per material id, with opacity in `.a`.
@@ -358,6 +361,11 @@ result is snapped onto the existing voxel lattice:
   control points bracketing it along the curve; the snapped sample is stamped as
   a voxel disc of that radius (`width < 1` covers just the snapped voxel, so
   default widths give a one-voxel line),
+- every emitted voxel also gets an **albedo coordinate** expressed in the frame
+  of the control-point pair bracketing it: distance along that segment plus the
+  two perpendicular components. The coordinate is relative to the segment, so a
+  moved (or turned) curve carries its texture with it; a two-point spline is a
+  straight line whose texture behaves exactly like a rigid stick,
 - duplicates are removed and the result is sorted for determinism.
 
 Only opaque materials are emitted (`Air` and translucent materials such as
@@ -365,8 +373,9 @@ Only opaque materials are emitted (`Air` and translucent materials such as
 
 `CurveWorld` caches the rasterised voxels and only rebuilds them when a control
 point changes; a revision counter lets the renderer skip re-uploading an
-unchanged frame. The renderer uploads one 32-byte record per curve voxel
-(`x, y, layer, material, normal`) and draws **one instanced call** for all curves. Every
+unchanged frame. The renderer uploads one 48-byte record per curve voxel
+(`x, y, layer, material, normal, texture`) and draws **one instanced call** for
+all curves. Every
 voxel is drawn as a quad covering exactly that voxel's footprint on its layer, so
 it shares the per-layer origin, scale and pixel snapping of the opaque voxel
 pass. `src/shaders/curves.wgsl` `discard`s translucent and Air

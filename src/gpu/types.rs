@@ -79,8 +79,14 @@ pub struct VoxelInstanceGpu {
 }
 
 /// Per-volume uniform: where the volume's instances start in the shared
-/// instance array, how many local layers each instance has, and its local
-/// footprint size. Chunks and rotated objects are both volumes.
+/// instance array, how many local layers each instance has, its local footprint
+/// size, and the transform that maps a destination voxel into the volume's
+/// texture space. Chunks and rotated objects are both volumes.
+///
+/// Albedo is sampled through this transform, so a rigid object keeps its
+/// texture glued to its body instead of sampling the world position. A terrain
+/// chunk is the identity transform plus a world offset, which reproduces the old
+/// world-space lookup exactly.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct VolumeUniform {
@@ -90,6 +96,18 @@ pub struct VolumeUniform {
     pub layer_count: u32,
     /// Local footprint size `(x, y)`, for texture bounds checks.
     pub size: [u32; 2],
+    /// Rows of the inverse rotation applied to a destination voxel centre
+    /// (relative to the destination cube centre). Identity for chunks.
+    pub inverse: [[f32; 4]; 3],
+    /// Half the source extent, re-centring the rotated coordinate in template
+    /// space.
+    pub source_half: [f32; 4],
+    /// Half the destination extent, subtracted from the destination voxel
+    /// centre.
+    pub dest_half: [f32; 4],
+    /// World voxel offset added to the sampled coordinate. Chunks use their
+    /// world offset; objects use zero because template space is already local.
+    pub texture_origin: [f32; 4],
 }
 
 /// Inputs of the rotation compute pass. Mirrors `RotateParams` in
@@ -132,6 +150,76 @@ fn matrix_rows(matrix: Mat3) -> [[f32; 4]; 3] {
     ]
 }
 
+impl VolumeUniform {
+    /// A world-space volume (terrain chunk): the texture transform is the
+    /// identity, so `source_half` and `dest_half` cancel and the sampled
+    /// coordinate is the local voxel plus the chunk's world offset.
+    pub fn world_space(size: [u32; 2], layer_count: u32, offset: [f32; 2]) -> Self {
+        let half = [
+            size[0] as f32 * 0.5,
+            size[1] as f32 * 0.5,
+            layer_count as f32 * 0.5,
+            0.0,
+        ];
+        Self {
+            instance_start: 0,
+            layer_count,
+            size,
+            inverse: matrix_rows(Mat3::IDENTITY),
+            source_half: half,
+            dest_half: half,
+            texture_origin: [offset[0], offset[1], 0.0, 0.0],
+        }
+    }
+
+    /// A local-space volume (rotated object): albedo is sampled in the object's
+    /// own template space. The rotation is filled in per frame with
+    /// [`Self::set_rotation`].
+    pub fn object_space(extent: u32, source: [u32; 3]) -> Self {
+        let half = extent as f32 * 0.5;
+        Self {
+            instance_start: 0,
+            layer_count: extent,
+            size: [extent, extent],
+            inverse: matrix_rows(Mat3::IDENTITY),
+            source_half: [
+                source[0] as f32 * 0.5,
+                source[1] as f32 * 0.5,
+                source[2] as f32 * 0.5,
+                0.0,
+            ],
+            dest_half: [half, half, half, 0.0],
+            texture_origin: [0.0; 4],
+        }
+    }
+
+    /// Updates the texture-space transform for this frame's object rotation.
+    /// `params` already holds the inverse rotation, template extent and
+    /// destination extent used by the rotation compute pass, so the draw pass
+    /// maps a destination voxel to exactly the source voxel the rotate pass read.
+    pub fn set_rotation(&mut self, params: &RotateParams) {
+        self.inverse = params.inverse;
+        self.source_half = [
+            params.source_size[0] * 0.5,
+            params.source_size[1] * 0.5,
+            params.source_size[2] * 0.5,
+            0.0,
+        ];
+        self.dest_half = [
+            params.dest_size[0] * 0.5,
+            params.dest_size[1] * 0.5,
+            params.dest_size[2] * 0.5,
+            0.0,
+        ];
+    }
+
+    /// World-space offset of a chunk volume, used when it is regenerated at a
+    /// new position.
+    pub fn set_world_origin(&mut self, offset: [f32; 2]) {
+        self.texture_origin = [offset[0], offset[1], 0.0, 0.0];
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct CurveVoxelGpu {
@@ -141,6 +229,9 @@ pub struct CurveVoxelGpu {
     pub material: u32,
     pub normal: [f32; 3],
     pub _padding: f32,
+    /// Albedo coordinate in the curve's local (control-point-relative) space.
+    pub texture: [i32; 3],
+    pub _padding2: i32,
 }
 
 /// Placement and scale for the frame-time graph overlay. Mirrors `GraphParams`
@@ -307,15 +398,20 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Globals, show_normals), 40);
         assert_eq!(std::mem::offset_of!(Globals, sun_direction), 48);
 
-        assert_eq!(std::mem::size_of::<CurveVoxelGpu>(), 32);
+        assert_eq!(std::mem::size_of::<CurveVoxelGpu>(), 48);
         assert_eq!(std::mem::offset_of!(CurveVoxelGpu, normal), 16);
+        assert_eq!(std::mem::offset_of!(CurveVoxelGpu, texture), 32);
 
         // Shared by chunks and objects; the WGSL `VoxelInstance`/`VolumeInfo`
         // structs must match these layouts.
         assert_eq!(std::mem::size_of::<VoxelInstanceGpu>(), 16);
         assert_eq!(std::mem::offset_of!(VoxelInstanceGpu, base_layer), 8);
-        assert_eq!(std::mem::size_of::<VolumeUniform>(), 16);
+        assert_eq!(std::mem::size_of::<VolumeUniform>(), 112);
         assert_eq!(std::mem::offset_of!(VolumeUniform, size), 8);
+        assert_eq!(std::mem::offset_of!(VolumeUniform, inverse), 16);
+        assert_eq!(std::mem::offset_of!(VolumeUniform, source_half), 64);
+        assert_eq!(std::mem::offset_of!(VolumeUniform, dest_half), 80);
+        assert_eq!(std::mem::offset_of!(VolumeUniform, texture_origin), 96);
 
         // The WGSL `ShadowParams` struct must match this layout exactly.
         assert_eq!(std::mem::size_of::<ShadowParams>(), 32);
@@ -376,5 +472,80 @@ mod tests {
             let back = apply(params.inverse, forward);
             assert!((back - v).length() < 1e-5);
         }
+    }
+
+    /// Mirrors the shader's `texture_coord`: destination voxel -> template space.
+    fn texture_coord(info: &VolumeUniform, local: [i32; 3]) -> [i32; 3] {
+        let centre = glam::Vec3::new(
+            local[0] as f32 + 0.5 - info.dest_half[0],
+            local[1] as f32 + 0.5 - info.dest_half[1],
+            local[2] as f32 + 0.5 - info.dest_half[2],
+        );
+        let rows = info.inverse;
+        let rotated = glam::Vec3::new(
+            rows[0][0] * centre.x + rows[0][1] * centre.y + rows[0][2] * centre.z,
+            rows[1][0] * centre.x + rows[1][1] * centre.y + rows[1][2] * centre.z,
+            rows[2][0] * centre.x + rows[2][1] * centre.y + rows[2][2] * centre.z,
+        );
+        let sampled = rotated
+            + glam::Vec3::from_slice(&info.source_half[..3])
+            + glam::Vec3::from_slice(&info.texture_origin[..3]);
+        [
+            sampled.x.floor() as i32,
+            sampled.y.floor() as i32,
+            sampled.z.floor() as i32,
+        ]
+    }
+
+    #[test]
+    fn chunk_texture_space_matches_world_coordinates() {
+        let info = VolumeUniform::world_space([32, 32], 61, [-64.0, 96.0]);
+        for local in [[0, 0, 0], [7, 19, 3], [31, 31, 60]] {
+            assert_eq!(
+                texture_coord(&info, local),
+                [local[0] - 64, local[1] + 96, local[2]]
+            );
+        }
+    }
+
+    #[test]
+    fn object_texture_space_is_relative_to_the_template() {
+        let source: [i32; 3] = [11, 9, 40];
+        let extent: i32 = 47;
+        let mut info = VolumeUniform::object_space(
+            extent as u32,
+            [source[0] as u32, source[1] as u32, source[2] as u32],
+        );
+        info.set_rotation(&RotateParams::new(
+            Quat::IDENTITY,
+            [source[0] as u32, source[1] as u32, source[2] as u32],
+            extent as u32,
+        ));
+
+        // An unrotated object samples exactly the template voxel that the
+        // rotation pass copied into a destination voxel.
+        for source_cell in [[5, 6, 7], [0, 0, 0], [10, 8, 39]] {
+            let dest = [
+                source_cell[0] + (extent - source[0]) / 2,
+                source_cell[1] + (extent - source[1]) / 2,
+                source_cell[2] + (extent - source[2]) / 2,
+            ];
+            assert_eq!(texture_coord(&info, dest), source_cell);
+        }
+
+        // A rotated cube maps its centre back onto the template centre, so the
+        // sampled texel stays inside the template. The object's world position
+        // never enters the transform, so translating it cannot change the
+        // sampled texel.
+        let rotation = Quat::from_axis_angle(glam::Vec3::new(0.3, 0.5, 0.8).normalize(), 0.7);
+        info.set_rotation(&RotateParams::new(
+            rotation,
+            [source[0] as u32, source[1] as u32, source[2] as u32],
+            extent as u32,
+        ));
+        let coord = texture_coord(&info, [23, 23, 23]);
+        assert!((0..source[0]).contains(&coord[0]), "{coord:?}");
+        assert!((0..source[1]).contains(&coord[1]), "{coord:?}");
+        assert!((0..source[2]).contains(&coord[2]), "{coord:?}");
     }
 }

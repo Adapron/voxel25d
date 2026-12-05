@@ -73,6 +73,15 @@ struct VolumeInfo {
     layer_count: u32,
     // Local footprint size (x, y), for texture bounds checks.
     size: vec2<u32>,
+    // Rows of the inverse rotation that maps a destination voxel centre back
+    // into the volume's texture space. Identity for terrain chunks.
+    inverse: array<vec4<f32>, 3>,
+    // Half the source extent, re-centring the coordinate in template space.
+    source_half: vec4<f32>,
+    // Half the destination extent, subtracted from the destination voxel centre.
+    dest_half: vec4<f32>,
+    // World offset added to the sampled coordinate (chunks only).
+    texture_origin: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -131,18 +140,41 @@ fn positive_mod(value: i32, modulus: i32) -> i32 {
     return ((value % modulus) + modulus) % modulus;
 }
 
-// Repeating 3D albedo lookup. `world` is the voxel's whole-world coordinate, so
-// a material at (x, y, z) samples its texture at (x mod size, y mod size,
+// Applies the rows of a rotation matrix to a vector.
+fn transform(rows: array<vec4<f32>, 3>, v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(rows[0].xyz, v),
+        dot(rows[1].xyz, v),
+        dot(rows[2].xyz, v),
+    );
+}
+
+// The albedo coordinate of a drawn voxel. Terrain chunks are the identity
+// transform plus their world offset, so this reproduces the old world-space
+// lookup; a rotated object maps the destination voxel back into its original
+// template, so its texture stays glued to the object.
+fn texture_coord(local: vec2<i32>, local_layer: u32) -> vec3<i32> {
+    let centre = vec3<f32>(f32(local.x), f32(local.y), f32(local_layer))
+        + vec3<f32>(0.5)
+        - volume.dest_half.xyz;
+    let sampled = transform(volume.inverse, centre)
+        + volume.source_half.xyz
+        + volume.texture_origin.xyz;
+    return vec3<i32>(floor(sampled));
+}
+
+// Repeating 3D albedo lookup. `coord` is the voxel's texture-space coordinate,
+// so a material samples its block at (x mod size, y mod size, material * size +
 // z mod size). The material's alpha still comes from the palette, preserving the
 // Air/translucent/opaque split.
-fn material_color(material: u32, world: vec3<i32>) -> vec4<f32> {
+fn material_color(material: u32, coord: vec3<i32>) -> vec4<f32> {
     let size = i32(TEXTURE_SIZE);
-    let coord = vec3<i32>(
-        positive_mod(world.x, size),
-        positive_mod(world.y, size),
-        i32(material) * size + positive_mod(world.z, size),
+    let texel = vec3<i32>(
+        positive_mod(coord.x, size),
+        positive_mod(coord.y, size),
+        i32(material) * size + positive_mod(coord.z, size),
     );
-    return vec4<f32>(textureLoad(material_textures, coord, 0).rgb, palette[material].a);
+    return vec4<f32>(textureLoad(material_textures, texel, 0).rgb, palette[material].a);
 }
 
 // Whether the per-voxel shadow pass left this world voxel unlit. The mask is
@@ -237,8 +269,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard; // Air and transparent materials go through the transparent pass
     }
     let normal = textureLoad(volume_normals, local, i32(in.local_layer), 0).xyz;
-    // World texel coordinates keep the texture continuous across volumes.
+    // World texel coordinates index the per-voxel shadow mask.
     let world_xy = vec2<i32>(round(in.origin)) + local;
     let world = vec3<i32>(world_xy.x, world_xy.y, i32(in.layer));
-    return vec4<f32>(shade(normal, material_color(material, world).rgb, world), 1.0);
+    let albedo = material_color(material, texture_coord(local, in.local_layer)).rgb;
+    return vec4<f32>(shade(normal, albedo, world), 1.0);
 }

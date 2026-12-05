@@ -160,6 +160,12 @@ impl FrameHistory {
     pub fn clear(&mut self) {
         self.samples.clear();
     }
+
+    /// Aggregate statistics for the retained frames. Used by the debug panel.
+    pub fn stats(&self) -> FrameStats {
+        let samples: Vec<FrameSample> = self.samples.iter().copied().collect();
+        FrameStats::from_samples(&samples)
+    }
 }
 
 /// Summary statistics for one series of microsecond values.

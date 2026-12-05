@@ -18,6 +18,7 @@ use voxel25d::profile::{FrameHistory, FrameSample};
 use voxel25d::projection::{Projection, gpu_layer_origins};
 use voxel25d::world::{MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
 
+mod debug;
 mod frame;
 mod graph;
 mod passes;
@@ -28,11 +29,12 @@ mod shadows;
 mod text;
 mod types;
 
+use debug::DebugPanel;
 use frame::{Frame, Gpu};
-use graph::GraphOverlay;
+use graph::{GraphOverlay, PANEL_GAP};
 use scene::Scene;
 use shadows::{ShadowConfig, ShadowRenderer, ShadowShared};
-use text::TextOverlay;
+use text::{TextFrameInfo, TextLine, TextRenderer};
 use types::*;
 
 pub use shadows::DEFAULT_SHADOW_COLUMNS_PER_FRAME;
@@ -46,8 +48,9 @@ pub struct RenderProfile {
     pub encoding_us: u128,
     pub submit_us: u128,
     pub present_us: u128,
-    /// CPU time spent uploading and recording the frame graph overlay. This is
-    /// also included in `upload_us`/`encoding_us`, which is documented.
+    /// CPU time spent building the debug panel, uploading the graph/text data
+    /// and recording the graph overlay. This is also included in
+    /// `upload_us`/`encoding_us`, which is documented.
     pub graph_us: u128,
     pub opaque_draw_calls: usize,
     pub transparent_draw_calls: usize,
@@ -145,7 +148,7 @@ pub struct Renderer {
     frame: Frame,
     scene: Scene,
     shadows: ShadowRenderer,
-    text: TextOverlay,
+    text: TextRenderer,
     graph: GraphOverlay,
     profile: RenderProfile,
 }
@@ -181,7 +184,7 @@ impl Renderer {
         );
         // Object volumes need the shadow scatter pass's group 2 layout.
         scene.create_object_types(&gpu.device, &gpu.queue, shadows.object_layout());
-        let text = TextOverlay::new(&gpu.device, &gpu.pipelines);
+        let text = TextRenderer::new(&gpu.device, &gpu.queue, &gpu.pipelines);
         let graph = GraphOverlay::new(&gpu.device, &gpu.pipelines);
         let present_mode_name = gpu.present_mode_name;
 
@@ -254,7 +257,9 @@ impl Renderer {
         objects: &ObjectWorld,
         curves: &mut CurveWorld,
         frame_history: &FrameHistory,
+        show_debug: bool,
         show_graph: bool,
+        layer: u32,
     ) -> bool {
         let render_start = Instant::now();
         let sync_start = Instant::now();
@@ -316,13 +321,47 @@ impl Renderer {
             bytemuck::bytes_of(&packed),
         );
 
-        self.text.sync(&self.gpu.queue, fps);
-        // The graph shows the samples collected before this frame, so its own
-        // cost never contaminates the bars it draws.
+        // The panel and graph both show data collected before this frame, so
+        // their own cost never contaminates the values they display.
         let graph_start = Instant::now();
-        let graph_visible = self
-            .graph
-            .sync(&self.gpu.queue, frame_history, viewport, show_graph);
+        let debug_panel: Option<DebugPanel> = show_debug.then(|| {
+            debug::build(
+                viewport,
+                fps,
+                &frame_history.stats(),
+                &self.profile,
+                self.scene.chunks.len(),
+                self.scene.visible_chunks,
+                camera,
+                layer,
+                self.text.line_height(debug::TEXT_SCALE),
+                self.text.advance(debug::TEXT_SCALE),
+            )
+        });
+        let debug_bottom = debug_panel
+            .as_ref()
+            .map_or(debug::PANEL_TOP, |panel| panel.bottom());
+        let graph_layout = self.graph.sync(
+            &self.gpu.queue,
+            frame_history,
+            viewport,
+            debug_bottom + PANEL_GAP,
+            show_graph,
+        );
+        let mut text_lines: Vec<TextLine> = debug_panel
+            .as_ref()
+            .map(|panel| panel.lines.clone())
+            .unwrap_or_default();
+        if let Some(layout) = &graph_layout {
+            text_lines.extend(layout.text_lines());
+        }
+        let text_info: TextFrameInfo = self.text.sync(
+            &self.gpu.device,
+            &self.gpu.queue,
+            viewport,
+            debug_panel.as_ref().map(|panel| panel.panel),
+            &text_lines,
+        );
         let mut graph_us = graph_start.elapsed().as_micros();
         let instances_changed = self
             .scene
@@ -428,13 +467,7 @@ impl Renderer {
             &self.gpu.pipelines.blit,
             &self.frame.blit_bind_group,
         );
-        passes::text_overlay(
-            &mut encoder,
-            &view,
-            &self.text.pipeline,
-            &self.text.bind_group,
-        );
-        if graph_visible {
+        if graph_layout.is_some() {
             let graph_pass_start = Instant::now();
             passes::graph_overlay(
                 &mut encoder,
@@ -443,6 +476,17 @@ impl Renderer {
                 &self.graph.bind_group,
             );
             graph_us += graph_pass_start.elapsed().as_micros();
+        }
+        if text_info.visible {
+            passes::ui_overlay(
+                &mut encoder,
+                &view,
+                &self.text.panel_pipeline,
+                &self.text.pipeline,
+                &self.text.bind_group,
+                text_info.has_panel,
+                text_info.instances,
+            );
         }
         let encoding_us = encoding_start.elapsed().as_micros();
 

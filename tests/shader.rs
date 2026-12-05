@@ -38,8 +38,17 @@ fn curve_pass_parses_and_validates() {
 #[test]
 fn text_pass_parses_and_validates() {
     let entry_points = validate(include_str!("../src/shaders/text.wgsl"));
-    assert!(entry_points.contains(&"vs_text".to_string()));
-    assert!(entry_points.contains(&"fs_text".to_string()));
+    for entry in ["vs_text", "fs_text", "vs_panel", "fs_panel"] {
+        assert!(entry_points.contains(&entry.to_string()), "missing {entry}");
+    }
+    let source = include_str!("../src/shaders/text.wgsl");
+    // Placement and clipping come from the viewport and per-glyph clip rect.
+    assert!(source.contains("var<uniform> params: TextParams;"));
+    assert!(source.contains("viewport: vec2<f32>"));
+    assert!(source.contains("var<storage, read> glyphs: array<GlyphInstance>;"));
+    assert!(source.contains("clip: vec4<f32>"));
+    assert!(!source.contains("1279"));
+    assert!(!source.contains("719"));
 }
 
 #[test]
@@ -52,6 +61,21 @@ fn graph_pass_parses_and_validates() {
     assert!(source.contains("var<uniform> params: GraphParams;"));
     assert!(source.contains("viewport: vec2<f32>"));
     assert!(source.contains("var<storage, read> samples: array<GraphSample>;"));
+    // All labels are drawn by the shared text renderer now; no bitmap font or
+    // packed character tables may remain in this shader.
+    for removed in [
+        "glyph_bits",
+        "glyph_hit",
+        "text_hit",
+        "label_hit",
+        "legend_lo",
+        "legend_char",
+        "TEXT_SCALE",
+    ] {
+        assert!(!source.contains(removed), "{removed} must be removed");
+    }
+    // The Rust layout must agree with the shader's legend geometry.
+    assert!(source.contains("const LEGEND_ROW_H: f32 = 15.0;"));
 }
 
 #[test]

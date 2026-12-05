@@ -102,7 +102,8 @@ pub struct CurveVoxelGpu {
 
 /// Placement and scale for the frame-time graph overlay. Mirrors `GraphParams`
 /// in `graph.wgsl`; the panel is positioned from the real viewport rather than
-/// a hardcoded window size.
+/// a hardcoded window size. The graph only draws geometry now; its labels are
+/// emitted through the shared text renderer.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct GraphParams {
@@ -112,13 +113,38 @@ pub struct GraphParams {
     pub count: u32,
     pub scale_us: f32,
     pub reference_us: f32,
-    pub max_ms: f32,
-    /// Number of characters in `label_lo`.
-    pub label_len: u32,
-    /// Up to eight label characters, four bits each. `0..=9` are digits,
-    /// `10` is `.`, `11` is `m` and `12` is `s`.
-    pub label_lo: u32,
-    pub _padding: [f32; 4],
+    pub _pad0: f32,
+    pub _pad1: f32,
+    pub _pad2: f32,
+}
+
+/// Placement and colours shared by the debug panel background and the text
+/// pass. Mirrors `TextParams` in `text.wgsl`; placement and clipping use the
+/// real viewport, never a fixed resolution.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct TextParams {
+    pub viewport: [f32; 2],
+    pub panel_origin: [f32; 2],
+    pub panel_size: [f32; 2],
+    pub _pad0: [f32; 2],
+    pub panel_color: [f32; 4],
+}
+
+/// One textured glyph quad. Mirrors `GlyphInstance` in `text.wgsl`. `clip` is
+/// `(x0, y0, x1, y1)` in pixels; a glyph is discarded outside it so text from
+/// one panel cannot spill into another.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GlyphInstance {
+    /// Top-left corner in screen pixels.
+    pub pos: [f32; 2],
+    /// Quad size in pixels.
+    pub size: [f32; 2],
+    pub uv_min: [f32; 2],
+    pub uv_max: [f32; 2],
+    pub color: [f32; 4],
+    pub clip: [f32; 4],
 }
 
 /// One frame's stacked-bar values for the graph storage buffer. Mirrors
@@ -207,10 +233,18 @@ mod tests {
 
         // `graph.wgsl` mirrors these exactly. The params struct is padded to a
         // 16-byte multiple so the uniform binding size has no hidden tail.
-        assert_eq!(std::mem::size_of::<GraphParams>(), 64);
+        assert_eq!(std::mem::size_of::<GraphParams>(), 48);
         assert_eq!(std::mem::offset_of!(GraphParams, count), 24);
         assert_eq!(std::mem::offset_of!(GraphParams, scale_us), 28);
-        assert_eq!(std::mem::offset_of!(GraphParams, label_lo), 44);
+        assert_eq!(std::mem::offset_of!(GraphParams, reference_us), 32);
+
+        // `text.wgsl` mirrors these exactly. The glyph stride is what the
+        // vertex shader indexes by `instance_index`.
+        assert_eq!(std::mem::size_of::<TextParams>(), 48);
+        assert_eq!(std::mem::offset_of!(TextParams, panel_color), 32);
+        assert_eq!(std::mem::size_of::<GlyphInstance>(), 64);
+        assert_eq!(std::mem::offset_of!(GlyphInstance, color), 32);
+        assert_eq!(std::mem::offset_of!(GlyphInstance, clip), 48);
 
         assert_eq!(std::mem::size_of::<GraphSampleGpu>(), 48);
         assert_eq!(std::mem::offset_of!(GraphSampleGpu, encode_us), 12);

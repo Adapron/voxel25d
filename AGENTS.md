@@ -20,11 +20,12 @@ Keep this GPU-first 2.5D voxel prototype small, deterministic, and testable. Pre
 - `src/gpu/frame.rs`: device/surface/config, scene+depth targets, shared globals/palette/layer-origin buffers, material textures, blit resources, resize and viewport.
 - `src/gpu/pipelines.rs`: shader modules, bind-group layouts, and non-shadow render/compute pipeline factories.
 - `src/gpu/scene.rs`: terrain chunks, object-type volumes, the shared instance array, the curve voxel buffer, and the per-frame scene/capacity sync.
-- `src/gpu/text.rs`: the FPS overlay atlas, bind group, and pipeline.
-- `src/gpu/graph.rs`: the frame-time graph overlay's uniform, per-frame storage buffer, bind group, and uploads.
+- `src/gpu/text.rs`: the reusable text renderer: glyph-atlas baking, retained `TextLine`/`TextPanel` layout, the shared instance/uniform buffers and the panel/text pipelines.
+- `src/gpu/debug.rs`: builds the debug panel's retained text lines from the frame history, `RenderProfile`, chunk counts and camera; it owns no GPU state.
+- `src/gpu/graph.rs`: the frame-time graph overlay's uniform, per-frame storage buffer, bind group, uploads, panel layout and text lines.
 - `src/profile.rs`: the pure `FrameSample`/`FrameHistory` timing model, percentiles, slowest-frame selection, and CSV formatting shared by the graph and the CLI.
 - `src/gpu/shadows.rs`: shadow GPU resources (pipelines, bind groups, double-buffered sets), incremental target tracking, column queue/stage machine, budget, and batch submission.
-- `src/shaders/*.wgsl`: per-pass WGSL modules. `opaque.wgsl` is the single opaque voxel pass: it draws every volume (terrain chunks and placed objects) together, mirroring the projection and layer rendering. `transparent.wgsl` draws translucent terrain layers, `curves.wgsl` draws rasterised curve voxels, `text.wgsl` draws the FPS panel, `graph.wgsl` draws the frame-time graph, and `terrain.wgsl` generates chunks (materials and normals) on the GPU. `shadows.wgsl` builds the per-column caster bitmask and traces sun rays; `shadows_objects.wgsl` scatters object voxels into that bitmask.
+- `src/shaders/*.wgsl`: per-pass WGSL modules. `opaque.wgsl` is the single opaque voxel pass: it draws every volume (terrain chunks and placed objects) together, mirroring the projection and layer rendering. `transparent.wgsl` draws translucent terrain layers, `curves.wgsl` draws rasterised curve voxels, `text.wgsl` draws the debug panel and every retained text line, `graph.wgsl` draws only the frame-time graph geometry (bars, grid, reference line and legend squares), and `terrain.wgsl` generates chunks (materials and normals) on the GPU. `shadows.wgsl` builds the per-column caster bitmask and traces sun rays; `shadows_objects.wgsl` scatters object voxels into that bitmask.
 - `src/main.rs`: winit application loop and input integration.
 - `tests/shader.rs`: host-side WGSL parsing and cross-language invariant checks.
 - `README.md`: user-facing controls and rendering model.

@@ -1,7 +1,9 @@
 //! GPU-first 2.5D voxel renderer prototype.
 //!
 //! Controls: WASD / arrows move, mouse wheel zooms, P toggles pixel snapping,
-//! N toggles the normal overlay, `[` / `]` rotate the sun, Esc quits.
+//! N toggles the normal overlay, F3 toggles the frame graph, F4 toggles the
+//! debug panel, `,` / `.` move its focus layer, `[` / `]` rotate the sun, Esc
+//! quits.
 
 mod gpu;
 
@@ -259,8 +261,12 @@ struct App {
     shadow_sync: bool,
     /// Present with `Fifo` (vsync on) instead of Mailbox/Immediate.
     vsync: bool,
+    /// Whether the in-app debug panel is shown.
+    show_debug: bool,
     /// Whether the in-app frame-time graph is shown.
     show_graph: bool,
+    /// Debug focus layer reported in the panel and adjustable with `,` / `.`.
+    layer: u32,
     /// Last `FRAME_HISTORY` samples, drawn by the graph pass.
     frame_history: FrameHistory,
     /// `--frame-log` CSV writer and run accumulator.
@@ -329,7 +335,9 @@ impl App {
             spin_sun,
             shadow_sync,
             vsync,
+            show_debug: true,
             show_graph,
+            layer: world::MAX_TERRAIN_HEIGHT,
             frame_history: FrameHistory::new(),
             frame_logger,
         }
@@ -449,6 +457,22 @@ impl ApplicationHandler for App {
                                     ));
                                 }
                             }
+                            if code == KeyCode::F4 && !event.repeat {
+                                self.show_debug = !self.show_debug;
+                                if let Some(w) = &self.window {
+                                    let mode = if self.show_debug { "on" } else { "off" };
+                                    w.set_title(&format!(
+                                        "GPU 2.5D voxel renderer - debug panel {mode}"
+                                    ));
+                                }
+                            }
+                            // Move the debug focus layer reported in the panel.
+                            if code == KeyCode::Comma || code == KeyCode::Period {
+                                let delta = if code == KeyCode::Period { 1 } else { -1 };
+                                self.layer = (self.layer as i32 + delta)
+                                    .clamp(0, world::WORLD_LAYERS as i32 - 1)
+                                    as u32;
+                            }
                             // Holding either key sweeps the sun around +z.
                             if code == KeyCode::BracketLeft {
                                 self.sun.rotate(ROTATE_STEP);
@@ -506,7 +530,9 @@ impl ApplicationHandler for App {
                         &self.objects,
                         &mut self.curves,
                         &self.frame_history,
+                        self.show_debug,
                         self.show_graph,
+                        self.layer,
                     );
                     let (loaded, visible, profile) = r.profile_stats();
                     frame = Some((submitted, r.viewport(), loaded, visible, profile));

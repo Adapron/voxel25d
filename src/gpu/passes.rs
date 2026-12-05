@@ -233,12 +233,21 @@ pub fn blit(
     pass.draw(0..3, 0..1);
 }
 
-pub fn text_overlay(
+/// Draws the debug panel background and every retained text line in one pass.
+/// The panel triangle is skipped when `has_panel` is false, and the glyph draw
+/// when `instances` is 0.
+pub fn ui_overlay(
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
-    pipeline: &wgpu::RenderPipeline,
+    panel_pipeline: &wgpu::RenderPipeline,
+    text_pipeline: &wgpu::RenderPipeline,
     bind_group: &wgpu::BindGroup,
+    has_panel: bool,
+    instances: u32,
 ) {
+    if !has_panel && instances == 0 {
+        return;
+    }
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("text overlay"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -255,9 +264,15 @@ pub fn text_overlay(
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    pass.set_pipeline(pipeline);
     pass.set_bind_group(0, bind_group, &[]);
-    pass.draw(0..3, 0..1);
+    if has_panel {
+        pass.set_pipeline(panel_pipeline);
+        pass.draw(0..3, 0..1);
+    }
+    if instances > 0 {
+        pass.set_pipeline(text_pipeline);
+        pass.draw(0..6, 0..instances);
+    }
 }
 
 /// Draws the frame-time graph over the already-composited frame. The shader

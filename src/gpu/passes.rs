@@ -2,15 +2,15 @@ use std::collections::HashMap;
 
 use glam::Vec2;
 use voxel25d::camera::Camera;
-use voxel25d::objects::ObjectType;
 use voxel25d::projection::Projection;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos, WORLD_LAYERS};
 
-use super::types::VolumeGpu;
+use super::types::{ObjectVolumeGpu, VolumeGpu};
 
-/// Everything the opaque and transparent voxel passes need. Chunks and object
-/// types are both [`VolumeGpu`]s: the opaque pass draws both into one render
-/// pass; the transparent pass draws only the chunks (objects are opaque-only).
+/// Everything the opaque and transparent voxel passes need. Chunks and rotated
+/// object volumes are both [`VolumeGpu`]s: the opaque pass draws both into one
+/// render pass; the transparent pass draws only the chunks (objects are
+/// opaque-only).
 pub struct VoxelPassContext<'a> {
     pub scene_view: &'a wgpu::TextureView,
     pub depth_view: &'a wgpu::TextureView,
@@ -18,7 +18,8 @@ pub struct VoxelPassContext<'a> {
     /// Deterministic chunk draw order (sorted by position). Each chunk's
     /// instance is read from its own reserved slot, not from this index.
     pub chunk_order: &'a [ChunkPos],
-    pub object_types: &'a HashMap<ObjectType, VolumeGpu>,
+    /// One generated rotated cube per placed object, in placement order.
+    pub object_volumes: &'a [ObjectVolumeGpu],
     /// Group 0: globals, palette, layer origins, instances, material textures.
     pub globals_bind_group: &'a wgpu::BindGroup,
     pub camera: &'a Camera,
@@ -42,13 +43,13 @@ pub struct CurveDraw<'a> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpaqueStats {
     pub visible_chunks: usize,
-    /// Chunk and object-type draw calls (the curve draw is reported separately).
+    /// Chunk and object-volume draw calls (the curve draw is reported separately).
     pub draw_calls: usize,
     pub instances: u32,
     pub curve_instances: u32,
 }
 
-/// Draws every opaque voxel volume (terrain chunks then object types) and then
+/// Draws every opaque voxel volume (terrain chunks then rotated objects) and then
 /// the opaque curve voxels into a single render pass, clearing colour and depth
 /// first. Curves keep their front-to-back position after terrain and objects,
 /// so depth occlusion and tie-breaking are unchanged.
@@ -110,17 +111,14 @@ pub fn opaque_voxels(
             pass.draw(0..6, 0..volume.quad_instances());
         }
 
-        for kind in ObjectType::all() {
-            let Some(volume) = ctx.object_types.get(&kind) else {
-                continue;
-            };
-            if volume.instances == 0 {
+        for volume in ctx.object_volumes {
+            if volume.draw.instances == 0 {
                 continue;
             }
             stats.draw_calls += 1;
-            stats.instances += volume.quad_instances();
-            pass.set_bind_group(1, &volume.bind_group, &[]);
-            pass.draw(0..6, 0..volume.quad_instances());
+            stats.instances += volume.draw.quad_instances();
+            pass.set_bind_group(1, &volume.draw.bind_group, &[]);
+            pass.draw(0..6, 0..volume.draw.quad_instances());
         }
 
         if curve.voxel_count > 0 {
@@ -312,7 +310,8 @@ pub struct ShadowPassContext<'a> {
     /// Words per bitmask section (casters or shadow result).
     pub words_per_section: u32,
     pub curve_voxel_count: usize,
-    pub object_types: &'a HashMap<ObjectType, VolumeGpu>,
+    /// One generated rotated cube per placed object, in placement order.
+    pub object_volumes: &'a [ObjectVolumeGpu],
     /// Group 1 of the object scatter entry point.
     pub instances_bind_group: &'a wgpu::BindGroup,
 }
@@ -400,18 +399,18 @@ pub fn shadow_scatter_scene(
     }
     pass.set_pipeline(object_pipeline);
     pass.set_bind_group(1, ctx.instances_bind_group, &[]);
-    for volume in ctx.object_types.values() {
-        let Some(bind_group) = &volume.shadow_bind_group else {
+    for volume in ctx.object_volumes {
+        let Some(bind_group) = &volume.draw.shadow_bind_group else {
             continue;
         };
-        if volume.instances == 0 {
+        if volume.draw.instances == 0 {
             continue;
         }
-        let columns = volume.info.size[0] * volume.info.size[1];
-        let voxels = columns * volume.info.layer_count;
+        let columns = volume.draw.info.size[0] * volume.draw.info.size[1];
+        let voxels = columns * volume.draw.info.layer_count;
         let groups = voxels.div_ceil(SHADOW_WORKGROUP_SIZE);
         pass.set_bind_group(2, bind_group, &[]);
-        pass.dispatch_workgroups(groups, volume.instances, 1);
+        pass.dispatch_workgroups(groups, volume.draw.instances, 1);
     }
 }
 

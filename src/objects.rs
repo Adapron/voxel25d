@@ -1,12 +1,12 @@
 //! CPU-side objects: placed objects and the registry of object types.
 //!
-//! A placed object is only its type plus a position. Each object type's voxel
+//! A placed object is its type, position and rotation. Each object type's voxel
 //! shape is generated once by a builder in [`crate::object_defs`] and cached in
-//! the registry, then uploaded once to the GPU and shared by every instance of
-//! that type. The CPU never stores a copy of the world or of placed objects'
-//! voxels.
+//! the registry, then uploaded once to the GPU as the immutable source that
+//! every placed instance resamples into its own rotated volume each frame. The
+//! CPU never stores a copy of the world or of placed objects' voxels.
 
-use glam::{IVec3, Vec3};
+use glam::{IVec3, Quat, Vec2, Vec3};
 
 use crate::normals;
 use crate::object_defs;
@@ -50,6 +50,19 @@ impl ObjectTemplate {
 
     pub fn layer_count(&self) -> u32 {
         self.size[2]
+    }
+
+    /// Side of the smallest cube that holds the template under any rotation.
+    ///
+    /// Rotation happens on the GPU by resampling the template into a cube of
+    /// this size (the template's space diagonal rounded up), so the same volume
+    /// allocation serves every orientation.
+    pub fn rotation_extent(&self) -> u32 {
+        let [w, h, l] = self.size;
+        let w = f64::from(w);
+        let h = f64::from(h);
+        let l = f64::from(l);
+        (w * w + h * h + l * l).sqrt().ceil().max(1.0) as u32
     }
 
     /// Material id at a local voxel, or `Air` when out of range.
@@ -160,20 +173,48 @@ impl ObjectType {
     pub fn layer_count(self) -> u32 {
         self.template().layer_count()
     }
+
+    /// Side of the cube the renderer resamples this type into when rotated.
+    pub fn rotation_extent(self) -> u32 {
+        self.template().rotation_extent()
+    }
 }
 
-/// A placed object. The CPU stores only its type and position.
+/// A placed object. The CPU stores only its type, position and rotation; the
+/// rotated voxel layers are generated on the GPU every frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Object {
     pub kind: ObjectType,
     /// `x, y` are the object's minimum corner in world voxel coordinates;
     /// `z` is the base world layer (rounded to a layer on upload).
     pub position: Vec3,
+    /// Orientation of the object about its centre. Identity for an unrotated
+    /// object.
+    pub rotation: Quat,
+}
+
+/// A rotation with non-finite or near-zero length is replaced by identity so a
+/// bad value can never reach the GPU transform.
+fn sanitised_rotation(rotation: Quat) -> Quat {
+    if rotation.is_finite() && rotation.length_squared() > 1e-12 {
+        rotation.normalize()
+    } else {
+        Quat::IDENTITY
+    }
 }
 
 impl Object {
     pub fn new(kind: ObjectType, position: Vec3) -> Self {
-        Self { kind, position }
+        Self {
+            kind,
+            position,
+            rotation: Quat::IDENTITY,
+        }
+    }
+
+    pub fn with_rotation(mut self, rotation: Quat) -> Self {
+        self.rotation = sanitised_rotation(rotation);
+        self
     }
 
     /// Base world layer, sanitised into `[0, WORLD_LAYERS - 1]`.
@@ -187,9 +228,39 @@ impl Object {
             .clamp(0.0, (WORLD_LAYERS - 1) as f32) as u32
     }
 
-    /// Highest world layer occupied by this object, inclusive.
+    /// Side of the cube volume generated for this object's current rotation.
+    pub fn rotated_extent(&self) -> u32 {
+        self.kind.rotation_extent()
+    }
+
+    /// World-space minimum corner `(x, y)` of the rotated cube volume. It is
+    /// centred on the unrotated object's centre so the object does not drift
+    /// when it turns.
+    pub fn rotated_origin(&self) -> Vec2 {
+        let [width, height, _] = self.kind.dimensions();
+        let extent = self.rotated_extent() as f32;
+        Vec2::new(
+            self.position.x + width as f32 * 0.5 - extent * 0.5,
+            self.position.y + height as f32 * 0.5 - extent * 0.5,
+        )
+    }
+
+    /// World layer of local layer 0 in the rotated cube volume. Rounded so the
+    /// cube is centred on the unrotated object's centre.
+    pub fn rotated_base_layer(&self) -> u32 {
+        let extent = self.rotated_extent();
+        let [_, _, layers] = self.kind.dimensions();
+        if !self.position.z.is_finite() {
+            return 0;
+        }
+        let centred = self.position.z + layers as f32 * 0.5 - extent as f32 * 0.5;
+        let max_base = WORLD_LAYERS.saturating_sub(extent) as f32;
+        centred.round().clamp(0.0, max_base) as u32
+    }
+
+    /// Highest world layer occupied by this object's rotated volume, inclusive.
     pub fn top_layer(&self) -> u32 {
-        (self.base_layer() + self.kind.layer_count() - 1).min(WORLD_LAYERS - 1)
+        (self.rotated_base_layer() + self.rotated_extent() - 1).min(WORLD_LAYERS - 1)
     }
 }
 
@@ -241,16 +312,35 @@ impl ObjectWorld {
         self.objects.iter().filter(|o| o.kind == kind).count()
     }
 
-    /// Sets the base layer of object `index`, clamped so the whole object stays
-    /// inside the layer stack. Returns the applied layer, or `None` if `index`
-    /// is out of range.
+    /// Sets the base layer of object `index`, clamped so the whole rotated
+    /// volume stays inside the layer stack. Returns the applied layer, or `None`
+    /// if `index` is out of range.
     pub fn set_base_layer(&mut self, index: usize, layer: u32) -> Option<u32> {
         let object = self.objects.get_mut(index)?;
-        let max_base = WORLD_LAYERS.saturating_sub(object.kind.layer_count());
+        let max_base = WORLD_LAYERS.saturating_sub(object.rotated_extent());
         let layer = layer.min(max_base);
         object.position.z = layer as f32;
         self.mark_dirty();
         Some(layer)
+    }
+
+    /// Sets object `index`'s orientation, returning the sanitised rotation.
+    /// Returns `None` if `index` is out of range.
+    pub fn set_rotation(&mut self, index: usize, rotation: Quat) -> Option<Quat> {
+        let object = self.objects.get_mut(index)?;
+        let rotation = sanitised_rotation(rotation);
+        if object.rotation != rotation {
+            object.rotation = rotation;
+            self.mark_dirty();
+        }
+        Some(rotation)
+    }
+
+    /// Composes `delta` onto object `index`'s orientation. Returns the new
+    /// rotation, or `None` if `index` is out of range.
+    pub fn rotate(&mut self, index: usize, delta: Quat) -> Option<Quat> {
+        let current = self.objects.get(index)?.rotation;
+        self.set_rotation(index, current * delta)
     }
 
     /// Moves object `index` by `delta` layers, clamped to the layer stack.
@@ -430,13 +520,83 @@ mod tests {
     }
 
     #[test]
+    fn rotation_extent_covers_the_template_diagonal() {
+        for kind in ObjectType::all() {
+            let [w, h, l] = kind.dimensions();
+            let extent = kind.rotation_extent();
+            assert!(extent >= w.max(h).max(l));
+            let diagonal = ((w * w + h * h + l * l) as f64).sqrt();
+            assert!(f64::from(extent) >= diagonal);
+            assert!(f64::from(extent) < diagonal + 1.0);
+        }
+    }
+
+    #[test]
+    fn rotated_volume_is_centred_on_the_object() {
+        let kind = sphere();
+        let object = Object::new(kind, Vec3::new(10.0, 20.0, 30.0));
+        let [w, h, l] = kind.dimensions();
+        let extent = kind.rotation_extent() as f32;
+        let origin = object.rotated_origin();
+        // The cube's centre matches the unrotated object's centre in x and y.
+        assert!((origin.x + extent * 0.5 - (10.0 + w as f32 * 0.5)).abs() < 1e-5);
+        assert!((origin.y + extent * 0.5 - (20.0 + h as f32 * 0.5)).abs() < 1e-5);
+        // And on the layer axis, up to the one-layer rounding.
+        let centre = object.rotated_base_layer() as f32 + extent * 0.5;
+        assert!((centre - (30.0 + l as f32 * 0.5)).abs() <= 0.5 + 1e-5);
+    }
+
+    #[test]
+    fn rotation_setters_sanitise_and_bump_the_revision() {
+        let mut world = ObjectWorld::new();
+        let index = world.add(Object::new(sphere(), Vec3::ZERO));
+
+        let start = world.revision();
+        let applied = world
+            .set_rotation(index, Quat::from_axis_angle(Vec3::X, 0.5))
+            .expect("object exists");
+        assert!((applied.length() - 1.0).abs() < 1e-5);
+        assert_ne!(world.revision(), start);
+
+        // Re-applying the same rotation does not dirty the world.
+        let steady = world.revision();
+        world.set_rotation(index, applied);
+        assert_eq!(world.revision(), steady);
+
+        // A degenerate rotation becomes identity.
+        let identity = world
+            .set_rotation(index, Quat::from_array([0.0, 0.0, 0.0, 0.0]))
+            .expect("object exists");
+        assert_eq!(identity, Quat::IDENTITY);
+        assert_eq!(world.objects()[index].rotation, Quat::IDENTITY);
+
+        assert_eq!(world.set_rotation(9, Quat::IDENTITY), None);
+        assert_eq!(world.rotate(9, Quat::IDENTITY), None);
+    }
+
+    #[test]
+    fn rotations_compose() {
+        let mut world = ObjectWorld::new();
+        let index = world.add(Object::new(sphere(), Vec3::ZERO));
+        let initial = world.objects()[index].rotation;
+        let delta = Quat::from_axis_angle(Vec3::Y, 0.25);
+        let composed = world.rotate(index, delta).expect("object exists");
+        assert_eq!(composed, initial * delta);
+    }
+
+    #[test]
     fn object_base_layer_is_sanitised() {
         let o = Object::new(sphere(), Vec3::new(0.0, 0.0, 12.6));
         assert_eq!(o.base_layer(), 13);
-        assert_eq!(o.top_layer(), 13 + sphere().layer_count() - 1);
+        assert_eq!(
+            o.top_layer(),
+            o.rotated_base_layer() + sphere().rotation_extent() - 1
+        );
+        assert_eq!(o.rotated_extent(), sphere().rotation_extent());
 
         let nan = Object::new(sphere(), Vec3::new(0.0, 0.0, f32::NAN));
         assert_eq!(nan.base_layer(), 0);
+        assert_eq!(nan.rotated_base_layer(), 0);
 
         let high = Object::new(sphere(), Vec3::new(0.0, 0.0, 10_000.0));
         assert_eq!(high.base_layer(), WORLD_LAYERS - 1);
@@ -450,7 +610,7 @@ mod tests {
         assert_eq!(world.nudge_layer(0, 5), Some(5));
         assert_eq!(world.objects()[0].base_layer(), 5);
 
-        let top = WORLD_LAYERS - sphere().layer_count();
+        let top = WORLD_LAYERS - sphere().rotation_extent();
         assert_eq!(world.nudge_layer(0, 1_000_000), Some(top));
         assert_eq!(world.nudge_layer(0, 1), Some(top));
         assert_eq!(world.nudge_layer(0, -1_000_000), Some(0));

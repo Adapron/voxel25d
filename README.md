@@ -227,6 +227,7 @@ shadow pacing/queue logic in `shadows.rs` rather than growing `gpu.rs`.
 | `F4`              | Toggle the debug panel                              |
 | `,` / `.`         | Move the debug focus layer down / up                |
 | `[` / `]`         | Rotate the sun direction (hold to sweep continuously) |
+| —                 | The demo cube tumbles on all three axes automatically |
 | `Esc`             | Quit                                                |
 
 ## Rendering concept
@@ -293,10 +294,11 @@ frame, so a burst of new chunks cannot stall a frame. Swap `height` and/or
 
 ## Objects
 
-A placed object is only its type and a world position: `Object { kind, position }`
-in `src/objects.rs`. `position.xy` is the object's minimum corner in world voxel
-coordinates and `position.z` is its base layer. The CPU keeps no per-instance
-voxels.
+A placed object is its type, a world position and an orientation:
+`Object { kind, position, rotation }` in `src/objects.rs`. `position.xy` is the
+object's minimum corner in world voxel coordinates, `position.z` is its base
+layer, and `rotation` is a quaternion about the object's centre. The CPU keeps
+no per-instance voxels; only this small record ever crosses to the GPU.
 
 Object types live in `src/object_defs.rs`: one `fn() -> ObjectTemplate` builder
 per shape, plus an entry in `DEFINITIONS`. The registry builds each template
@@ -313,17 +315,27 @@ Each template holds:
   only covers the occupied region,
 - the local footprint and layer count.
 
-Every instance of a type shares that one texture and bounds table. Per frame the
-renderer uploads only one small record per placed object (origin + base layer)
-and draws **one instanced call per type**. Objects are voxel **volumes**, the
-same kind of thing as a terrain chunk: the shared `src/shaders/opaque.wgsl` pass
-draws both, and a chunk is simply a volume whose single instance is snapped to
-its world offset. `instance_index / layer_count` picks the volume instance and
-`% layer_count` picks its local layer; the pass projects each local layer like
-a terrain layer, samples the volume's texture, `discard`s Air, and writes the
-same linear depth. The sphere demo (`object_defs::SPHERE`, radius 5, `Orb`
-material) is one such type; `E`/`Q` move its base layer up/down, letting the
-depth buffer occlude it against the terrain as it is lowered into the ground.
+The type's texture is the **original** and never changes. Each type also has a
+rotation extent (the template's space diagonal, rounded up), and every placed
+object owns a destination cube of that side. Every frame the GPU rotation pass
+(`src/shaders/rotate.wgsl`) resamples the original into that cube: each
+destination texel centre is mapped back through the inverse rotation, the
+original material is copied, the surface normal is rotated forward, and the
+per-layer bounds are rebuilt with atomics. The renderer then uploads one small
+instance record (rotated cube origin + base layer) and draws the generated
+layers exactly like any other volume. Rotation is therefore GPU-only: no CPU
+copy of the voxels and no readback.
+
+Objects are voxel **volumes**, the same kind of thing as a terrain chunk: the
+shared `src/shaders/opaque.wgsl` pass draws both, and a chunk is simply a volume
+whose single instance is snapped to its world offset. Each placed object draws
+one volume (the generated cube); the pass projects each local layer like a
+terrain layer, samples the volume's texture, `discard`s Air, and writes the
+same linear depth. The demo cube tumbles around all three axes at different
+rates, so a rotation can be watched from any combination of pitch, yaw and roll.
+The sphere demo (`object_defs::SPHERE`, radius 5, `Orb` material) keeps its
+identity orientation; `E`/`Q` move it up/down, letting the depth buffer occlude
+it against the terrain as it is lowered into the ground.
 
 ## Curves
 

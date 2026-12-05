@@ -220,6 +220,23 @@ fn shadow_object_scatter_parses_and_validates() {
 }
 
 #[test]
+fn object_rotation_compute_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/rotate.wgsl"));
+    assert!(entry_points.contains(&"cs_rotate".to_string()));
+    let source = include_str!("../src/shaders/rotate.wgsl");
+    // The destination volume must be written, read back by the draw path, and
+    // its per-layer bounds accumulated with atomics.
+    assert!(source.contains("texture_storage_2d_array<r32uint, write>"));
+    assert!(source.contains("texture_storage_2d_array<rgba8snorm, write>"));
+    assert!(source.contains("var<storage, read_write> bounds: array<atomic<u32>>;"));
+    assert!(source.contains("var source_layers: texture_2d_array<u32>;"));
+    assert!(source.contains("var source_normals: texture_2d_array<f32>;"));
+    // One invocation per destination voxel, with the same 64-wide workgroup the
+    // CPU uses to compute the dispatch size.
+    assert!(source.contains("@workgroup_size(64)"));
+}
+
+#[test]
 fn shadow_shaders_agree_with_rust_constants() {
     let expected_layers = format!(
         "const WORLD_LAYERS: u32 = {}u;",

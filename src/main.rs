@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::{Vec2, Vec3};
+use glam::{EulerRot, Quat, Vec2, Vec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
@@ -241,6 +241,10 @@ struct App {
     projection: Projection,
     objects: ObjectWorld,
     demo_object: usize,
+    /// Index of the cuboid demo object that tumbles on all axes.
+    spinning_object: usize,
+    /// Accumulated seconds driving the tumbling rotation.
+    rotation_time: f32,
     curves: CurveWorld,
     demo_curve: usize,
     demo_curve_point: usize,
@@ -299,7 +303,7 @@ impl App {
                 DEMO_SPHERE_BASE_LAYER as f32,
             ),
         ));
-        objects.add(Object::new(
+        let spinning_object = objects.add(Object::new(
             ObjectType::from_name("cube").expect("cube must be registered"),
             Vec3::new(0.0, 20.0, 64.0),
         ));
@@ -320,6 +324,8 @@ impl App {
             projection: Projection::default(),
             objects,
             demo_object,
+            spinning_object,
+            rotation_time: 0.0,
             curves,
             demo_curve,
             demo_curve_point,
@@ -358,6 +364,13 @@ impl App {
         if self.spin_sun {
             self.sun.rotate(dt);
         }
+        // Tumble the demo cube around all three axes at different rates, so it
+        // visibly travels through pitch, yaw and roll rather than spinning
+        // around a single axis.
+        self.rotation_time += dt;
+        let t = self.rotation_time;
+        let rotation = Quat::from_euler(EulerRot::XYZ, t * 0.63, t * 1.07, t * 0.41);
+        self.objects.set_rotation(self.spinning_object, rotation);
         let mut dir = Vec2::ZERO;
         if self.held(&[KeyCode::KeyW, KeyCode::ArrowUp]) {
             dir.y -= 1.0; // world +y is screen down

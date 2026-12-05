@@ -418,7 +418,6 @@ impl Renderer {
         self.profile.curve_instances = 0;
 
         let curve_count = self.scene.curve_voxel_count;
-        let (visible_chunks, opaque_draw_calls, opaque_instances);
         let (transparent_draw_calls, transparent_instances);
         {
             let (voxel_globals, curve_globals) = self.shadows.active_render_bindings();
@@ -435,27 +434,26 @@ impl Renderer {
                 origins: &origins,
                 active_layer_count,
             };
-            (visible_chunks, opaque_draw_calls, opaque_instances) =
-                passes::opaque_voxels(&mut encoder, &ctx, &self.gpu.pipelines.opaque);
-
-            passes::opaque_curves(
+            let opaque = passes::opaque_voxels(
                 &mut encoder,
-                &self.frame.scene_view,
-                &self.frame.depth_view,
-                &self.gpu.pipelines.curve,
-                curve_globals,
-                curve_count,
+                &ctx,
+                &self.gpu.pipelines.opaque,
+                passes::CurveDraw {
+                    pipeline: &self.gpu.pipelines.curve,
+                    globals_bind_group: curve_globals,
+                    voxel_count: curve_count,
+                },
             );
+            self.scene.visible_chunks = opaque.visible_chunks;
+            self.profile.opaque_draw_calls = opaque.draw_calls;
+            self.profile.opaque_instances = opaque.instances;
+            if opaque.curve_instances > 0 {
+                self.profile.curve_draw_calls = 1;
+                self.profile.curve_instances = opaque.curve_instances;
+            }
 
             (transparent_draw_calls, transparent_instances) =
                 passes::transparent_voxels(&mut encoder, &ctx, &self.gpu.pipelines.transparent);
-        }
-        self.scene.visible_chunks = visible_chunks;
-        self.profile.opaque_draw_calls = opaque_draw_calls;
-        self.profile.opaque_instances = opaque_instances;
-        if curve_count > 0 {
-            self.profile.curve_draw_calls = 1;
-            self.profile.curve_instances = curve_count as u32;
         }
         self.profile.transparent_draw_calls = transparent_draw_calls;
         self.profile.transparent_instances = transparent_instances;
@@ -467,26 +465,20 @@ impl Renderer {
             &self.gpu.pipelines.blit,
             &self.frame.blit_bind_group,
         );
-        if graph_layout.is_some() {
-            let graph_pass_start = Instant::now();
-            passes::graph_overlay(
-                &mut encoder,
-                &view,
-                &self.graph.pipeline,
-                &self.graph.bind_group,
-            );
-            graph_us += graph_pass_start.elapsed().as_micros();
-        }
-        if text_info.visible {
-            passes::ui_overlay(
-                &mut encoder,
-                &view,
-                &self.text.panel_pipeline,
-                &self.text.pipeline,
-                &self.text.bind_group,
-                text_info.has_panel,
-                text_info.instances,
-            );
+        let graph_draw = graph_layout
+            .is_some()
+            .then_some((&self.graph.pipeline, &self.graph.bind_group));
+        let text_draw = text_info.visible.then_some(passes::TextDraw {
+            panel_pipeline: &self.text.panel_pipeline,
+            text_pipeline: &self.text.pipeline,
+            bind_group: &self.text.bind_group,
+            has_panel: text_info.has_panel,
+            instances: text_info.instances,
+        });
+        let overlay_start = Instant::now();
+        passes::overlays(&mut encoder, &view, graph_draw, text_draw);
+        if graph_draw.is_some() {
+            graph_us += overlay_start.elapsed().as_micros();
         }
         let encoding_us = encoding_start.elapsed().as_micros();
 

@@ -187,8 +187,9 @@ The GPU implementation is split into focused modules under `src/gpu/`:
 - `src/gpu/shadows.rs` owns the incremental shadow rebuild: target tracking,
   `ShadowQueue`/`ShadowStage`, the per-frame column budget, and batch
   submission. `gpu.rs` only computes the desired target and schedules it.
-- `src/gpu/passes.rs` records terrain, object, curve, transparent, scene-blit,
-  and text render passes. This is the place to add or change a frame pass.
+- `src/gpu/passes.rs` records the opaque (terrain, objects and curves),
+  transparent, scene-blit and overlay (frame graph plus text) render passes.
+  This is the place to add or change a frame pass.
 - `src/gpu/resources.rs` creates and rebuilds GPU buffers, textures, bind groups,
   object resources, and chunk resources.
 - `src/gpu/text.rs` owns the reusable text renderer: it bakes the bundled
@@ -284,7 +285,10 @@ and then writes `Stone` (`z < h - 3`), `Dirt` (`z < h`), `Grass` (`z < h + 1`),
 surface normal (see [Surface normals and shading](#surface-normals-and-shading)).
 Voxel material ids never pass through the CPU. Chunks are generated at runtime as the camera moves: a
 `CHUNK_VIEW_RADIUS`-chunk square around the camera stays loaded, and chunks that
-leave it are dropped (regenerated if the camera returns). Swap `height` and/or
+leave it are returned to a bounded reuse pool and regenerated in place if the
+camera returns, so crossing a chunk border does not reallocate their textures
+or bind groups. Missing chunks are filled nearest-first and at most one per
+frame, so a burst of new chunks cannot stall a frame. Swap `height` and/or
 `material_at` in `shaders/terrain.wgsl` to change the world.
 
 ## Objects

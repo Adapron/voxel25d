@@ -15,8 +15,8 @@ pub struct VoxelPassContext<'a> {
     pub scene_view: &'a wgpu::TextureView,
     pub depth_view: &'a wgpu::TextureView,
     pub chunks: &'a HashMap<ChunkPos, VolumeGpu>,
-    /// Deterministic chunk draw order; also the order chunks are laid out in the
-    /// shared instance array, so draws and volumes stay in sync.
+    /// Deterministic chunk draw order (sorted by position). Each chunk's
+    /// instance is read from its own reserved slot, not from this index.
     pub chunk_order: &'a [ChunkPos],
     pub object_types: &'a HashMap<ObjectType, VolumeGpu>,
     /// Group 0: globals, palette, layer origins, instances, material textures.
@@ -28,17 +28,37 @@ pub struct VoxelPassContext<'a> {
     pub active_layer_count: u32,
 }
 
-/// Draws every opaque voxel volume (terrain chunks then object types) into a
-/// single render pass, clearing colour and depth first. Returns the visible
-/// chunk count, draw-call count and total instance count.
+/// The curve voxel draw folded into the opaque pass. Curves are opaque and use
+/// the same colour and depth targets, so drawing them before the pass ends
+/// avoids a second render pass and its full-target load/store.
+pub struct CurveDraw<'a> {
+    pub pipeline: &'a wgpu::RenderPipeline,
+    /// Group 0 for the curve pipeline (globals, palette, origins, curve voxels).
+    pub globals_bind_group: &'a wgpu::BindGroup,
+    pub voxel_count: usize,
+}
+
+/// What [`opaque_voxels`] drew, mirrored into `RenderProfile`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpaqueStats {
+    pub visible_chunks: usize,
+    /// Chunk and object-type draw calls (the curve draw is reported separately).
+    pub draw_calls: usize,
+    pub instances: u32,
+    pub curve_instances: u32,
+}
+
+/// Draws every opaque voxel volume (terrain chunks then object types) and then
+/// the opaque curve voxels into a single render pass, clearing colour and depth
+/// first. Curves keep their front-to-back position after terrain and objects,
+/// so depth occlusion and tie-breaking are unchanged.
 pub fn opaque_voxels(
     encoder: &mut wgpu::CommandEncoder,
     ctx: &VoxelPassContext,
     pipeline: &wgpu::RenderPipeline,
-) -> (usize, usize, u32) {
-    let mut visible_chunks = 0;
-    let mut draw_calls = 0;
-    let mut instances = 0;
+    curve: CurveDraw<'_>,
+) -> OpaqueStats {
+    let mut stats = OpaqueStats::default();
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("opaque voxels"),
@@ -83,9 +103,9 @@ pub fn opaque_voxels(
             ) {
                 continue;
             }
-            visible_chunks += 1;
-            draw_calls += 1;
-            instances += volume.quad_instances();
+            stats.visible_chunks += 1;
+            stats.draw_calls += 1;
+            stats.instances += volume.quad_instances();
             pass.set_bind_group(1, &volume.bind_group, &[]);
             pass.draw(0..6, 0..volume.quad_instances());
         }
@@ -97,13 +117,20 @@ pub fn opaque_voxels(
             if volume.instances == 0 {
                 continue;
             }
-            draw_calls += 1;
-            instances += volume.quad_instances();
+            stats.draw_calls += 1;
+            stats.instances += volume.quad_instances();
             pass.set_bind_group(1, &volume.bind_group, &[]);
             pass.draw(0..6, 0..volume.quad_instances());
         }
+
+        if curve.voxel_count > 0 {
+            stats.curve_instances = curve.voxel_count as u32;
+            pass.set_pipeline(curve.pipeline);
+            pass.set_bind_group(0, curve.globals_bind_group, &[]);
+            pass.draw(0..6, 0..curve.voxel_count as u32);
+        }
     }
-    (visible_chunks, draw_calls, instances)
+    stats
 }
 
 /// Draws the translucent materials of every visible chunk, back-to-front, into
@@ -165,45 +192,6 @@ pub fn transparent_voxels(
     (draw_calls, instances)
 }
 
-pub fn opaque_curves(
-    encoder: &mut wgpu::CommandEncoder,
-    scene_view: &wgpu::TextureView,
-    depth_view: &wgpu::TextureView,
-    pipeline: &wgpu::RenderPipeline,
-    globals_bind_group: &wgpu::BindGroup,
-    voxel_count: usize,
-) {
-    if voxel_count == 0 {
-        return;
-    }
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("opaque curves"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: scene_view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-            view: depth_view,
-            depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
-            }),
-            stencil_ops: None,
-        }),
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, globals_bind_group, &[]);
-    pass.draw(0..6, 0..voxel_count as u32);
-}
-
 pub fn blit(
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
@@ -233,23 +221,31 @@ pub fn blit(
     pass.draw(0..3, 0..1);
 }
 
-/// Draws the debug panel background and every retained text line in one pass.
-/// The panel triangle is skipped when `has_panel` is false, and the glyph draw
-/// when `instances` is 0.
-pub fn ui_overlay(
+/// The retained text draw: the debug panel background plus every glyph quad.
+pub struct TextDraw<'a> {
+    pub panel_pipeline: &'a wgpu::RenderPipeline,
+    pub text_pipeline: &'a wgpu::RenderPipeline,
+    pub bind_group: &'a wgpu::BindGroup,
+    pub has_panel: bool,
+    pub instances: u32,
+}
+
+/// Draws the optional frame graph and the retained text overlay over the
+/// already-composited frame in one pass. Both are colour-only, blend-enabled
+/// draws into the same surface view, so combining them avoids a second
+/// full-surface load/store. The graph shader discards outside its panel and the
+/// text shader clips each glyph, so ordering between them is only visual.
+pub fn overlays(
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
-    panel_pipeline: &wgpu::RenderPipeline,
-    text_pipeline: &wgpu::RenderPipeline,
-    bind_group: &wgpu::BindGroup,
-    has_panel: bool,
-    instances: u32,
+    graph: Option<(&wgpu::RenderPipeline, &wgpu::BindGroup)>,
+    text: Option<TextDraw<'_>>,
 ) {
-    if !has_panel && instances == 0 {
+    if graph.is_none() && text.is_none() {
         return;
     }
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("text overlay"),
+        label: Some("overlays"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view,
             depth_slice: None,
@@ -264,44 +260,22 @@ pub fn ui_overlay(
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    pass.set_bind_group(0, bind_group, &[]);
-    if has_panel {
-        pass.set_pipeline(panel_pipeline);
+    if let Some((pipeline, bind_group)) = graph {
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
-    if instances > 0 {
-        pass.set_pipeline(text_pipeline);
-        pass.draw(0..6, 0..instances);
+    if let Some(text) = text {
+        pass.set_pipeline(text.panel_pipeline);
+        pass.set_bind_group(0, text.bind_group, &[]);
+        if text.has_panel {
+            pass.draw(0..3, 0..1);
+        }
+        if text.instances > 0 {
+            pass.set_pipeline(text.text_pipeline);
+            pass.draw(0..6, 0..text.instances);
+        }
     }
-}
-
-/// Draws the frame-time graph over the already-composited frame. The shader
-/// discards everything outside its viewport-placed panel.
-pub fn graph_overlay(
-    encoder: &mut wgpu::CommandEncoder,
-    view: &wgpu::TextureView,
-    pipeline: &wgpu::RenderPipeline,
-    bind_group: &wgpu::BindGroup,
-) {
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("frame graph overlay"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bind_group, &[]);
-    pass.draw(0..3, 0..1);
 }
 
 fn chunk_intersects_viewport(

@@ -487,10 +487,11 @@ over several frames:
    directly above it is blocked almost immediately, so only run tops tend to
    survive. The result is a second bitmask with one bit per voxel, set only for
    voxels that can see the sun.
-3. The opaque and curve fragment shaders look up their world voxel's bit and
-   drop the sun diffuse term in shadow, keeping the ambient term. Terrain and
-   curves therefore all cast onto and receive from each other, and objects cast
-   onto them.
+3. The opaque fragment shader looks up its world voxel's bit and drops the sun
+   diffuse term in shadow, keeping the ambient term. Curve voxels instead sample
+   one bit per rasterised voxel from a compact local shadow buffer, so their
+   shadows travel with the spline. Terrain and curves therefore all cast onto and
+   receive from each other, and objects cast onto them.
 4. **Harvest**. Placed objects do not sample the world-space mask directly.
    Once a rebuild's rays are complete, a final pass maps every solid voxel of
    each object's original template through the pose the rebuild scattered its
@@ -498,10 +499,13 @@ over several frames:
    shadow volume, in template space. The opaque pass samples it through the same
    inverse rotation it uses for albedo, so moving or rotating an object carries
    its previous shadows along instead of reading uninitialised world bits at the
-   new position. The harvest is skipped only when the placed volume set changed
-   shape (the next rebuild recreates it), so the object simply keeps its last
-   shadows until then. Translucent water is unchanged: it composites over the
-   shadowed opaque layer below it.
+   new position. The same pass copies each rasterised curve voxel's world result
+   into a stable slot keyed by its control-point span and local texture
+   coordinate, so moving or deforming a spline keeps its previous shadows.
+   The harvest is skipped only when the placed volume set changed shape (the next
+   rebuild recreates it), so the object simply keeps its last shadows until then.
+   Translucent water is unchanged: it composites over the shadowed opaque layer
+   below it.
 
 ### Incremental rebuild
 

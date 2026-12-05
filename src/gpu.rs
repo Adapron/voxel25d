@@ -139,6 +139,7 @@ fn shadow_shared<'a>(
         layer_origins: &frame.layer_origins_buffer,
         instances: &scene.voxel_instances_buffer,
         curve_voxels: &scene.curve_voxels_buffer,
+        curve_shadows: &scene.curve_shadows_buffer,
         material_textures: &frame.material_texture_view,
     }
 }

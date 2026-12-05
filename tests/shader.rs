@@ -318,19 +318,31 @@ fn shadow_shaders_agree_with_rust_constants() {
 
 #[test]
 fn render_passes_sample_the_per_voxel_shadow_mask() {
-    // The mask is computed once per visible voxel, so both opaque passes have to
-    // sample the same one-per-voxel result rather than tracing per fragment.
-    for source in [
-        include_str!("../src/shaders/opaque.wgsl"),
-        include_str!("../src/shaders/curves.wgsl"),
-    ] {
-        assert!(source.contains("var<storage, read> shadow_scene: array<u32>;"));
-        assert!(source.contains("var<uniform> shadow_params: ShadowParams;"));
-        assert!(source.contains("fn shadowed(world: vec3<i32>) -> bool"));
-        assert!(
-            source.contains("fn shade(normal: vec3<f32>, albedo: vec3<f32>, world: vec3<i32>)")
-        );
-    }
+    // Terrain still samples the shared world-space mask once per voxel.
+    let opaque = include_str!("../src/shaders/opaque.wgsl");
+    assert!(opaque.contains("var<storage, read> shadow_scene: array<u32>;"));
+    assert!(opaque.contains("var<uniform> shadow_params: ShadowParams;"));
+    assert!(opaque.contains("fn shadowed(world: vec3<i32>) -> bool"));
+    assert!(opaque.contains("fn shade(normal: vec3<f32>, albedo: vec3<f32>, world: vec3<i32>)"));
+}
+
+#[test]
+fn curves_store_shadows_in_local_voxel_slots() {
+    // Curve shadows live in one slot per rasterised voxel, not in world space,
+    // so a moved spline keeps its shadow pattern until the next harvest.
+    let curves = include_str!("../src/shaders/curves.wgsl");
+    assert!(curves.contains("var<storage, read> curve_shadows: array<u32>;"));
+    assert!(curves.contains("let lit = curve_shadows[in.shadow_slot] != 0u;"));
+    assert!(!curves.contains("shadow_scene"));
+    assert!(!curves.contains("shadow_params"));
+
+    let entry_points = validate(include_str!("../src/shaders/shadows_harvest.wgsl"));
+    assert!(entry_points.contains(&"cs_harvest_curves".to_string()));
+    let harvest = include_str!("../src/shaders/shadows_harvest.wgsl");
+    assert!(harvest.contains("var<storage, read_write> curve_shadows: array<u32>;"));
+    assert!(harvest.contains("if gid.x >= curve_harvest.count {"));
+    assert!(harvest.contains("let slot = voxel.shadow_slot;"));
+    assert!(harvest.contains("curve_shadows[slot] = select(0u, 1u,"));
 }
 
 #[test]

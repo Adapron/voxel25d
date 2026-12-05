@@ -5,9 +5,9 @@ use voxel25d::textures::TextureSet;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
 
 use super::types::{
-    ChunkUniform, ChunkVolumeGpu, CurveVoxelGpu, HarvestParams, ObjectSourceGpu, ObjectVolumeGpu,
-    RotateParams, ShadowBatch, ShadowParams, VolumeGpu, VolumeShared, VolumeUniform,
-    VoxelInstanceGpu,
+    ChunkUniform, ChunkVolumeGpu, CurveHarvestParams, CurveVoxelGpu, HarvestParams,
+    ObjectSourceGpu, ObjectVolumeGpu, RotateParams, ShadowBatch, ShadowParams, VolumeGpu,
+    VolumeShared, VolumeUniform, VoxelInstanceGpu,
 };
 
 /// Storage for the dense shadow bitmask: two sections (casters and shadow
@@ -134,6 +134,42 @@ pub fn curve_voxel_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffe
     })
 }
 
+/// One shadow bit per stable curve-voxel slot. Every entry starts lit so a
+/// newly added curve voxel is never black before the first harvest writes it.
+pub fn curve_shadow_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    capacity: usize,
+) -> wgpu::Buffer {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("curve shadows"),
+        size: (capacity * std::mem::size_of::<u32>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&vec![1u32; capacity]));
+    buffer
+}
+
+/// Uniform holding the live curve voxel count for the curve-harvest dispatch.
+pub fn curve_harvest_params_buffer(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Buffer {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("curve harvest params"),
+        size: std::mem::size_of::<CurveHarvestParams>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(
+        &buffer,
+        0,
+        bytemuck::bytes_of(&CurveHarvestParams {
+            count: 0,
+            _padding: [0; 3],
+        }),
+    );
+    buffer
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn curve_globals_bind_group(
     device: &wgpu::Device,
@@ -143,8 +179,7 @@ pub fn curve_globals_bind_group(
     origins: &wgpu::Buffer,
     voxels: &wgpu::Buffer,
     material_textures: &wgpu::TextureView,
-    shadow_scene: &wgpu::Buffer,
-    shadow_params: &wgpu::Buffer,
+    shadows: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("curve globals bind group"),
@@ -172,11 +207,7 @@ pub fn curve_globals_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 5,
-                resource: shadow_scene.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: shadow_params.as_entire_binding(),
+                resource: shadows.as_entire_binding(),
             },
         ],
     })
@@ -231,6 +262,7 @@ pub fn voxel_globals_bind_group(
 }
 
 /// Group 0 of every shadow compute entry point.
+#[allow(clippy::too_many_arguments)]
 pub fn shadow_compute_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -238,6 +270,8 @@ pub fn shadow_compute_bind_group(
     params: &wgpu::Buffer,
     curve_voxels: &wgpu::Buffer,
     batch: &wgpu::Buffer,
+    curve_shadows: &wgpu::Buffer,
+    curve_harvest: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("shadow compute bind group"),
@@ -258,6 +292,14 @@ pub fn shadow_compute_bind_group(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: batch.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: curve_shadows.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: curve_harvest.as_entire_binding(),
             },
         ],
     })

@@ -241,7 +241,18 @@ pub struct CurveVoxelGpu {
     pub _padding: f32,
     /// Albedo coordinate in the curve's local (control-point-relative) space.
     pub texture: [i32; 3],
-    pub _padding2: i32,
+    /// Stable slot into the curve shadow buffer. The renderer assigns it from
+    /// the voxel's local identity, so it survives deformation and re-listing.
+    pub shadow_slot: u32,
+}
+
+/// Count of rasterised curve voxels for the curve-harvest dispatch. The buffer
+/// is larger than the live voxel count, so the shader needs an explicit bound.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct CurveHarvestParams {
+    pub count: u32,
+    pub _padding: [u32; 3],
 }
 
 /// Placement and scale for the frame-time graph overlay. Mirrors `GraphParams`
@@ -444,6 +455,10 @@ mod tests {
         assert_eq!(std::mem::size_of::<CurveVoxelGpu>(), 48);
         assert_eq!(std::mem::offset_of!(CurveVoxelGpu, normal), 16);
         assert_eq!(std::mem::offset_of!(CurveVoxelGpu, texture), 32);
+        assert_eq!(std::mem::offset_of!(CurveVoxelGpu, shadow_slot), 44);
+
+        // The curve-harvest count uniform is 16-byte aligned.
+        assert_eq!(std::mem::size_of::<CurveHarvestParams>(), 16);
 
         // Shared by chunks and objects; the WGSL `VoxelInstance`/`VolumeInfo`
         // structs must match these layouts.

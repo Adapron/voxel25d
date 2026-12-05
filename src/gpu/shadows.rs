@@ -12,7 +12,9 @@ use voxel25d::objects::{ObjectType, ObjectWorld};
 use voxel25d::shadows::ShadowGrid;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos};
 
-use super::types::{HarvestParams, ObjectVolumeGpu, RotateParams, ShadowBatch, ShadowParams};
+use super::types::{
+    CurveHarvestParams, HarvestParams, ObjectVolumeGpu, RotateParams, ShadowBatch, ShadowParams,
+};
 use super::{passes, resources, unit_or_up};
 
 /// Default shadow columns processed per frame. A 160x160 grid (25,600 columns)
@@ -215,6 +217,7 @@ pub(super) struct ShadowShared<'a> {
     pub layer_origins: &'a wgpu::Buffer,
     pub instances: &'a wgpu::Buffer,
     pub curve_voxels: &'a wgpu::Buffer,
+    pub curve_shadows: &'a wgpu::Buffer,
     pub material_textures: &'a wgpu::TextureView,
 }
 
@@ -259,6 +262,7 @@ struct ShadowPipelines {
     scatter_curves: wgpu::ComputePipeline,
     scatter_objects: wgpu::ComputePipeline,
     harvest_objects: wgpu::ComputePipeline,
+    harvest_curves: wgpu::ComputePipeline,
     rays: wgpu::ComputePipeline,
 }
 
@@ -321,6 +325,11 @@ impl ShadowPipelines {
             compilation_options: Default::default(),
             cache: None,
         });
+        let harvest_curves = compute(
+            "shadow harvest curves pipeline",
+            harvest_shader,
+            "cs_harvest_curves",
+        );
         Self {
             clear: compute("shadow clear pipeline", shadow_shader, "cs_clear_scene"),
             clear_result: compute(
@@ -341,6 +350,7 @@ impl ShadowPipelines {
             rays: compute("shadow rays pipeline", shadow_shader, "cs_shadow"),
             scatter_objects,
             harvest_objects,
+            harvest_curves,
         }
     }
 }
@@ -361,6 +371,7 @@ impl ShadowSet {
         shared: &ShadowShared<'_>,
         layout: &wgpu::BindGroupLayout,
         batch_buffer: &wgpu::Buffer,
+        curve_harvest: &wgpu::Buffer,
         params: ShadowParams,
     ) -> Self {
         let scene_buffer = resources::shadow_scene_buffer(device);
@@ -384,8 +395,7 @@ impl ShadowSet {
             shared.layer_origins,
             shared.curve_voxels,
             shared.material_textures,
-            &scene_buffer,
-            &params_buffer,
+            shared.curve_shadows,
         );
         let compute_bind_group = resources::shadow_compute_bind_group(
             device,
@@ -394,6 +404,8 @@ impl ShadowSet {
             &params_buffer,
             shared.curve_voxels,
             batch_buffer,
+            shared.curve_shadows,
+            curve_harvest,
         );
         Self {
             scene_buffer,
@@ -416,6 +428,8 @@ pub(super) struct ShadowRenderer {
     sets: [ShadowSet; 2],
     instances_bind_group: wgpu::BindGroup,
     batch_buffer: wgpu::Buffer,
+    /// Live voxel count for the curve-harvest dispatch.
+    curve_harvest_buffer: wgpu::Buffer,
     active_set: usize,
     job: Option<ShadowJob>,
     grid: Option<ShadowGrid>,
@@ -487,6 +501,26 @@ impl ShadowRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         // Group 1 of the object scatter entry point: the shared instance array.
@@ -540,6 +574,7 @@ impl ShadowRenderer {
             harvest_layout,
         );
         let batch_buffer = resources::shadow_batch_buffer(device);
+        let curve_harvest_buffer = resources::curve_harvest_params_buffer(device, queue);
         let sets = [
             ShadowSet::new(
                 device,
@@ -547,6 +582,7 @@ impl ShadowRenderer {
                 shared,
                 &bind_layout,
                 &batch_buffer,
+                &curve_harvest_buffer,
                 config.initial_params,
             ),
             ShadowSet::new(
@@ -555,6 +591,7 @@ impl ShadowRenderer {
                 shared,
                 &bind_layout,
                 &batch_buffer,
+                &curve_harvest_buffer,
                 config.initial_params,
             ),
         ];
@@ -568,6 +605,7 @@ impl ShadowRenderer {
             sets,
             instances_bind_group,
             batch_buffer,
+            curve_harvest_buffer,
             active_set: 0,
             job: None,
             grid: None,
@@ -625,8 +663,7 @@ impl ShadowRenderer {
                 shared.layer_origins,
                 shared.curve_voxels,
                 shared.material_textures,
-                &set.scene_buffer,
-                &set.params_buffer,
+                shared.curve_shadows,
             );
             set.compute_bind_group = resources::shadow_compute_bind_group(
                 device,
@@ -635,6 +672,8 @@ impl ShadowRenderer {
                 &set.params_buffer,
                 shared.curve_voxels,
                 &self.batch_buffer,
+                shared.curve_shadows,
+                &self.curve_harvest_buffer,
             );
         }
     }
@@ -919,30 +958,40 @@ impl ShadowRenderer {
                     job.enter_stage();
                     // The harvest pose was captured to match the caster section
                     // this rebuild used: the scatter pose for a full rebuild,
-                    // the copied active pose for a sun-only one. It only runs
-                    // while the placed volumes still match that rebuild; a
-                    // changed type sequence recreates the volumes and is
-                    // handled by the next job.
+                    // the copied active pose for a sun-only one. Object harvest
+                    // only runs while the placed volumes still match that
+                    // rebuild; a changed type sequence recreates the volumes and
+                    // is handled by the next job. Curve shadows are a flat
+                    // per-voxel buffer, so they harvest with the current list.
                     let same_layout = job.object_kinds.len() == object_volumes.len()
                         && job
                             .object_kinds
                             .iter()
                             .zip(object_volumes)
                             .all(|(kind, volume)| *kind == volume.kind);
+                    let ctx =
+                        self.pass_context(job.set_index, curve_voxel_count, object_volumes, words);
                     if same_layout {
-                        let ctx = self.pass_context(
-                            job.set_index,
-                            curve_voxel_count,
-                            object_volumes,
-                            words,
-                        );
                         passes::shadow_harvest_objects(
                             &mut encoder,
                             &self.pipelines.harvest_objects,
                             &ctx,
                         );
-                        recorded = true;
                     }
+                    queue.write_buffer(
+                        &self.curve_harvest_buffer,
+                        0,
+                        bytemuck::bytes_of(&CurveHarvestParams {
+                            count: curve_voxel_count as u32,
+                            _padding: [0; 3],
+                        }),
+                    );
+                    passes::shadow_harvest_curves(
+                        &mut encoder,
+                        &self.pipelines.harvest_curves,
+                        &ctx,
+                    );
+                    recorded = true;
                 }
                 ShadowStage::BuildCaster | ShadowStage::Rays => {
                     let Some((start, count)) = job.queue.take(budget) else {

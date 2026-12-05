@@ -5,8 +5,8 @@ use voxel25d::textures::TextureSet;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
 
 use super::types::{
-    ChunkUniform, ChunkVolumeGpu, CurveVoxelGpu, ShadowBatch, ShadowParams, VolumeGpu,
-    VolumeShared, VolumeUniform, VoxelInstanceGpu,
+    ChunkUniform, ChunkVolumeGpu, CurveVoxelGpu, ObjectSourceGpu, ObjectVolumeGpu, RotateParams,
+    ShadowBatch, ShadowParams, VolumeGpu, VolumeShared, VolumeUniform, VoxelInstanceGpu,
 };
 
 /// Storage for the dense shadow bitmask: two sections (casters and shadow
@@ -278,8 +278,8 @@ pub fn shadow_instances_bind_group(
     })
 }
 
-/// Group 2 of the object scatter entry point: one object type's voxel texture
-/// and volume uniform.
+/// Group 2 of the object scatter entry point: one volume's voxel texture and
+/// uniform.
 pub fn shadow_object_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -302,7 +302,7 @@ pub fn shadow_object_bind_group(
     })
 }
 
-/// Builds the group 1 bind group shared by every volume (chunk or object type).
+/// Builds the group 1 bind group shared by every volume (chunk or rotated object).
 fn volume_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -335,17 +335,16 @@ fn volume_bind_group(
     })
 }
 
-pub fn object_volume(
+pub fn object_source(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     layout: &wgpu::BindGroupLayout,
-    shadow_layout: &wgpu::BindGroupLayout,
     kind: ObjectType,
-) -> VolumeGpu {
+) -> ObjectSourceGpu {
     let template = kind.template();
     let [width, height, layers] = template.size;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("object type layers"),
+        label: Some("object source layers"),
         size: wgpu::Extent3d {
             width,
             height,
@@ -395,39 +394,148 @@ pub fn object_volume(
         },
     );
     let normal_view = object_normal_texture(device, queue, template, padded_row_bytes);
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("rotate source bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&normal_view),
+            },
+        ],
+    });
+    ObjectSourceGpu {
+        bind_group,
+        size: template.size,
+    }
+}
+
+/// Builds the destination volume for one placed object. It is a cube sized to
+/// hold any rotation of the type, plus the bounds/rotation buffers the compute
+/// pass writes and the draw and shadow passes read.
+pub fn rotated_object_volume(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    volume_layout: &wgpu::BindGroupLayout,
+    shadow_layout: &wgpu::BindGroupLayout,
+    rotate_layout: &wgpu::BindGroupLayout,
+    kind: ObjectType,
+) -> ObjectVolumeGpu {
+    let extent = kind.rotation_extent();
+    let size = wgpu::Extent3d {
+        width: extent,
+        height: extent,
+        depth_or_array_layers: extent,
+    };
+    let layers = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("rotated object layers"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+        view_formats: &[],
+    });
+    let layers_view = layers.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    let normals = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("rotated object normals"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Snorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+        view_formats: &[],
+    });
+    let normals_view = normals.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
     let bounds = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("object layer bounds"),
-        size: (layers as u64) * std::mem::size_of::<[u32; 4]>() as u64,
+        label: Some("rotated object bounds"),
+        size: (extent as u64) * std::mem::size_of::<[u32; 4]>() as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    queue.write_buffer(&bounds, 0, bytemuck::cast_slice(&template.bounds));
+    let empty_bounds = vec![[extent, extent, 0, 0]; extent as usize];
+    queue.write_buffer(&bounds, 0, bytemuck::cast_slice(&empty_bounds));
+
     let info = VolumeUniform {
         instance_start: 0,
-        layer_count: layers,
-        size: [width, height],
+        layer_count: extent,
+        size: [extent, extent],
     };
     let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("object type uniform"),
+        label: Some("rotated object uniform"),
         size: std::mem::size_of::<VolumeUniform>() as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&info));
-    let bind_group = volume_bind_group(device, layout, &view, &uniform, &bounds, &normal_view);
+    let draw_bind_group = volume_bind_group(
+        device,
+        volume_layout,
+        &layers_view,
+        &uniform,
+        &bounds,
+        &normals_view,
+    );
     let shadow_bind_group = Some(shadow_object_bind_group(
         device,
         shadow_layout,
-        &view,
+        &layers_view,
         &uniform,
     ));
-    VolumeGpu {
-        bind_group,
-        shadow_bind_group,
-        uniform,
-        info,
-        instances: 0,
-        chunk: None,
+    let rotate_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("object rotate params"),
+        size: std::mem::size_of::<RotateParams>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let rotate_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("rotate dest bind group"),
+        layout: rotate_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: rotate_uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&layers_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&normals_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: bounds.as_entire_binding(),
+            },
+        ],
+    });
+    ObjectVolumeGpu {
+        kind,
+        draw: VolumeGpu {
+            bind_group: draw_bind_group,
+            shadow_bind_group,
+            uniform,
+            info,
+            instances: 1,
+            chunk: None,
+        },
+        bounds,
+        empty_bounds,
+        rotate_uniform,
+        rotate_bind_group,
     }
 }
 

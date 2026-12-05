@@ -183,7 +183,7 @@ impl Renderer {
             },
         );
         // Object volumes need the shadow scatter pass's group 2 layout.
-        scene.create_object_types(&gpu.device, &gpu.queue, shadows.object_layout());
+        scene.create_object_sources(&gpu.device, &gpu.queue, shadows.object_layout());
         let text = TextRenderer::new(&gpu.device, &gpu.queue, &gpu.pipelines);
         let graph = GraphOverlay::new(&gpu.device, &gpu.pipelines);
         let present_mode_name = gpu.present_mode_name;
@@ -278,6 +278,10 @@ impl Renderer {
             projection,
             &mut encoder,
         );
+        // Regenerate every placed object's rotated layers from its original
+        // template, on the GPU, into this frame's encoder.
+        self.scene
+            .sync_objects(&self.gpu.device, &self.gpu.queue, objects, &mut encoder);
         let sync_us = sync_start.elapsed().as_micros();
 
         let upload_start = Instant::now();
@@ -426,7 +430,7 @@ impl Renderer {
                 depth_view: &self.frame.depth_view,
                 chunks: &self.scene.chunks,
                 chunk_order: &self.scene.chunk_order,
-                object_types: &self.scene.object_types,
+                object_volumes: &self.scene.object_volumes,
                 globals_bind_group: voxel_globals,
                 camera,
                 projection,
@@ -499,7 +503,7 @@ impl Renderer {
             &self.gpu.queue,
             desired_shadow,
             self.scene.curve_voxel_count,
-            &self.scene.object_types,
+            &self.scene.object_volumes,
         );
         let shadow_batch_us = shadow_start.elapsed().as_micros();
 

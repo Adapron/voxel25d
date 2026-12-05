@@ -3,16 +3,16 @@
 //! renderer orchestration so the pacing policy and the shadow resource cluster
 //! can be tested and reasoned about on their own.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use glam::Vec3;
 
-use voxel25d::objects::{ObjectType, ObjectWorld};
+use voxel25d::objects::ObjectWorld;
 use voxel25d::shadows::ShadowGrid;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos};
 
-use super::types::{ShadowBatch, ShadowParams, VolumeGpu};
+use super::types::{ObjectVolumeGpu, ShadowBatch, ShadowParams};
 use super::{passes, resources, unit_or_up};
 
 /// Default shadow columns processed per frame. A 160x160 grid (25,600 columns)
@@ -617,10 +617,13 @@ impl ShadowRenderer {
             preferred_scene.include(offset[0], offset[1], offset[0] + chunk, offset[1] + chunk);
         }
         for object in objects.objects() {
-            let [width, height, _] = object.kind.dimensions();
-            let x = object.position.x.round() as i32;
-            let y = object.position.y.round() as i32;
-            preferred_scene.include(x, y, x + width as i32, y + height as i32);
+            // The rotated cube is what the shadow scatter pass reads, so the
+            // grid must cover its footprint, not the unrotated template.
+            let origin = object.rotated_origin();
+            let extent = object.rotated_extent() as i32;
+            let x = origin.x.round() as i32;
+            let y = origin.y.round() as i32;
+            preferred_scene.include(x, y, x + extent, y + extent);
         }
         if let Some([min_x, min_y, max_x, max_y]) = curve_bounds {
             preferred_scene.include(min_x, min_y, max_x, max_y);
@@ -713,14 +716,14 @@ impl ShadowRenderer {
         &'a self,
         set_index: usize,
         curve_voxel_count: usize,
-        object_types: &'a HashMap<ObjectType, VolumeGpu>,
+        object_volumes: &'a [ObjectVolumeGpu],
         words_per_section: u32,
     ) -> passes::ShadowPassContext<'a> {
         passes::ShadowPassContext {
             bind_group: &self.sets[set_index].compute_bind_group,
             words_per_section,
             curve_voxel_count,
-            object_types,
+            object_volumes,
             instances_bind_group: &self.instances_bind_group,
         }
     }
@@ -774,7 +777,7 @@ impl ShadowRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         curve_voxel_count: usize,
-        object_types: &HashMap<ObjectType, VolumeGpu>,
+        object_volumes: &[ObjectVolumeGpu],
     ) -> ShadowStep {
         let Some(mut job) = self.job.take() else {
             return ShadowStep::idle();
@@ -795,7 +798,7 @@ impl ShadowRenderer {
             match stage {
                 ShadowStage::Clear => {
                     let ctx =
-                        self.pass_context(job.set_index, curve_voxel_count, object_types, words);
+                        self.pass_context(job.set_index, curve_voxel_count, object_volumes, words);
                     passes::shadow_clear(&mut encoder, &self.pipelines.clear, &ctx);
                     job.stages.pop_front();
                     job.enter_stage();
@@ -827,7 +830,7 @@ impl ShadowRenderer {
                 }
                 ShadowStage::Scatter => {
                     let ctx =
-                        self.pass_context(job.set_index, curve_voxel_count, object_types, words);
+                        self.pass_context(job.set_index, curve_voxel_count, object_volumes, words);
                     passes::shadow_scatter_scene(
                         &mut encoder,
                         &self.pipelines.scatter_curves,
@@ -860,7 +863,7 @@ impl ShadowRenderer {
                             &self.pass_context(
                                 job.set_index,
                                 curve_voxel_count,
-                                object_types,
+                                object_volumes,
                                 words,
                             ),
                             count,
@@ -944,7 +947,7 @@ impl ShadowRenderer {
         queue: &wgpu::Queue,
         desired: ShadowTarget,
         curve_voxel_count: usize,
-        object_types: &HashMap<ObjectType, VolumeGpu>,
+        object_volumes: &[ObjectVolumeGpu],
     ) -> ShadowStep {
         if desired.grid.is_none() {
             self.job = None;
@@ -954,13 +957,13 @@ impl ShadowRenderer {
             return ShadowStep::idle();
         }
         if self.job.is_some() {
-            return self.advance(device, queue, curve_voxel_count, object_types);
+            return self.advance(device, queue, curve_voxel_count, object_volumes);
         }
         if self.active_target() == desired {
             return ShadowStep::idle();
         }
         self.start_job(queue, &desired);
-        self.advance(device, queue, curve_voxel_count, object_types)
+        self.advance(device, queue, curve_voxel_count, object_volumes)
     }
 }
 

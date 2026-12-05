@@ -1,5 +1,6 @@
-//! Scene-owned GPU volumes: terrain chunks, placed object types, the shared
-//! instance array, the rasterised curve buffer and their per-frame sync.
+//! Scene-owned GPU volumes: terrain chunks, immutable object-type sources, the
+//! per-object rotated volumes generated from them, the shared instance array,
+//! the rasterised curve buffer and their per-frame sync.
 
 use std::collections::HashMap;
 
@@ -14,8 +15,8 @@ use voxel25d::world::{CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT};
 use super::pipelines::{BindLayouts, Pipelines};
 use super::resources;
 use super::types::{
-    CurveVoxelGpu, INITIAL_CURVE_VOXEL_CAPACITY, INITIAL_INSTANCE_CAPACITY, VolumeGpu,
-    VolumeShared, VoxelInstanceGpu,
+    CurveVoxelGpu, INITIAL_CURVE_VOXEL_CAPACITY, INITIAL_INSTANCE_CAPACITY, ObjectSourceGpu,
+    ObjectVolumeGpu, RotateParams, VolumeGpu, VolumeShared, VoxelInstanceGpu,
 };
 
 pub(super) struct Scene {
@@ -40,7 +41,11 @@ pub(super) struct Scene {
     /// `(chunks_generation, object revision)` of the last uploaded instance
     /// array. `None` forces an upload after construction or a buffer growth.
     instances_uploaded: Option<(u64, u64)>,
-    pub object_types: HashMap<ObjectType, VolumeGpu>,
+    /// Immutable original template volumes, one per object type. The rotation
+    /// compute pass samples these; they are never modified.
+    object_sources: HashMap<ObjectType, ObjectSourceGpu>,
+    /// One generated rotated cube per placed object, in placement order.
+    pub object_volumes: Vec<ObjectVolumeGpu>,
     pub voxel_instances_buffer: wgpu::Buffer,
     voxel_instance_capacity: usize,
     pub curve_voxels_buffer: wgpu::Buffer,
@@ -53,6 +58,13 @@ pub(super) struct Scene {
     volume_layout: wgpu::BindGroupLayout,
     compute_layout: wgpu::BindGroupLayout,
     compute_pipeline: wgpu::ComputePipeline,
+    rotate_source_layout: wgpu::BindGroupLayout,
+    rotate_dest_layout: wgpu::BindGroupLayout,
+    rotate_pipeline: wgpu::ComputePipeline,
+    /// Group 2 layout of the shadow object scatter pass. Set once the shadow
+    /// renderer exists; rotated object volumes build their shadow bind group
+    /// from it.
+    shadow_object_layout: Option<wgpu::BindGroupLayout>,
 }
 
 /// Chunk volumes retained for reuse. New chunks are generated at most one per
@@ -71,7 +83,8 @@ impl Scene {
             free_chunk_slots: Vec::new(),
             chunks_generation: 0,
             instances_uploaded: None,
-            object_types: HashMap::new(),
+            object_sources: HashMap::new(),
+            object_volumes: Vec::new(),
             voxel_instances_buffer: resources::voxel_instance_buffer(
                 device,
                 INITIAL_INSTANCE_CAPACITY,
@@ -89,27 +102,111 @@ impl Scene {
             volume_layout: layouts.volume.clone(),
             compute_layout: layouts.compute.clone(),
             compute_pipeline: pipelines.compute.clone(),
+            rotate_source_layout: layouts.rotate_source.clone(),
+            rotate_dest_layout: layouts.rotate_dest.clone(),
+            rotate_pipeline: pipelines.rotate.clone(),
+            shadow_object_layout: None,
         }
     }
 
-    /// Builds the resident object-type volumes. Called after the shadow renderer
-    /// exists because the object scatter pass owns their group 2 layout.
-    pub fn create_object_types(
+    /// Builds the immutable source volumes, one per object type. Called after
+    /// the shadow renderer exists because rotated volumes need the object
+    /// scatter pass's group 2 layout.
+    pub fn create_object_sources(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         shadow_object_layout: &wgpu::BindGroupLayout,
     ) {
+        self.shadow_object_layout = Some(shadow_object_layout.clone());
         for kind in ObjectType::all() {
-            let volume = resources::object_volume(
+            let source = resources::object_source(device, queue, &self.rotate_source_layout, kind);
+            self.object_sources.insert(kind, source);
+        }
+    }
+
+    /// Regenerates every placed object's rotated cube for this frame.
+    ///
+    /// The original type volumes never change; this is the only place object
+    /// voxels are derived. Bounds are reset before each dispatch because the
+    /// shader accumulates them with atomics, and every destination texel is
+    /// rewritten so a rotation leaves no stale voxels.
+    pub fn sync_objects(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        objects: &ObjectWorld,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if self.reconcile_object_volumes(device, queue, objects) {
+            // New volumes start with an unwritten instance slot, so force the
+            // next instance/volume-uniform upload even if the revisions match.
+            self.instances_uploaded = None;
+        }
+        if self.object_volumes.is_empty() {
+            return;
+        }
+        let sources = &self.object_sources;
+        for (volume, object) in self.object_volumes.iter_mut().zip(objects.objects()) {
+            let source = &sources[&volume.kind];
+            let params = RotateParams::new(object.rotation, source.size, volume.extent());
+            queue.write_buffer(&volume.rotate_uniform, 0, bytemuck::bytes_of(&params));
+            queue.write_buffer(
+                &volume.bounds,
+                0,
+                bytemuck::cast_slice(&volume.empty_bounds),
+            );
+        }
+
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("rotate objects"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.rotate_pipeline);
+        for volume in &self.object_volumes {
+            let source = &sources[&volume.kind];
+            let extent = u64::from(volume.extent());
+            let groups = (extent * extent * extent).div_ceil(ROTATE_WORKGROUP_SIZE) as u32;
+            pass.set_bind_group(0, &source.bind_group, &[]);
+            pass.set_bind_group(1, &volume.rotate_bind_group, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+    }
+
+    /// Creates a rotated cube volume for each placed object, rebuilding the list
+    /// only when the placement structure changes. Rotation and position changes
+    /// reuse the existing volumes. Returns whether the volumes were rebuilt.
+    fn reconcile_object_volumes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        objects: &ObjectWorld,
+    ) -> bool {
+        let Some(shadow_layout) = self.shadow_object_layout.clone() else {
+            return false;
+        };
+        let kinds: Vec<ObjectType> = objects.objects().iter().map(|object| object.kind).collect();
+        if self.object_volumes.len() == kinds.len()
+            && self
+                .object_volumes
+                .iter()
+                .zip(&kinds)
+                .all(|(volume, kind)| volume.kind == *kind)
+        {
+            return false;
+        }
+        self.object_volumes.clear();
+        for kind in kinds {
+            self.object_volumes.push(resources::rotated_object_volume(
                 device,
                 queue,
                 &self.volume_layout,
-                shadow_object_layout,
+                &shadow_layout,
+                &self.rotate_dest_layout,
                 kind,
-            );
-            self.object_types.insert(kind, volume);
+            ));
         }
+        true
     }
 
     /// Loads the chunk square around the camera and frees chunks that left it.
@@ -196,7 +293,8 @@ impl Scene {
     /// Lays out one instance record per chunk and per placed object. A chunk
     /// writes into its reserved slot (assigned once in [`Self::sync_chunks`]),
     /// so the chunk set can change without moving any other chunk's uniform;
-    /// object types take a contiguous range after the chunk region.
+    /// each placed object owns one slot for its rotated cube after the chunk
+    /// region.
     ///
     /// The upload is skipped while the chunk set and the object world are
     /// unchanged: nothing in the array or the volume uniforms can have moved, so
@@ -227,25 +325,30 @@ impl Scene {
             };
         }
 
-        let mut cursor = self.chunk_region;
-        for kind in ObjectType::all() {
-            let start = cursor;
-            let mut count = 0;
-            for object in objects.objects().iter().filter(|o| o.kind == kind) {
-                instances[cursor as usize] = VoxelInstanceGpu {
-                    origin: [object.position.x, object.position.y],
-                    base_layer: object.base_layer(),
-                    _padding: 0,
-                };
-                cursor += 1;
-                count += 1;
-            }
-            if let Some(volume) = self.object_types.get_mut(&kind) {
-                volume.instances = count;
-                if volume.info.instance_start != start {
-                    volume.info.instance_start = start;
-                    queue.write_buffer(&volume.uniform, 0, bytemuck::bytes_of(&volume.info));
-                }
+        // Each placed object owns one rotated cube and one instance slot after
+        // the chunk region, in placement order.
+        let chunk_region = self.chunk_region;
+        for (offset, (volume, object)) in self
+            .object_volumes
+            .iter_mut()
+            .zip(objects.objects())
+            .enumerate()
+        {
+            let slot = chunk_region + offset as u32;
+            let origin = object.rotated_origin();
+            instances[slot as usize] = VoxelInstanceGpu {
+                origin: [origin.x, origin.y],
+                base_layer: object.rotated_base_layer(),
+                _padding: 0,
+            };
+            volume.draw.instances = 1;
+            if volume.draw.info.instance_start != slot {
+                volume.draw.info.instance_start = slot;
+                queue.write_buffer(
+                    &volume.draw.uniform,
+                    0,
+                    bytemuck::bytes_of(&volume.draw.info),
+                );
             }
         }
 
@@ -322,6 +425,10 @@ impl Scene {
 }
 
 const CHUNK_GENERATIONS_PER_FRAME: usize = 1;
+
+/// Invocations per workgroup in the rotation compute pass. Mirrors
+/// `@workgroup_size(64)` in `rotate.wgsl`.
+const ROTATE_WORKGROUP_SIZE: u64 = 64;
 
 /// Whether the shared instance array and the volume uniforms have to be
 /// rewritten. A grown buffer always needs the data re-uploaded; otherwise the

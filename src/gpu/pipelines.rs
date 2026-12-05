@@ -14,6 +14,7 @@ pub(super) struct Shaders {
     pub curve: wgpu::ShaderModule,
     pub shadow: wgpu::ShaderModule,
     pub shadow_objects: wgpu::ShaderModule,
+    pub rotate: wgpu::ShaderModule,
 }
 
 impl Shaders {
@@ -59,6 +60,10 @@ impl Shaders {
                 include_str!("../shaders/shadows_objects.wgsl").into(),
             ),
         });
+        let rotate_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rotate shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/rotate.wgsl").into()),
+        });
         Self {
             opaque: opaque_shader,
             transparent: transparent_shader,
@@ -69,6 +74,7 @@ impl Shaders {
             curve: curve_shader,
             shadow: shadow_shader,
             shadow_objects: shadow_objects_shader,
+            rotate: rotate_shader,
         }
     }
 }
@@ -81,6 +87,12 @@ pub(super) struct BindLayouts {
     pub compute: wgpu::BindGroupLayout,
     pub volume: wgpu::BindGroupLayout,
     pub curve: wgpu::BindGroupLayout,
+    /// Group 0 of the rotation compute pass: one object type's original
+    /// material and normal volumes.
+    pub rotate_source: wgpu::BindGroupLayout,
+    /// Group 1 of the rotation compute pass: one placed object's destination
+    /// volume and the bounds buffer it accumulates into.
+    pub rotate_dest: wgpu::BindGroupLayout,
 }
 
 impl BindLayouts {
@@ -327,11 +339,87 @@ impl BindLayouts {
                 },
             ],
         });
+        // Rotation compute pass, group 0: read the original type volume.
+        let rotate_source_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("rotate source layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        // Rotation compute pass, group 1: write one object's rotated volume.
+        let rotate_dest_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("rotate dest layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::R32Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::Rgba8Snorm,
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
         Self {
             voxel: voxel_bind_layout,
             compute: compute_bind_layout,
             volume: volume_bind_layout,
             curve: curve_bind_layout,
+            rotate_source: rotate_source_layout,
+            rotate_dest: rotate_dest_layout,
         }
     }
 }
@@ -344,6 +432,7 @@ pub(super) struct Pipelines {
     pub transparent: wgpu::RenderPipeline,
     pub curve: wgpu::RenderPipeline,
     pub compute: wgpu::ComputePipeline,
+    pub rotate: wgpu::ComputePipeline,
     pub text: wgpu::RenderPipeline,
     pub panel: wgpu::RenderPipeline,
     pub graph: wgpu::RenderPipeline,
@@ -455,6 +544,21 @@ impl Pipelines {
             layout: Some(&compute_pipeline_layout),
             module: &shaders.terrain,
             entry_point: Some("cs_fill"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let rotate_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("rotate pipeline layout"),
+                bind_group_layouts: &[Some(&layouts.rotate_source), Some(&layouts.rotate_dest)],
+                immediate_size: 0,
+            });
+        let rotate_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("rotate pipeline"),
+            layout: Some(&rotate_pipeline_layout),
+            module: &shaders.rotate,
+            entry_point: Some("cs_rotate"),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -726,6 +830,7 @@ impl Pipelines {
             transparent: transparent_pipeline,
             curve: curve_pipeline,
             compute: compute_pipeline,
+            rotate: rotate_pipeline,
             text: text_pipeline,
             panel: panel_pipeline,
             graph: graph_pipeline,

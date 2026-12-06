@@ -16,9 +16,10 @@ use super::pipelines::{BindLayouts, Pipelines};
 use super::resources;
 use super::types::{
     CURVE_RASTER_WORKGROUP_SIZE, CurveNodeGpu, CurvePointGpu, CurveRasterParams,
-    INITIAL_CURVE_VOXEL_CAPACITY, INITIAL_INSTANCE_CAPACITY, MAX_CURVE_VOXELS, ObjectSourceGpu,
-    ObjectVolumeGpu, RotateParams, SHADOW_SOURCE_LOCAL, SHADOW_SOURCE_NONE, VolumeGpu,
-    VolumeShared, VoxelInstanceGpu,
+    INITIAL_CURVE_VOXEL_CAPACITY, INITIAL_INSTANCE_CAPACITY, INITIAL_LEAF_CAPACITY,
+    LEAF_WORKGROUP_SIZE, LeafNodeGpu, LeafParams, LeafRenderParams, MAX_CURVE_VOXELS, MAX_LEAVES,
+    ObjectSourceGpu, ObjectVolumeGpu, RotateParams, SHADOW_SOURCE_LOCAL, SHADOW_SOURCE_NONE,
+    VolumeGpu, VolumeShared, VoxelInstanceGpu,
 };
 
 pub(super) struct Scene {
@@ -75,6 +76,21 @@ pub(super) struct Scene {
     pub curve_revision: u64,
     /// World-space hull the GPU rasteriser can touch, or `None` when empty.
     pub curve_bounds: Option<[i32; 4]>,
+    /// GPU-generated leaf cards. Written by the leaf generator and read by the
+    /// draw pass; the CPU never sees a particle position.
+    pub leaf_instances_buffer: wgpu::Buffer,
+    leaf_instance_capacity: usize,
+    leaf_nodes_buffer: wgpu::Buffer,
+    leaf_nodes_capacity: usize,
+    leaf_params_buffer: wgpu::Buffer,
+    /// Tiny per-frame wind uniform. Rewritten each frame; regeneration of the
+    /// particle array itself only happens when the curve revision changes.
+    pub leaf_render_params_buffer: wgpu::Buffer,
+    /// Indirect draw arguments for the leaf cards, written on the GPU.
+    pub leaf_indirect_buffer: wgpu::Buffer,
+    leaf_generate_layout: wgpu::BindGroupLayout,
+    leaf_generate: wgpu::ComputePipeline,
+    leaf_indirect: wgpu::ComputePipeline,
     pub visible_chunks: usize,
     /// All-lit texture bound as the local shadow slot of every terrain chunk.
     shadow_placeholder: wgpu::TextureView,
@@ -148,6 +164,16 @@ impl Scene {
             curve_voxel_bound: 0,
             curve_revision: u64::MAX,
             curve_bounds: None,
+            leaf_instances_buffer: resources::leaf_instance_buffer(device, INITIAL_LEAF_CAPACITY),
+            leaf_instance_capacity: INITIAL_LEAF_CAPACITY,
+            leaf_nodes_buffer: resources::leaf_node_buffer(device, INITIAL_LEAF_CAPACITY),
+            leaf_nodes_capacity: INITIAL_LEAF_CAPACITY,
+            leaf_params_buffer: resources::leaf_params_buffer(device, queue),
+            leaf_render_params_buffer: resources::leaf_render_params_buffer(device, queue),
+            leaf_indirect_buffer: resources::leaf_indirect_buffer(device, queue),
+            leaf_generate_layout: layouts.leaf_generate.clone(),
+            leaf_generate: pipelines.leaf_generate.clone(),
+            leaf_indirect: pipelines.leaf_indirect.clone(),
             visible_chunks: 0,
             shadow_placeholder: resources::shadow_placeholder(device, queue),
             volume_layout: layouts.volume.clone(),
@@ -468,6 +494,8 @@ impl Scene {
 
         let mut points = Vec::new();
         let mut nodes = Vec::new();
+        let mut leaf_nodes = Vec::new();
+        let mut leaf_total = 0u32;
         for node in &geometry.nodes {
             if node.sample_count == 0 {
                 continue;
@@ -485,9 +513,21 @@ impl Scene {
                 sample_start: node.sample_start,
                 sample_count: node.sample_count,
             });
+            if node.leaf_count > 0 {
+                leaf_nodes.push(LeafNodeGpu {
+                    point_start,
+                    point_count: node.curve.len() as u32,
+                    leaf_start: leaf_total,
+                    leaf_count: node.leaf_count,
+                    is_root: u32::from(node.is_root),
+                    _padding: [0; 3],
+                });
+                leaf_total = leaf_total.saturating_add(node.leaf_count);
+            }
         }
         self.ensure_curve_point_capacity(device, points.len().max(1));
         self.ensure_curve_node_capacity(device, nodes.len().max(1));
+        self.ensure_leaf_node_capacity(device, leaf_nodes.len().max(1));
 
         // Size the output from the CPU's control-point budget, never from voxels.
         let desired = curve_voxel_capacity_for(geometry.voxel_bound as usize);
@@ -503,12 +543,39 @@ impl Scene {
             self.curve_key_capacity = key_capacity;
         }
 
+        // Leaves are capped by the instance buffer, and the generator's
+        // published count must never exceed its capacity.
+        let leaf_capacity = leaf_capacity_for(leaf_total as usize);
+        if leaf_capacity > self.leaf_instance_capacity {
+            self.leaf_instances_buffer = resources::leaf_instance_buffer(device, leaf_capacity);
+            self.leaf_instance_capacity = leaf_capacity;
+            grew = true;
+        }
+        let leaf_total = leaf_total.min(self.leaf_instance_capacity as u32);
+
         if !points.is_empty() {
             queue.write_buffer(&self.curve_points_buffer, 0, bytemuck::cast_slice(&points));
         }
         if !nodes.is_empty() {
             queue.write_buffer(&self.curve_nodes_buffer, 0, bytemuck::cast_slice(&nodes));
         }
+        if !leaf_nodes.is_empty() {
+            queue.write_buffer(
+                &self.leaf_nodes_buffer,
+                0,
+                bytemuck::cast_slice(&leaf_nodes),
+            );
+        }
+        queue.write_buffer(
+            &self.leaf_params_buffer,
+            0,
+            bytemuck::bytes_of(&LeafParams {
+                total_leaves: leaf_total,
+                node_count: leaf_nodes.len() as u32,
+                capacity: self.leaf_instance_capacity as u32,
+                seed: LEAF_SEED,
+            }),
+        );
         queue.write_buffer(
             &self.curve_params_buffer,
             0,
@@ -550,7 +617,40 @@ impl Scene {
         }
         pass.set_pipeline(&self.curve_indirect);
         pass.dispatch_workgroups(1, 1, 1);
+
+        // Generate the leaf cards from the same control points. This runs only
+        // when the curve revision changed; wind is a vertex-shader effect.
+        let leaf_bind_group = resources::leaf_generate_bind_group(
+            device,
+            &self.leaf_generate_layout,
+            &self.leaf_params_buffer,
+            &self.curve_points_buffer,
+            &self.leaf_nodes_buffer,
+            &self.leaf_instances_buffer,
+            &self.leaf_indirect_buffer,
+        );
+        pass.set_bind_group(0, &leaf_bind_group, &[]);
+        if leaf_total > 0 && !points.is_empty() {
+            pass.set_pipeline(&self.leaf_generate);
+            pass.dispatch_workgroups(leaf_total.div_ceil(LEAF_WORKGROUP_SIZE), 1, 1);
+        }
+        pass.set_pipeline(&self.leaf_indirect);
+        pass.dispatch_workgroups(1, 1, 1);
         grew
+    }
+
+    /// Uploads the tiny per-frame leaf wind uniform. The particle array itself
+    /// is untouched, so a static canopy costs one 16-byte write per frame.
+    pub fn sync_leaf_time(&self, queue: &wgpu::Queue, time: f32) {
+        queue.write_buffer(
+            &self.leaf_render_params_buffer,
+            0,
+            bytemuck::bytes_of(&LeafRenderParams {
+                time,
+                wind: 1.0,
+                _padding: [0.0; 2],
+            }),
+        );
     }
 
     /// Grows the shared instance buffer (chunks + objects). The caller rebuilds
@@ -582,6 +682,15 @@ impl Scene {
         self.curve_nodes_buffer = resources::curve_node_buffer(device, capacity);
         self.curve_nodes_capacity = capacity;
     }
+
+    fn ensure_leaf_node_capacity(&mut self, device: &wgpu::Device, needed: usize) {
+        if needed <= self.leaf_nodes_capacity {
+            return;
+        }
+        let capacity = needed.next_power_of_two().max(INITIAL_LEAF_CAPACITY);
+        self.leaf_nodes_buffer = resources::leaf_node_buffer(device, capacity);
+        self.leaf_nodes_capacity = capacity;
+    }
 }
 
 const CHUNK_GENERATIONS_PER_FRAME: usize = 1;
@@ -611,6 +720,19 @@ fn curve_voxel_capacity_for(bound: usize) -> usize {
 fn curve_key_capacity_for(voxels: usize) -> usize {
     voxels.saturating_mul(2).next_power_of_two()
 }
+
+/// Power-of-two leaf instance capacity for a control-point-derived budget.
+/// Never shrinks below the initial capacity and never exceeds [`MAX_LEAVES`].
+fn leaf_capacity_for(bound: usize) -> usize {
+    bound
+        .clamp(INITIAL_LEAF_CAPACITY, MAX_LEAVES)
+        .next_power_of_two()
+        .min(MAX_LEAVES)
+}
+
+/// Fixed deterministic leaf seed. Combined with the node and leaf index, it
+/// makes a moved branch regenerate the same leaves at its new place.
+const LEAF_SEED: u32 = 0x5EED_1EA5;
 
 /// Takes a free chunk instance slot, extending the reserved chunk region when
 /// none is free. Slots are reused so a moving camera does not grow the region.
@@ -710,6 +832,14 @@ mod tests {
         assert_eq!(take_chunk_slot(&mut region, &mut free), 0);
         assert_eq!(region, 2);
         assert_eq!(take_chunk_slot(&mut region, &mut free), 2);
+    }
+
+    #[test]
+    fn leaf_buffers_grow_from_the_control_point_budget() {
+        assert_eq!(leaf_capacity_for(0), INITIAL_LEAF_CAPACITY);
+        assert_eq!(leaf_capacity_for(3000), 4096);
+        // A pathological tree is clamped instead of allocating without bound.
+        assert_eq!(leaf_capacity_for(usize::MAX), MAX_LEAVES);
     }
 
     #[test]

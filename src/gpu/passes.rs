@@ -41,6 +41,16 @@ pub struct CurveDraw<'a> {
     pub indirect: &'a wgpu::Buffer,
 }
 
+/// The leaf card draw folded into the same opaque pass after the curves.
+pub struct LeafDraw<'a> {
+    pub pipeline: &'a wgpu::RenderPipeline,
+    /// Group 0 for the leaf pipeline (globals, origins, leaf instances, shadows).
+    pub bind_group: &'a wgpu::BindGroup,
+    /// GPU-written indirect draw arguments; the instance count is the live leaf
+    /// count, so the CPU never publishes a particle count.
+    pub indirect: &'a wgpu::Buffer,
+}
+
 /// What [`opaque_voxels`] drew, mirrored into `RenderProfile`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpaqueStats {
@@ -59,6 +69,7 @@ pub fn opaque_voxels(
     ctx: &VoxelPassContext,
     pipeline: &wgpu::RenderPipeline,
     curve: CurveDraw<'_>,
+    leaf: LeafDraw<'_>,
 ) -> OpaqueStats {
     let mut stats = OpaqueStats::default();
     {
@@ -125,6 +136,11 @@ pub fn opaque_voxels(
         pass.set_pipeline(curve.pipeline);
         pass.set_bind_group(0, curve.globals_bind_group, &[]);
         pass.draw_indirect(curve.indirect, 0);
+
+        // Leaf cards last: one instanced draw whose count is GPU-published.
+        pass.set_pipeline(leaf.pipeline);
+        pass.set_bind_group(0, leaf.bind_group, &[]);
+        pass.draw_indirect(leaf.indirect, 0);
     }
     stats
 }

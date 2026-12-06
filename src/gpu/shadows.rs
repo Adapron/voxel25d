@@ -210,6 +210,7 @@ fn shadow_stages(reuse_casters: bool) -> VecDeque<ShadowStage> {
 pub(super) struct ShadowShared<'a> {
     pub voxel_layout: &'a wgpu::BindGroupLayout,
     pub curve_layout: &'a wgpu::BindGroupLayout,
+    pub leaf_layout: &'a wgpu::BindGroupLayout,
     pub globals: &'a wgpu::Buffer,
     pub palette: &'a wgpu::Buffer,
     pub layer_origins: &'a wgpu::Buffer,
@@ -217,6 +218,8 @@ pub(super) struct ShadowShared<'a> {
     pub curve_voxels: &'a wgpu::Buffer,
     pub curve_count: &'a wgpu::Buffer,
     pub curve_indirect: &'a wgpu::Buffer,
+    pub leaf_instances: &'a wgpu::Buffer,
+    pub leaf_params: &'a wgpu::Buffer,
     pub material_textures: &'a wgpu::TextureView,
 }
 
@@ -353,6 +356,7 @@ struct ShadowSet {
     params_buffer: wgpu::Buffer,
     voxel_globals_bind_group: wgpu::BindGroup,
     curve_globals_bind_group: wgpu::BindGroup,
+    leaf_globals_bind_group: wgpu::BindGroup,
     compute_bind_group: wgpu::BindGroup,
 }
 
@@ -387,6 +391,16 @@ impl ShadowSet {
             shared.curve_voxels,
             shared.material_textures,
         );
+        let leaf_globals_bind_group = resources::leaf_render_bind_group(
+            device,
+            shared.leaf_layout,
+            shared.globals,
+            shared.layer_origins,
+            shared.leaf_instances,
+            &scene_buffer,
+            &params_buffer,
+            shared.leaf_params,
+        );
         let compute_bind_group = resources::shadow_compute_bind_group(
             device,
             layout,
@@ -401,6 +415,7 @@ impl ShadowSet {
             params_buffer,
             voxel_globals_bind_group,
             curve_globals_bind_group,
+            leaf_globals_bind_group,
             compute_bind_group,
         }
     }
@@ -640,6 +655,16 @@ impl ShadowRenderer {
                 shared.curve_voxels,
                 shared.material_textures,
             );
+            set.leaf_globals_bind_group = resources::leaf_render_bind_group(
+                device,
+                shared.leaf_layout,
+                shared.globals,
+                shared.layer_origins,
+                shared.leaf_instances,
+                &set.scene_buffer,
+                &set.params_buffer,
+                shared.leaf_params,
+            );
             set.compute_bind_group = resources::shadow_compute_bind_group(
                 device,
                 &self.bind_layout,
@@ -652,11 +677,17 @@ impl ShadowRenderer {
         }
     }
 
-    /// The bind groups the render passes sample: the active set's voxel and
-    /// curve globals.
-    pub(super) fn active_render_bindings(&self) -> (&wgpu::BindGroup, &wgpu::BindGroup) {
+    /// The bind groups the render passes sample: the active set's voxel, curve
+    /// and leaf globals.
+    pub(super) fn active_render_bindings(
+        &self,
+    ) -> (&wgpu::BindGroup, &wgpu::BindGroup, &wgpu::BindGroup) {
         let set = &self.sets[self.active_set];
-        (&set.voxel_globals_bind_group, &set.curve_globals_bind_group)
+        (
+            &set.voxel_globals_bind_group,
+            &set.curve_globals_bind_group,
+            &set.leaf_globals_bind_group,
+        )
     }
 
     /// The active set's scene bitmask and grid parameters. The GPU curve

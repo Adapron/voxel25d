@@ -8,6 +8,13 @@ pub const FILL_WORKGROUP_SIZE: u32 = 8;
 pub const SCENE_RESOLUTION_SCALE: f32 = 0.5;
 pub const INITIAL_INSTANCE_CAPACITY: usize = 16;
 pub const INITIAL_CURVE_VOXEL_CAPACITY: usize = 1024;
+/// Hard cap on the GPU curve voxel buffer. The CPU only derives a conservative
+/// budget from control points; a pathological curve larger than this is
+/// truncated rather than allowed to allocate without bound.
+pub const MAX_CURVE_VOXELS: usize = 1 << 21;
+/// Invocations per workgroup in the curve rasteriser. Mirrors
+/// `@workgroup_size(64)` in `curves_raster.wgsl`.
+pub const CURVE_RASTER_WORKGROUP_SIZE: u32 = 64;
 
 /// Shadow source selectors stored in `VolumeUniform::local_shadow`. Chunks use
 /// the shared world-space mask; objects use their own template-space volume,
@@ -238,6 +245,47 @@ impl VolumeUniform {
     }
 }
 
+/// One control point handed to the GPU curve rasteriser. Mirrors `CurvePoint`
+/// in src/shaders/curves_raster.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct CurvePointGpu {
+    pub position: [f32; 3],
+    /// Disc radius in voxels.
+    pub width: f32,
+    pub material: u32,
+    pub _padding: [u32; 3],
+}
+
+/// Per-node slice of the flattened control-point and sample lists. Mirrors
+/// `CurveNode` in src/shaders/curves_raster.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct CurveNodeGpu {
+    pub point_start: u32,
+    pub point_count: u32,
+    pub sample_start: u32,
+    pub sample_count: u32,
+}
+
+/// Uniform selecting the rasteriser's sample range and output capacity. Mirrors
+/// `RasterParams` in src/shaders/curves_raster.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct CurveRasterParams {
+    /// Total spline samples across every node; one invocation each.
+    pub total_samples: u32,
+    pub node_count: u32,
+    /// Voxel buffer capacity, so the append counter cannot write out of bounds.
+    pub capacity: u32,
+    /// `key_capacity - 1`, the dedup table's linear-probe mask.
+    pub key_mask: u32,
+}
+
+/// One GPU-generated curve voxel: whole world voxel coordinates, its layer, a
+/// material id, its generated normal, its local albedo coordinate and the
+/// current hard-shadow bit. Mirrors `CurveVoxel` in curves.wgsl, shadows.wgsl
+/// and curves_raster.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct CurveVoxelGpu {
@@ -249,18 +297,8 @@ pub struct CurveVoxelGpu {
     pub _padding: f32,
     /// Albedo coordinate in the curve's local (control-point-relative) space.
     pub texture: [i32; 3],
-    /// Stable slot into the curve shadow buffer. The renderer assigns it from
-    /// the voxel's local identity, so it survives deformation and re-listing.
-    pub shadow_slot: u32,
-}
-
-/// Count of rasterised curve voxels for the curve-harvest dispatch. The buffer
-/// is larger than the live voxel count, so the shader needs an explicit bound.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub struct CurveHarvestParams {
-    pub count: u32,
-    pub _padding: [u32; 3],
+    /// Non-zero when the voxel currently sees the sun.
+    pub lit: u32,
 }
 
 /// Placement and scale for the frame-time graph overlay. Mirrors `GraphParams`
@@ -463,10 +501,14 @@ mod tests {
         assert_eq!(std::mem::size_of::<CurveVoxelGpu>(), 48);
         assert_eq!(std::mem::offset_of!(CurveVoxelGpu, normal), 16);
         assert_eq!(std::mem::offset_of!(CurveVoxelGpu, texture), 32);
-        assert_eq!(std::mem::offset_of!(CurveVoxelGpu, shadow_slot), 44);
+        assert_eq!(std::mem::offset_of!(CurveVoxelGpu, lit), 44);
 
-        // The curve-harvest count uniform is 16-byte aligned.
-        assert_eq!(std::mem::size_of::<CurveHarvestParams>(), 16);
+        // Rasteriser input layouts are tightly packed and aligned.
+        assert_eq!(std::mem::size_of::<CurvePointGpu>(), 32);
+        assert_eq!(std::mem::offset_of!(CurvePointGpu, width), 12);
+        assert_eq!(std::mem::offset_of!(CurvePointGpu, material), 16);
+        assert_eq!(std::mem::size_of::<CurveNodeGpu>(), 16);
+        assert_eq!(std::mem::size_of::<CurveRasterParams>(), 16);
 
         // Shared by chunks and objects; the WGSL `VoxelInstance`/`VolumeInfo`
         // structs must match these layouts.

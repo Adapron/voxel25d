@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use glam::Vec2;
 
 use voxel25d::camera::Camera;
-use voxel25d::curves::{CurveTree, CurveVoxel};
+use voxel25d::curves::CurveTree;
 use voxel25d::objects::{ObjectType, ObjectWorld};
 use voxel25d::projection::Projection;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT};
@@ -15,61 +15,11 @@ use voxel25d::world::{CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT};
 use super::pipelines::{BindLayouts, Pipelines};
 use super::resources;
 use super::types::{
-    CurveVoxelGpu, INITIAL_CURVE_VOXEL_CAPACITY, INITIAL_INSTANCE_CAPACITY, ObjectSourceGpu,
+    CURVE_RASTER_WORKGROUP_SIZE, CurveNodeGpu, CurvePointGpu, CurveRasterParams,
+    INITIAL_CURVE_VOXEL_CAPACITY, INITIAL_INSTANCE_CAPACITY, MAX_CURVE_VOXELS, ObjectSourceGpu,
     ObjectVolumeGpu, RotateParams, SHADOW_SOURCE_LOCAL, SHADOW_SOURCE_NONE, VolumeGpu,
     VolumeShared, VoxelInstanceGpu,
 };
-
-/// Local identity of a curve voxel. The segment span and the control-point
-/// relative texture coordinate survive translation and most deformations, so a
-/// voxel keeps its shadow slot even when the rasterised list is reordered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct CurveShadowKey {
-    curve: u32,
-    span: u32,
-    texture: [i32; 3],
-}
-
-impl CurveShadowKey {
-    fn of(voxel: &CurveVoxel) -> Self {
-        Self {
-            curve: voxel.curve,
-            span: voxel.span,
-            texture: voxel.texture,
-        }
-    }
-}
-
-/// Persistent curve-voxel identity -> shadow-slot map. Slots are never reused
-/// while the renderer lives, so a voxel that disappears and reappears (for
-/// example when a control point oscillates) recovers its previous shadow bit.
-#[derive(Default)]
-struct CurveShadowSlots {
-    slots: HashMap<CurveShadowKey, u32>,
-    next: u32,
-}
-
-impl CurveShadowSlots {
-    /// Assigns a slot to every voxel, allocating new slots in list order.
-    /// Returns the slots plus the first slot allocated by this call.
-    fn assign(&mut self, voxels: &[CurveVoxel]) -> (Vec<u32>, u32) {
-        let first_new = self.next;
-        let slots = voxels
-            .iter()
-            .map(|voxel| {
-                *self
-                    .slots
-                    .entry(CurveShadowKey::of(voxel))
-                    .or_insert_with(|| {
-                        let slot = self.next;
-                        self.next += 1;
-                        slot
-                    })
-            })
-            .collect();
-        (slots, first_new)
-    }
-}
 
 pub(super) struct Scene {
     pub chunks: HashMap<ChunkPos, VolumeGpu>,
@@ -100,19 +50,30 @@ pub(super) struct Scene {
     pub object_volumes: Vec<ObjectVolumeGpu>,
     pub voxel_instances_buffer: wgpu::Buffer,
     voxel_instance_capacity: usize,
+    /// GPU-generated curve voxels, written by the rasteriser and read by the
+    /// draw and shadow-scatter passes. The CPU never sees a voxel.
     pub curve_voxels_buffer: wgpu::Buffer,
-    /// One shadow bit per stable curve-voxel slot. Slots outlive a
-    /// re-rasterisation so a moved spline keeps its shadows.
-    pub curve_shadows_buffer: wgpu::Buffer,
     curve_voxel_capacity: usize,
-    curve_shadow_capacity: usize,
-    /// Stable shadow slot per curve-voxel identity. Keeping the mapping in the
-    /// renderer preserves a voxel's shadow bit when the curve is re-rasterised
-    /// into a different list index.
-    curve_shadow_slots: CurveShadowSlots,
-    pub curve_voxel_count: usize,
+    /// Flattened world-space control points and their per-node slices.
+    curve_points_buffer: wgpu::Buffer,
+    curve_points_capacity: usize,
+    curve_nodes_buffer: wgpu::Buffer,
+    curve_nodes_capacity: usize,
+    /// Dedup hash set for the rasteriser, cleared on the GPU each run.
+    curve_keys_buffer: wgpu::Buffer,
+    curve_key_capacity: usize,
+    /// Append counter and indirect draw/dispatch arguments, both GPU-written.
+    pub curve_count_buffer: wgpu::Buffer,
+    pub curve_indirect_buffer: wgpu::Buffer,
+    curve_params_buffer: wgpu::Buffer,
+    curve_raster_layout: wgpu::BindGroupLayout,
+    curve_raster_clear: wgpu::ComputePipeline,
+    curve_raster: wgpu::ComputePipeline,
+    curve_indirect: wgpu::ComputePipeline,
+    /// Conservative CPU-side voxel budget, used for display only.
+    pub curve_voxel_bound: usize,
     pub curve_revision: u64,
-    /// World-space AABB of the rasterised curve voxels, or `None` when empty.
+    /// World-space hull the GPU rasteriser can touch, or `None` when empty.
     pub curve_bounds: Option<[i32; 4]>,
     pub visible_chunks: usize,
     /// All-lit texture bound as the local shadow slot of every terrain chunk.
@@ -164,15 +125,27 @@ impl Scene {
                 device,
                 INITIAL_CURVE_VOXEL_CAPACITY,
             ),
-            curve_shadows_buffer: resources::curve_shadow_buffer(
+            curve_voxel_capacity: INITIAL_CURVE_VOXEL_CAPACITY,
+            curve_points_buffer: resources::curve_point_buffer(
                 device,
-                queue,
                 INITIAL_CURVE_VOXEL_CAPACITY,
             ),
-            curve_voxel_capacity: INITIAL_CURVE_VOXEL_CAPACITY,
-            curve_shadow_capacity: INITIAL_CURVE_VOXEL_CAPACITY,
-            curve_shadow_slots: CurveShadowSlots::default(),
-            curve_voxel_count: 0,
+            curve_points_capacity: INITIAL_CURVE_VOXEL_CAPACITY,
+            curve_nodes_buffer: resources::curve_node_buffer(device, INITIAL_CURVE_VOXEL_CAPACITY),
+            curve_nodes_capacity: INITIAL_CURVE_VOXEL_CAPACITY,
+            curve_keys_buffer: resources::curve_key_buffer(
+                device,
+                INITIAL_CURVE_VOXEL_CAPACITY * 2,
+            ),
+            curve_key_capacity: INITIAL_CURVE_VOXEL_CAPACITY * 2,
+            curve_count_buffer: resources::curve_count_buffer(device),
+            curve_indirect_buffer: resources::curve_indirect_buffer(device, queue),
+            curve_params_buffer: resources::curve_raster_params_buffer(device, queue),
+            curve_raster_layout: layouts.curve_raster.clone(),
+            curve_raster_clear: pipelines.curve_raster_clear.clone(),
+            curve_raster: pipelines.curve_raster.clone(),
+            curve_indirect: pipelines.curve_indirect.clone(),
+            curve_voxel_bound: 0,
             curve_revision: u64::MAX,
             curve_bounds: None,
             visible_chunks: 0,
@@ -465,62 +438,118 @@ impl Scene {
         grew
     }
 
-    /// Uploads the rasterised curve voxels. The CPU only re-rasterises curves
-    /// that changed, so an unchanged frame uploads nothing.
+    /// Uploads the resolved control points and records the GPU rasterisation
+    /// into `encoder`. Re-runs only when the curve tree revision changed, so an
+    /// unchanged frame uploads and dispatches nothing; a moved control point
+    /// uploads a few dozen bytes of control points and lets the GPU rebuild the
+    /// voxel buffer in place.
     ///
-    /// Returns `true` when the curve voxel buffer was reallocated.
+    /// Returns `true` when the voxel buffer was reallocated, so the caller can
+    /// rebuild the bind groups that reference it.
+    #[allow(clippy::too_many_arguments)]
     pub fn sync_curves(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         curves: &mut CurveTree,
+        encoder: &mut wgpu::CommandEncoder,
+        shadow_scene: &wgpu::Buffer,
+        shadow_params: &wgpu::Buffer,
+        palette: &wgpu::Buffer,
     ) -> bool {
         let revision = curves.revision();
         if revision == self.curve_revision {
             return false;
         }
         self.curve_revision = revision;
-        let voxels = curves.voxels();
-        self.curve_voxel_count = voxels.len();
-        self.curve_bounds = curve_voxel_bounds(voxels);
-        if voxels.is_empty() {
-            return false;
-        }
-        let mut grew = self.ensure_curve_capacity(device, voxels.len());
-        let (slots, first_new_slot) = self.curve_shadow_slots.assign(voxels);
-        let gpu: Vec<CurveVoxelGpu> = voxels
-            .iter()
-            .zip(slots)
-            .map(|(voxel, slot)| CurveVoxelGpu {
-                x: voxel.x,
-                y: voxel.y,
-                layer: voxel.layer,
-                material: voxel.material.id() as u32,
-                normal: voxel.normal,
-                _padding: 0.0,
-                texture: voxel.texture,
-                shadow_slot: slot,
-            })
-            .collect();
-        queue.write_buffer(&self.curve_voxels_buffer, 0, bytemuck::cast_slice(&gpu));
-        let new_slots = self.curve_shadow_slots.next - first_new_slot;
-        if new_slots > 0 {
-            let needed = self.curve_shadow_slots.next as usize;
-            if needed > self.curve_shadow_capacity {
-                let capacity = needed.next_power_of_two().max(INITIAL_CURVE_VOXEL_CAPACITY);
-                self.curve_shadows_buffer = resources::curve_shadow_buffer(device, queue, capacity);
-                self.curve_shadow_capacity = capacity;
-                grew = true;
-            } else {
-                // New slots have no harvested shadow yet; start them lit.
-                let lit = vec![1u32; new_slots as usize];
-                queue.write_buffer(
-                    &self.curve_shadows_buffer,
-                    (first_new_slot as usize * std::mem::size_of::<u32>()) as u64,
-                    bytemuck::cast_slice(&lit),
-                );
+        let geometry = curves.geometry();
+        self.curve_bounds = geometry.bounds;
+        self.curve_voxel_bound = geometry.voxel_bound as usize;
+
+        let mut points = Vec::new();
+        let mut nodes = Vec::new();
+        for node in &geometry.nodes {
+            if node.sample_count == 0 {
+                continue;
             }
+            let point_start = points.len() as u32;
+            points.extend(node.curve.points().iter().map(|point| CurvePointGpu {
+                position: point.position.to_array(),
+                width: point.width,
+                material: point.material.id() as u32,
+                _padding: [0; 3],
+            }));
+            nodes.push(CurveNodeGpu {
+                point_start,
+                point_count: node.curve.len() as u32,
+                sample_start: node.sample_start,
+                sample_count: node.sample_count,
+            });
         }
+        self.ensure_curve_point_capacity(device, points.len().max(1));
+        self.ensure_curve_node_capacity(device, nodes.len().max(1));
+
+        // Size the output from the CPU's control-point budget, never from voxels.
+        let desired = curve_voxel_capacity_for(geometry.voxel_bound as usize);
+        let mut grew = false;
+        if desired > self.curve_voxel_capacity {
+            self.curve_voxels_buffer = resources::curve_voxel_buffer(device, desired);
+            self.curve_voxel_capacity = desired;
+            grew = true;
+        }
+        let key_capacity = curve_key_capacity_for(self.curve_voxel_capacity);
+        if key_capacity != self.curve_key_capacity {
+            self.curve_keys_buffer = resources::curve_key_buffer(device, key_capacity);
+            self.curve_key_capacity = key_capacity;
+        }
+
+        if !points.is_empty() {
+            queue.write_buffer(&self.curve_points_buffer, 0, bytemuck::cast_slice(&points));
+        }
+        if !nodes.is_empty() {
+            queue.write_buffer(&self.curve_nodes_buffer, 0, bytemuck::cast_slice(&nodes));
+        }
+        queue.write_buffer(
+            &self.curve_params_buffer,
+            0,
+            bytemuck::bytes_of(&CurveRasterParams {
+                total_samples: geometry.samples,
+                node_count: nodes.len() as u32,
+                capacity: self.curve_voxel_capacity as u32,
+                key_mask: self.curve_key_capacity as u32 - 1,
+            }),
+        );
+        queue.write_buffer(&self.curve_count_buffer, 0, bytemuck::bytes_of(&0u32));
+
+        let bind_group = resources::curve_raster_bind_group(
+            device,
+            &self.curve_raster_layout,
+            &self.curve_params_buffer,
+            &self.curve_points_buffer,
+            &self.curve_nodes_buffer,
+            &self.curve_keys_buffer,
+            &self.curve_voxels_buffer,
+            &self.curve_count_buffer,
+            shadow_scene,
+            shadow_params,
+            palette,
+            &self.curve_indirect_buffer,
+        );
+        let key_groups = (self.curve_key_capacity as u32).div_ceil(CURVE_RASTER_WORKGROUP_SIZE);
+        let sample_groups = geometry.samples.div_ceil(CURVE_RASTER_WORKGROUP_SIZE);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("curve raster"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_pipeline(&self.curve_raster_clear);
+        pass.dispatch_workgroups(key_groups, 1, 1);
+        if geometry.samples > 0 && !points.is_empty() {
+            pass.set_pipeline(&self.curve_raster);
+            pass.dispatch_workgroups(sample_groups, 1, 1);
+        }
+        pass.set_pipeline(&self.curve_indirect);
+        pass.dispatch_workgroups(1, 1, 1);
         grew
     }
 
@@ -536,16 +565,22 @@ impl Scene {
         true
     }
 
-    /// Grows the curve voxel buffer. The caller rebuilds the bind groups that
-    /// reference it. Nothing else is re-sent.
-    fn ensure_curve_capacity(&mut self, device: &wgpu::Device, needed: usize) -> bool {
-        if needed <= self.curve_voxel_capacity {
-            return false;
+    fn ensure_curve_point_capacity(&mut self, device: &wgpu::Device, needed: usize) {
+        if needed <= self.curve_points_capacity {
+            return;
         }
         let capacity = needed.next_power_of_two().max(INITIAL_CURVE_VOXEL_CAPACITY);
-        self.curve_voxels_buffer = resources::curve_voxel_buffer(device, capacity);
-        self.curve_voxel_capacity = capacity;
-        true
+        self.curve_points_buffer = resources::curve_point_buffer(device, capacity);
+        self.curve_points_capacity = capacity;
+    }
+
+    fn ensure_curve_node_capacity(&mut self, device: &wgpu::Device, needed: usize) {
+        if needed <= self.curve_nodes_capacity {
+            return;
+        }
+        let capacity = needed.next_power_of_two().max(INITIAL_CURVE_VOXEL_CAPACITY);
+        self.curve_nodes_buffer = resources::curve_node_buffer(device, capacity);
+        self.curve_nodes_capacity = capacity;
     }
 }
 
@@ -560,6 +595,21 @@ const ROTATE_WORKGROUP_SIZE: u64 = 64;
 /// chunk and object revisions decide.
 fn instances_need_upload(grew: bool, uploaded: Option<(u64, u64)>, state: (u64, u64)) -> bool {
     grew || uploaded != Some(state)
+}
+
+/// Power-of-two voxel buffer capacity for a control-point-derived budget. Never
+/// shrinks below the initial capacity and never exceeds [`MAX_CURVE_VOXELS`].
+fn curve_voxel_capacity_for(bound: usize) -> usize {
+    bound
+        .clamp(INITIAL_CURVE_VOXEL_CAPACITY, MAX_CURVE_VOXELS)
+        .next_power_of_two()
+        .min(MAX_CURVE_VOXELS)
+}
+
+/// Dedup table capacity: twice the voxel capacity keeps the linear-probe load
+/// factor at or below one half.
+fn curve_key_capacity_for(voxels: usize) -> usize {
+    voxels.saturating_mul(2).next_power_of_two()
 }
 
 /// Takes a free chunk instance slot, extending the reserved chunk region when
@@ -616,19 +666,6 @@ fn missing_chunk_positions(
     missing
 }
 
-/// Hull of the rasterised curve voxels, `[min_x, min_y, max_x + 1, max_y + 1]`.
-fn curve_voxel_bounds(voxels: &[CurveVoxel]) -> Option<[i32; 4]> {
-    let first = voxels.first()?;
-    let mut bounds = [first.x, first.y, first.x + 1, first.y + 1];
-    for voxel in &voxels[1..] {
-        bounds[0] = bounds[0].min(voxel.x);
-        bounds[1] = bounds[1].min(voxel.y);
-        bounds[2] = bounds[2].max(voxel.x + 1);
-        bounds[3] = bounds[3].max(voxel.y + 1);
-    }
-    Some(bounds)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,69 +713,11 @@ mod tests {
     }
 
     #[test]
-    fn curve_shadow_slots_follow_local_identity_across_moves() {
-        use glam::Vec3;
-        use voxel25d::curves::{Curve, CurvePoint};
-        use voxel25d::world::Material;
-
-        let points: Vec<_> = [
-            (2.0, 1.0, 12.0),
-            (12.0, 7.0, 16.0),
-            (22.0, -3.0, 20.0),
-            (32.0, 4.0, 24.0),
-        ]
-        .into_iter()
-        .map(|(x, y, z)| CurvePoint::new(Vec3::new(x, y, z), Material::Orb))
-        .collect();
-        let mut world = CurveTree::new();
-        let node = world.add_root(Curve::new(points));
-        let mut slots = CurveShadowSlots::default();
-
-        let (first, _) = {
-            let voxels = world.voxels();
-            slots.assign(voxels)
-        };
-        let previous: HashMap<_, _> = world
-            .voxels()
-            .iter()
-            .zip(&first)
-            .map(|(voxel, slot)| (CurveShadowKey::of(voxel), *slot))
-            .collect();
-
-        let shift = Vec3::new(4.0, -2.0, 2.0);
-        for point in 0..4 {
-            assert!(world.translate_point(node, point, shift));
-        }
-        let (moved, first_new) = {
-            let voxels = world.voxels();
-            slots.assign(voxels)
-        };
-        assert!(first_new > 0, "moving the spline allocates new slots");
-        let mut retained = 0;
-        for (voxel, slot) in world.voxels().iter().zip(moved) {
-            if let Some(old) = previous.get(&CurveShadowKey::of(voxel)) {
-                assert_eq!(*old, slot, "a moved voxel changed its shadow slot");
-                retained += 1;
-            }
-        }
-        assert!(
-            retained * 10 >= previous.len() * 9,
-            "only {retained}/{} curve shadow slots survived a move",
-            previous.len()
-        );
-
-        // Returning to the original pose must recover the exact same slots.
-        for point in 0..4 {
-            assert!(world.translate_point(node, point, -shift));
-        }
-        let (returned, _) = {
-            let voxels = world.voxels();
-            slots.assign(voxels)
-        };
-        for (voxel, slot) in world.voxels().iter().zip(returned) {
-            if let Some(old) = previous.get(&CurveShadowKey::of(voxel)) {
-                assert_eq!(*old, slot);
-            }
-        }
+    fn curve_buffers_grow_from_the_control_point_budget() {
+        assert_eq!(curve_voxel_capacity_for(0), INITIAL_CURVE_VOXEL_CAPACITY);
+        assert_eq!(curve_voxel_capacity_for(3000), 4096);
+        assert_eq!(curve_key_capacity_for(4096), 8192);
+        // A pathological tree is clamped instead of allocating without bound.
+        assert_eq!(curve_voxel_capacity_for(usize::MAX), MAX_CURVE_VOXELS);
     }
 }

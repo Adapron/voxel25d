@@ -1,11 +1,9 @@
 // Curve render pass.
 //
-// Curves are evaluated and rasterised on the CPU (see src/curves.rs): every
-// spline sample is snapped to the nearest whole voxel on its layer, and each
-// voxel takes the material of the nearest control point and a normal derived
-// from the spline. This pass draws one screen-facing quad per opaque curve
-// voxel, projecting it with the same per-layer origins, scale and pixel snapping
-// as the terrain and object passes.
+// Curves are evaluated and rasterised on the GPU (src/shaders/curves_raster.wgsl)
+// from the control points the CPU uploads. This pass draws one screen-facing
+// quad per generated opaque curve voxel, projecting it with the same per-layer
+// origins, scale and pixel snapping as the terrain and object passes.
 // Transparent materials are discarded, so curves only ever draw opaque voxels.
 //
 // The projection mirrors src/projection.rs exactly. Globals/layer origins and
@@ -38,10 +36,10 @@ struct Globals {
     _pad1: f32,
 };
 
-// One rasterised curve voxel: whole world voxel coordinates, its world layer, a
-// material id, its generated surface normal and its albedo coordinate in the
-// curve's local (control-point-relative) space. Layout mirrors `CurveVoxelGpu`
-// in src/gpu/types.rs.
+// One GPU-generated curve voxel: whole world voxel coordinates, its world
+// layer, a material id, its generated surface normal, its albedo coordinate in
+// the curve's local (control-point-relative) space, and its current hard-shadow
+// bit. Layout mirrors `CurveVoxelGpu` in src/gpu/types.rs.
 struct CurveVoxel {
     x: i32,
     y: i32,
@@ -50,7 +48,7 @@ struct CurveVoxel {
     normal: vec3<f32>,
     _padding: f32,
     texture: vec3<i32>,
-    shadow_slot: u32,
+    lit: u32,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -61,11 +59,6 @@ struct CurveVoxel {
 @group(0) @binding(3) var<storage, read> curve_voxels: array<CurveVoxel>;
 // One cubic albedo block per material, stacked along the depth axis.
 @group(0) @binding(4) var material_textures: texture_3d<f32>;
-// One hard shadow bit per curve voxel, indexed by a stable slot assigned from
-// the voxel's local identity. Keeping it per voxel rather than per world
-// position lets the shadow travel with the spline until the next rebuild
-// refreshes it.
-@group(0) @binding(5) var<storage, read> curve_shadows: array<u32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -74,7 +67,7 @@ struct VsOut {
     @location(2) @interpolate(flat) voxel_xy: vec2<i32>,
     @location(3) @interpolate(flat) normal: vec3<f32>,
     @location(4) @interpolate(flat) texture: vec3<i32>,
-    @location(5) @interpolate(flat) shadow_slot: u32,
+    @location(5) @interpolate(flat) lit: u32,
 };
 
 // Depth of layer z, or a non-positive value when invalid.
@@ -113,7 +106,7 @@ fn vs_curves(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32)
     out.voxel_xy = vec2<i32>(voxel.x, voxel.y);
     out.normal = voxel.normal;
     out.texture = voxel.texture;
-    out.shadow_slot = voxel.shadow_slot;
+    out.lit = voxel.lit;
 
     let d = layer_depth(voxel.layer);
     if voxel.layer >= WORLD_LAYERS || d <= 0.0 {
@@ -163,6 +156,6 @@ fn fs_curves(in: VsOut) -> @location(0) vec4<f32> {
         positive_mod(in.texture.y, size),
         i32(in.material) * size + positive_mod(in.texture.z, size),
     );
-    let lit = curve_shadows[in.shadow_slot] != 0u;
+    let lit = in.lit != 0u;
     return vec4<f32>(shade(in.normal, textureLoad(material_textures, coord, 0).rgb, lit), 1.0);
 }

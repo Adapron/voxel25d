@@ -282,17 +282,21 @@ mod tests {
         Vec3::new(16.0, 16.0, 60.0)
     }
 
+    /// World-space hull of every resolved control point, plus the z span.
     fn bounds(tree: &mut CurveTree) -> ([i32; 3], [i32; 3]) {
-        let voxels = tree.voxels();
+        let geometry = tree.geometry();
         let mut min = [i32::MAX; 3];
         let mut max = [i32::MIN; 3];
-        for voxel in voxels {
-            min[0] = min[0].min(voxel.x);
-            min[1] = min[1].min(voxel.y);
-            min[2] = min[2].min(voxel.layer as i32);
-            max[0] = max[0].max(voxel.x);
-            max[1] = max[1].max(voxel.y);
-            max[2] = max[2].max(voxel.layer as i32);
+        for node in &geometry.nodes {
+            for point in node.curve.points() {
+                let p = point.position;
+                min[0] = min[0].min(p.x.floor() as i32);
+                min[1] = min[1].min(p.y.floor() as i32);
+                min[2] = min[2].min(p.z.round() as i32);
+                max[0] = max[0].max(p.x.ceil() as i32);
+                max[1] = max[1].max(p.y.ceil() as i32);
+                max[2] = max[2].max(p.z.round() as i32);
+            }
         }
         (min, max)
     }
@@ -304,11 +308,7 @@ mod tests {
         let mut second = oak(base(), &config);
         assert!(!first.is_empty());
         assert_eq!(first.len(), second.len());
-        assert_eq!(first.voxels(), second.voxels());
-        // Rebuilding a second tree from scratch gives exactly the same shape.
-        for (a, b) in first.voxels().iter().zip(second.voxels()) {
-            assert_eq!(a, b);
-        }
+        assert_eq!(first.geometry(), second.geometry());
     }
 
     #[test]
@@ -321,7 +321,7 @@ mod tests {
                 ..OakConfig::default()
             },
         );
-        assert_ne!(one.voxels().to_vec(), other.voxels().to_vec());
+        assert_ne!(one.geometry(), other.geometry());
     }
 
     #[test]
@@ -344,10 +344,25 @@ mod tests {
         assert_eq!(children + 1, tree.len());
         assert!(tree.nodes().iter().any(|node| !node.children().is_empty()));
 
-        let voxels = tree.voxels();
-        assert!(!voxels.is_empty());
-        assert!(voxels.iter().all(|v| v.material == config.material));
-        assert!(voxels.iter().all(|v| v.layer < crate::world::WORLD_LAYERS));
+        let geometry = tree.geometry();
+        assert!(!geometry.nodes.is_empty());
+        assert!(geometry.samples > 0);
+        assert!(geometry.voxel_bound > 0);
+        assert!(geometry.bounds.is_some());
+        assert!(
+            geometry
+                .nodes
+                .iter()
+                .flat_map(|node| node.curve.points())
+                .all(|point| point.material == config.material)
+        );
+        assert!(
+            geometry
+                .nodes
+                .iter()
+                .flat_map(|node| node.curve.points())
+                .all(|point| point.position.z < crate::world::WORLD_LAYERS as f32)
+        );
     }
 
     #[test]
@@ -367,50 +382,49 @@ mod tests {
 
         let small_span = [small_max[0] - small_min[0], small_max[2] - small_min[2]];
         let large_span = [large_max[0] - large_min[0], large_max[2] - large_min[2]];
-        // Raster snapping makes this approximate, but the size ratio must be
-        // clearly larger.
         assert!(large_span[0] > small_span[0] * 2);
         assert!(large_span[1] > small_span[1] * 2);
-        assert!(large_tree.voxels().len() > small_tree.voxels().len());
+        assert!(large_tree.geometry().voxel_bound > small_tree.geometry().voxel_bound);
     }
 
     #[test]
     fn invalid_base_produces_an_empty_tree() {
         let mut tree = oak(Vec3::new(f32::NAN, 0.0, 0.0), &OakConfig::default());
         assert!(tree.is_empty());
-        assert!(tree.voxels().is_empty());
+        let geometry = tree.geometry();
+        assert!(geometry.nodes.is_empty());
+        assert_eq!(geometry.samples, 0);
+        assert_eq!(geometry.bounds, None);
     }
 
     #[test]
     fn trunk_moves_its_whole_crown() {
         let mut tree = oak(base(), &OakConfig::default());
         let trunk = tree.roots()[0];
-        // Pick a branch that is not the trunk and record one of its voxels.
         let branch = tree
             .nodes()
             .iter()
             .position(|node| node.parent().is_some())
             .expect("a branch");
-        let before = tree
-            .voxels()
+        let before: Vec<Vec3> = tree.geometry().nodes[branch]
+            .curve
+            .points()
             .iter()
-            .filter(|v| v.curve == branch as u32)
-            .map(|v| (v.x, v.y, v.layer))
-            .collect::<std::collections::HashSet<_>>();
+            .map(|point| point.position)
+            .collect();
         assert!(!before.is_empty());
 
         let delta = Vec3::new(4.0, 0.0, 0.0);
         assert!(tree.translate_branch(trunk, delta));
-        let after = tree
-            .voxels()
+        let after: Vec<Vec3> = tree.geometry().nodes[branch]
+            .curve
+            .points()
             .iter()
-            .filter(|v| v.curve == branch as u32)
-            .map(|v| (v.x, v.y, v.layer))
-            .collect::<std::collections::HashSet<_>>();
-        let shifted = after
-            .iter()
-            .map(|&(x, y, layer)| (x - 4, y, layer))
-            .collect::<std::collections::HashSet<_>>();
-        assert_eq!(before, shifted);
+            .map(|point| point.position)
+            .collect();
+        assert_eq!(after.len(), before.len());
+        for (a, b) in after.iter().zip(&before) {
+            assert!((*a - (*b + delta)).length() < 1e-3, "{b} -> {a}");
+        }
     }
 }

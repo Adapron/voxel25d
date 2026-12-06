@@ -1,5 +1,5 @@
 // Harvests a finished world-space shadow rebuild into the objects' local shadow
-// volumes and the curves' per-voxel shadow buffer.
+// volumes.
 //
 // Objects: each solid template voxel is mapped to the destination texel the
 // rotation pass actually sampled it from at the rebuild's pose, and that texel's
@@ -8,14 +8,13 @@
 // round) keeps the harvested bit aligned with the drawn voxel as the object
 // turns. A template voxel the pose culls is written lit, so a rotation can never
 // leave a stale shadow behind.
-// Curves: each rasterised voxel stores its world result bit in a stable local
-// slot, so a moved spline keeps those bits until the next harvest.
-// Sampling the world mask directly at the current position is what made a moved
-// object or spline black: its new voxels had never been written.
+// Curve shadows are computed by the curve rasteriser itself: every generated
+// voxel stores the active mask's world result bit, and an as-yet-unwritten
+// position stays lit, so a moved spline never turns black.
 //
 // `dispatch_workgroups(ceil(template voxels / 64), 1, 1)` per object; one
 // instance per object volume, and the template extent is a compile-time-free
-// lookup. Curves dispatch `ceil(curve voxels / 64)` with no extra bind group.
+// lookup.
 //
 // Bindings:
 //   group 0: the rebuild's scene bitmask and grid (shared with the ray passes)
@@ -48,31 +47,8 @@ struct HarvestParams {
     _padding: u32,
 };
 
-// Mirrors `CurveVoxelGpu` in src/gpu/types.rs.
-struct CurveVoxel {
-    x: i32,
-    y: i32,
-    layer: u32,
-    material: u32,
-    normal: vec3<f32>,
-    _padding: f32,
-    texture: vec3<i32>,
-    shadow_slot: u32,
-};
-
-/// Mirrors `CurveHarvestParams` in src/gpu/types.rs.
-struct CurveHarvestParams {
-    count: u32,
-    _padding0: u32,
-    _padding1: u32,
-    _padding2: u32,
-};
-
 @group(0) @binding(0) var<storage, read_write> scene: array<atomic<u32>>;
 @group(0) @binding(1) var<uniform> params: ShadowParams;
-@group(0) @binding(2) var<storage, read> curve_voxels: array<CurveVoxel>;
-@group(0) @binding(4) var<storage, read_write> curve_shadows: array<u32>;
-@group(0) @binding(5) var<uniform> curve_harvest: CurveHarvestParams;
 @group(1) @binding(0) var source_layers: texture_2d_array<u32>;
 @group(1) @binding(1) var<uniform> harvest: HarvestParams;
 @group(1) @binding(2) var local_shadow: texture_storage_2d_array<r32uint, write>;
@@ -208,32 +184,4 @@ fn cs_harvest_objects(@builtin(global_invocation_id) gid: vec3<u32>) {
         i32(sz),
         vec4<u32>(select(0u, 1u, lit)),
     );
-}
-
-@compute @workgroup_size(64)
-fn cs_harvest_curves(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x >= curve_harvest.count {
-        return;
-    }
-    let voxel = curve_voxels[gid.x];
-    let slot = voxel.shadow_slot;
-    if slot >= arrayLength(&curve_shadows) {
-        return;
-    }
-    let glx = voxel.x - params.origin.x;
-    let gly = voxel.y - params.origin.y;
-    if voxel.layer >= WORLD_LAYERS || !in_grid(glx, gly) {
-        curve_shadows[slot] = 1u;
-        return;
-    }
-    let index = (voxel.layer * params.size.y + u32(gly)) * params.size.x + u32(glx);
-    // The rebuild may not have reached this curve voxel yet. Keep its previous
-    // bit instead of turning a drawn voxel black; the next harvest will fill in
-    // the real result.
-    let caster = atomicLoad(&scene[index / BITS_PER_WORD]);
-    if (caster & bit(index)) == 0u {
-        return;
-    }
-    let result = atomicLoad(&scene[words_per_section() + index / BITS_PER_WORD]);
-    curve_shadows[slot] = select(0u, 1u, (result & bit(index)) != 0u);
 }

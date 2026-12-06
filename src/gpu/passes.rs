@@ -36,7 +36,9 @@ pub struct CurveDraw<'a> {
     pub pipeline: &'a wgpu::RenderPipeline,
     /// Group 0 for the curve pipeline (globals, palette, origins, curve voxels).
     pub globals_bind_group: &'a wgpu::BindGroup,
-    pub voxel_count: usize,
+    /// GPU-written indirect draw arguments. Its instance count is the live voxel
+    /// count, so the CPU never has to know how many voxels exist.
+    pub indirect: &'a wgpu::Buffer,
 }
 
 /// What [`opaque_voxels`] drew, mirrored into `RenderProfile`.
@@ -46,7 +48,6 @@ pub struct OpaqueStats {
     /// Chunk and object-volume draw calls (the curve draw is reported separately).
     pub draw_calls: usize,
     pub instances: u32,
-    pub curve_instances: u32,
 }
 
 /// Draws every opaque voxel volume (terrain chunks then rotated objects) and then
@@ -121,12 +122,9 @@ pub fn opaque_voxels(
             pass.draw(0..6, 0..volume.draw.quad_instances());
         }
 
-        if curve.voxel_count > 0 {
-            stats.curve_instances = curve.voxel_count as u32;
-            pass.set_pipeline(curve.pipeline);
-            pass.set_bind_group(0, curve.globals_bind_group, &[]);
-            pass.draw(0..6, 0..curve.voxel_count as u32);
-        }
+        pass.set_pipeline(curve.pipeline);
+        pass.set_bind_group(0, curve.globals_bind_group, &[]);
+        pass.draw_indirect(curve.indirect, 0);
     }
     stats
 }
@@ -309,7 +307,8 @@ pub struct ShadowPassContext<'a> {
     pub bind_group: &'a wgpu::BindGroup,
     /// Words per bitmask section (casters or shadow result).
     pub words_per_section: u32,
-    pub curve_voxel_count: usize,
+    /// Indirect dispatch arguments for the curve scatter.
+    pub curve_indirect: &'a wgpu::Buffer,
     /// One generated rotated cube per placed object, in placement order.
     pub object_volumes: &'a [ObjectVolumeGpu],
     /// Group 1 of the object scatter entry point.
@@ -392,11 +391,9 @@ pub fn shadow_scatter_scene(
         timestamp_writes: None,
     });
     pass.set_bind_group(0, ctx.bind_group, &[]);
-    if ctx.curve_voxel_count > 0 {
-        pass.set_pipeline(curve_pipeline);
-        let groups = (ctx.curve_voxel_count as u32).div_ceil(SHADOW_WORKGROUP_SIZE);
-        pass.dispatch_workgroups(groups, 1, 1);
-    }
+    pass.set_pipeline(curve_pipeline);
+    // The curve rasteriser published ceil(voxel_count / 64) here.
+    pass.dispatch_workgroups_indirect(ctx.curve_indirect, 16);
     pass.set_pipeline(object_pipeline);
     pass.set_bind_group(1, ctx.instances_bind_group, &[]);
     for volume in ctx.object_volumes {
@@ -440,28 +437,6 @@ pub fn shadow_harvest_objects(
         pass.set_bind_group(1, &volume.harvest_bind_group, &[]);
         pass.dispatch_workgroups(groups, 1, 1);
     }
-}
-
-/// Copies the finished world-space shadow result into the flat per-voxel curve
-/// shadow buffer. Runs after the last ray batch, alongside the object harvest.
-/// Each curve voxel stores its current world bit at its slot in the curve list,
-/// which is stable across a rigid move and keeps the shadow glued to the spline.
-pub fn shadow_harvest_curves(
-    encoder: &mut wgpu::CommandEncoder,
-    pipeline: &wgpu::ComputePipeline,
-    ctx: &ShadowPassContext,
-) {
-    if ctx.curve_voxel_count == 0 {
-        return;
-    }
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("shadow harvest curves"),
-        timestamp_writes: None,
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, ctx.bind_group, &[]);
-    let groups = (ctx.curve_voxel_count as u32).div_ceil(SHADOW_WORKGROUP_SIZE);
-    pass.dispatch_workgroups(groups, 1, 1);
 }
 
 /// Casts one sun ray per grid column in `[start, start + count)` after the

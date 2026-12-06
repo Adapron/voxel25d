@@ -66,7 +66,7 @@ The profile line reports:
 Example:
 
 ```text
-PROFILE 1920x1004 | 47.0 fps | mode=Mailbox latency=1 | render=24207us sync=45us upload=248us surface=18925us encode=618us submit=4027us present=339us graph=0us | chunks=49 loaded/28 visible | draws=28 opaque/28 transparent/1 curve | instances=1708 opaque/1708 transparent/2300 curve voxels | shadow cpu=180us gpu=0us gpu_total=0us batches=412 cols=8000 left=17600 stage=rays jobs=53
+PROFILE 1920x1004 | 47.0 fps | mode=Mailbox latency=1 | render=24207us sync=45us upload=248us surface=18925us encode=618us submit=4027us present=339us graph=0us | chunks=49 loaded/28 visible | draws=28 opaque/28 transparent/1 curve | instances=1708 opaque/1708 transparent/2300 curve budget | shadow cpu=180us gpu=0us gpu_total=0us batches=412 cols=8000 left=17600 stage=rays jobs=53
 ```
 
 ### Debug panel
@@ -367,10 +367,11 @@ its whole subtree; root nodes have no parent and behave exactly like
 independent curves. World curves are resolved parents-first (node index order is
 always topological), so a child never needs its own update step.
 
-`Curve::rasterize` evaluates the points as a **clamped uniform cubic B-spline**:
-the first and last control points are repeated so the curve starts and ends
-exactly on them, and interior points attract (shape) the smooth curve. The
-result is snapped onto the existing voxel lattice:
+The CPU never rasterises splines: it resolves each node's control points into
+world space and uploads them, and `src/shaders/curves_raster.wgsl` evaluates the
+**clamped uniform cubic B-spline** on the GPU, exactly matching the old CPU
+rules. The first and last control points are repeated so the curve starts and
+ends exactly on them, and interior points attract (shape) the smooth curve:
 
 - the spline is sampled densely and walked across whole layers, so a steep
   segment still fills every layer it crosses,
@@ -385,19 +386,24 @@ result is snapped onto the existing voxel lattice:
   two perpendicular components. The coordinate is relative to the segment, so a
   moved (or turned) curve carries its texture with it; a two-point spline is a
   straight line whose texture behaves exactly like a rigid stick,
-- duplicates are removed and the result is sorted for determinism.
+- a linear-probe hash set deduplicates voxels covered by several samples, and
+  the record is derived from the voxel (first covering sample) so the result is
+  independent of dispatch order.
 
 Only opaque materials are emitted (`Air` and translucent materials such as
 `Water` are dropped), so curves never need the transparent pass.
 
-`CurveTree` caches the rasterised voxels and only rebuilds them when a control
-point changes; a revision counter lets the renderer skip re-uploading an
-unchanged frame. The renderer uploads one 48-byte record per curve voxel
-(`x, y, layer, material, normal, texture`) and draws **one instanced call** for
-all curves. Every voxel is drawn as a quad covering exactly that voxel's
-footprint on its layer, so it shares the per-layer origin, scale and pixel
-snapping of the opaque voxel pass. `src/shaders/curves.wgsl` `discard`s
-translucent and Air materials, matching the "curves are opaque only" rule.
+`CurveTree::geometry` caches the resolved control points and their sample layout
+and only rebuilds when a control point changes. The renderer then uploads a few
+kilobytes of control points (never voxels) and records one GPU compute pass; the
+rasteriser writes the voxel buffer in place. The live voxel count stays on the
+GPU: it is published as indirect draw and dispatch arguments, so the CPU never
+learns how many voxels exist. Every voxel is drawn as a quad covering exactly
+that voxel's footprint on its layer, so it shares the per-layer origin, scale
+and pixel snapping of the opaque voxel pass; `src/shaders/curves.wgsl`
+`discard`s translucent and Air materials, matching the "curves are opaque only"
+rule. Moving one control point therefore uploads control points and rebuilds
+voxels on the GPU instead of re-uploading the whole spline.
 
 The demo scene is a procedural oak from `src/trees.rs`: deterministic branches
 only (no leaves) grown from a fixed seed, with `OakConfig::scale` exposed as
@@ -514,9 +520,10 @@ over several frames:
    survive. The result is a second bitmask with one bit per voxel, set only for
    voxels that can see the sun.
 3. The opaque fragment shader looks up its world voxel's bit and drops the sun
-   diffuse term in shadow, keeping the ambient term. Curve voxels instead sample
-   one bit per rasterised voxel from a compact local shadow buffer, so their
-   shadows travel with the spline. Terrain and curves therefore all cast onto and
+   diffuse term in shadow, keeping the ambient term. The curve rasteriser stores
+   the same bit in each generated voxel, so the curve draw pass reads it without
+   any CPU-side slot buffer; a position the completed mask has not seen yet stays
+   lit instead of turning black. Terrain and curves therefore all cast onto and
    receive from each other, and objects cast onto them.
 4. **Harvest**. Placed objects do not sample the world-space mask directly.
    Once a rebuild's rays are complete, a final pass resolves, for every solid
@@ -644,7 +651,7 @@ other or with the screen. Strategy:
   materials, and object layers cannot be edited at runtime. Object hit-testing
   and collision are out of scope.
 - Curves are opaque only and one voxel thick: translucent control-point regions
-  are dropped by `Curve::rasterize`, and there is no radius/tube thickness or
+  are dropped by the GPU rasteriser, and there is no radius/tube thickness or
   per-curve hit-testing.
 - Shadows are hard, sun-only and cached: there are no soft shadows, no other
   light sources, and a caster/object outside the bounded shadow grid is treated

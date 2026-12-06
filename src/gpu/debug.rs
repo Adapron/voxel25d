@@ -91,7 +91,7 @@ pub fn build(
             profile.opaque_draw_calls, profile.transparent_draw_calls, profile.curve_draw_calls
         ),
         format!(
-            "inst    {} opaque   {} transparent   {} curve voxels",
+            "inst    {} opaque   {} transparent   {} curve budget",
             profile.opaque_instances, profile.transparent_instances, profile.curve_instances
         ),
         format!(

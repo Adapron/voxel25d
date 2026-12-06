@@ -58,8 +58,8 @@ struct VsOut {
     @location(2) @interpolate(flat) color: f32,
 };
 
-fn layer_depth(z: f32) -> f32 {
-    let d = g.camera_height - z * g.layer_height;
+fn layer_depth(z: u32) -> f32 {
+    let d = g.camera_height - f32(z) * g.layer_height;
     if d > max(g.near, 1e-6) {
         return d;
     }
@@ -129,7 +129,7 @@ fn vs_leaves(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32)
         return out;
     }
     let layer = u32(voxel.z);
-    let d = layer_depth(f32(layer));
+    let d = layer_depth(layer);
     if (d <= 0.0) {
         out.lit = 1u;
         out.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);

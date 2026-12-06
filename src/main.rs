@@ -616,7 +616,7 @@ fn main() {
     let mut show_graph = false;
     let mut frame_log: Option<FrameLogTarget> = None;
     let mut frame_top = 5usize;
-    let mut tree_scale = 4.0f32;
+    let mut tree_scale = 3.0f32;
     let args = std::env::args().skip(1);
     for arg in args {
         if let Some(value) = arg.strip_prefix("--profile=") {

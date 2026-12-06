@@ -5,6 +5,7 @@ use std::sync::Arc;
 use glam::Vec2;
 use winit::window::Window;
 
+use voxel25d::projection::LAYER_ORIGIN_SLOTS;
 use voxel25d::textures;
 use voxel25d::world;
 
@@ -154,7 +155,7 @@ impl Frame {
 
         let layer_origins_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("layer origins"),
-            size: (60 * std::mem::size_of::<[f32; 4]>()) as u64,
+            size: (LAYER_ORIGIN_SLOTS * std::mem::size_of::<[f32; 4]>()) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });

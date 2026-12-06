@@ -15,8 +15,8 @@ use voxel25d::camera::Camera;
 use voxel25d::curves::CurveTree;
 use voxel25d::objects::ObjectWorld;
 use voxel25d::profile::{FrameHistory, FrameSample};
-use voxel25d::projection::{Projection, gpu_layer_origins};
-use voxel25d::world::{MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
+use voxel25d::projection::{LAYER_ORIGIN_SLOTS, Projection, gpu_layer_origins};
+use voxel25d::world::TERRAIN_LAYERS;
 
 mod debug;
 mod frame;
@@ -297,9 +297,9 @@ impl Renderer {
             ((viewport.x * SCENE_RESOLUTION_SCALE).round() as u32).max(1) as f32,
             ((viewport.y * SCENE_RESOLUTION_SCALE).round() as u32).max(1) as f32,
         );
-        // Terrain only exists through MAX_TERRAIN_HEIGHT. Empty upper layers add
-        // no drawing and can be excluded entirely.
-        let active_layer_count = (MAX_TERRAIN_HEIGHT + 1).min(WORLD_LAYERS);
+        // Terrain only exists through `TERRAIN_LAYERS`; the empty upper layers
+        // belong to objects and splines and are drawn from their own volumes.
+        let active_layer_count = TERRAIN_LAYERS;
         let globals = Globals {
             viewport: scene_viewport.to_array(),
             zoom: camera.zoom(),
@@ -320,7 +320,7 @@ impl Renderer {
             .write_buffer(&self.frame.globals_buffer, 0, bytemuck::bytes_of(&globals));
 
         let origins = gpu_layer_origins(camera, projection, scene_viewport, snap);
-        let mut packed = [[0.0f32; 4]; 60];
+        let mut packed = [[0.0f32; 4]; LAYER_ORIGIN_SLOTS];
         for (layer, origin) in origins.iter().enumerate() {
             let slot = &mut packed[layer / 2];
             let component = (layer % 2) * 2;

@@ -165,7 +165,7 @@ struct NoiseParams {
 
 @group(0) @binding(0) var chunk_layers: texture_storage_2d_array<r32uint, write>;
 @group(0) @binding(1) var<uniform> params: NoiseParams;
-@group(0) @binding(2) var<storage, read_write> bounds: array<atomic<u32>, 480>; // [minX, minY, maxX, maxY] for 120 layers
+@group(0) @binding(2) var<storage, read_write> bounds: array<atomic<u32>>; // [minX, minY, maxX, maxY] per terrain layer
 @group(0) @binding(3) var chunk_normals: texture_storage_2d_array<rgba8snorm, write>;
 
 @compute @workgroup_size(8, 8, 1)

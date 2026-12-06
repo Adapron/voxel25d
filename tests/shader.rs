@@ -142,21 +142,67 @@ fn albedo_is_sampled_in_local_space() {
 }
 
 #[test]
-fn opaque_shader_layer_stack_matches_rust() {
+fn every_layer_shader_agrees_on_the_stack_height() {
     let expected = format!(
         "const WORLD_LAYERS: u32 = {}u;",
         voxel25d::world::WORLD_LAYERS
     );
-    assert!(include_str!("../src/shaders/opaque.wgsl").contains(&expected));
+    for (name, source) in [
+        ("opaque", include_str!("../src/shaders/opaque.wgsl")),
+        (
+            "transparent",
+            include_str!("../src/shaders/transparent.wgsl"),
+        ),
+        ("curves", include_str!("../src/shaders/curves.wgsl")),
+        ("shadows", include_str!("../src/shaders/shadows.wgsl")),
+        (
+            "shadows_harvest",
+            include_str!("../src/shaders/shadows_harvest.wgsl"),
+        ),
+        (
+            "shadows_objects",
+            include_str!("../src/shaders/shadows_objects.wgsl"),
+        ),
+    ] {
+        assert!(
+            source.contains(&expected),
+            "{name} disagrees on WORLD_LAYERS"
+        );
+    }
 }
 
 #[test]
-fn curve_shader_layer_stack_matches_rust() {
+fn voxel_shaders_pack_the_layer_origin_table() {
+    // Each uniform slot holds two layer origins, so the array length follows
+    // the layer stack instead of a hardcoded count.
     let expected = format!(
-        "const WORLD_LAYERS: u32 = {}u;",
-        voxel25d::world::WORLD_LAYERS
+        "layer_origins: array<vec4<f32>, {}>",
+        voxel25d::projection::LAYER_ORIGIN_SLOTS
     );
-    assert!(include_str!("../src/shaders/curves.wgsl").contains(&expected));
+    for (name, source) in [
+        ("opaque", include_str!("../src/shaders/opaque.wgsl")),
+        (
+            "transparent",
+            include_str!("../src/shaders/transparent.wgsl"),
+        ),
+        ("curves", include_str!("../src/shaders/curves.wgsl")),
+    ] {
+        assert!(source.contains(&expected), "{name} origin table mismatch");
+    }
+}
+
+#[test]
+fn terrain_generates_only_the_terrain_layers() {
+    // Chunks stay as tall as the terrain even when the renderable stack grows.
+    let layers = voxel25d::world::TERRAIN_LAYERS;
+    assert_eq!(layers, voxel25d::world::MAX_TERRAIN_HEIGHT + 1);
+    assert!(layers < voxel25d::world::WORLD_LAYERS);
+
+    let terrain = include_str!("../src/shaders/terrain.wgsl");
+    assert!(terrain.contains(&format!("const GENERATED_LAYERS: u32 = {layers}u;")));
+    // The chunk bounds table is runtime-sized, so its length comes from the
+    // allocated buffer rather than a hardcoded layer count.
+    assert!(terrain.contains("var<storage, read_write> bounds: array<atomic<u32>>;"));
 }
 
 #[test]

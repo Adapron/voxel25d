@@ -24,7 +24,7 @@
 //
 // One hard shadow from the sun direction, no soft shadows and no other lights.
 
-const WORLD_LAYERS: u32 = 120u;
+const WORLD_LAYERS: u32 = 180u;
 const BITS_PER_WORD: u32 = 32u;
 // A ray farther than this many voxels from its origin stops, which also bounds
 // the cost of a sun at the horizon whose rays never leave the stack.

@@ -32,6 +32,18 @@ pub const FP_SCALE: i64 = 1i64 << FP_BITS;
 const GPU_FRAC_BITS: u32 = 32;
 const GPU_FIXED_ONE: f64 = (1u64 << GPU_FRAC_BITS) as f64;
 
+/// `vec4` slots in the per-layer origin table uploaded to the GPU. Each slot
+/// packs two layer origins, so this is half the layer stack (rounded up).
+pub const LAYER_ORIGIN_SLOTS: usize = (WORLD_LAYERS as usize).div_ceil(2);
+
+/// Layer the per-layer view offsets and snapping chain are anchored to.
+///
+/// This is deliberately a fixed constant rather than the top of the stack: the
+/// offsets of every terrain layer must not move when [`WORLD_LAYERS`] grows.
+/// Anchoring at the old top layer (the 120-layer stack's layer 119) keeps the
+/// terrain exactly where it was and lets the extra layers extend upward.
+pub const ORIGIN_REFERENCE_LAYER: u32 = 119;
+
 /// Convert a positive ratio to the project's 16.16 fixed-point representation.
 pub fn fixed_ratio(ratio: f32) -> i32 {
     if !ratio.is_finite() {
@@ -180,53 +192,108 @@ impl Projection {
 ///
 /// This is the sole implementation of the nested 32-bit fixed-point snapping
 /// chain. WGSL receives the resulting origins and performs no snapping math.
+///
+/// The chain is anchored at [`ORIGIN_REFERENCE_LAYER`], not the top of the
+/// stack, so layers below the anchor keep identical offsets no matter how many
+/// layers are added above. Layers above the anchor are walked outward with the
+/// same chain (their ratios exceed one, since they are nearer the camera).
 pub fn gpu_snapped_offsets(
     camera: &Camera,
     projection: &Projection,
     snap: bool,
 ) -> ([i32; WORLD_LAYERS as usize], [i32; WORLD_LAYERS as usize]) {
-    let mut off_x = [0i32; WORLD_LAYERS as usize];
-    let mut off_y = [0i32; WORLD_LAYERS as usize];
+    let (off_x, off_y) = snapped_layer_offsets(
+        camera,
+        projection,
+        snap,
+        WORLD_LAYERS as usize,
+        reference_layer() as usize,
+    );
+    (
+        off_x.try_into().expect("offset count matches the stack"),
+        off_y.try_into().expect("offset count matches the stack"),
+    )
+}
 
-    if !snap {
+/// [`ORIGIN_REFERENCE_LAYER`], clamped to a valid layer of the current stack.
+fn reference_layer() -> u32 {
+    ORIGIN_REFERENCE_LAYER.min(WORLD_LAYERS.saturating_sub(1))
+}
+
+/// Builds the snapped offset tables for an explicit stack height and reference
+/// layer. Taking both as parameters lets the tests prove that the terrain-layer
+/// offsets are independent of the stack height.
+fn snapped_layer_offsets(
+    camera: &Camera,
+    projection: &Projection,
+    snap: bool,
+    layer_count: usize,
+    reference: usize,
+) -> (Vec<i32>, Vec<i32>) {
+    let mut off_x = vec![0i32; layer_count];
+    let mut off_y = vec![0i32; layer_count];
+
+    if !snap || layer_count == 0 || reference >= layer_count {
         return (off_x, off_y);
     }
 
-    let mut layers = (0..WORLD_LAYERS as usize)
-        .rev()
-        .filter_map(|z| projection.depth(z as f32).map(|d| (z, d as f64)));
-
-    let Some((_, top_depth)) = layers.next() else {
+    let Some(reference_depth) = projection.depth(reference as f32) else {
         return (off_x, off_y);
     };
+    let reference_depth = reference_depth as f64;
 
-    let pixels_per_voxel = projection.focal as f64 * camera.zoom() as f64 / top_depth;
+    let pixels_per_voxel = projection.focal as f64 * camera.zoom() as f64 / reference_depth;
     if !pixels_per_voxel.is_finite() {
         return (off_x, off_y);
     }
 
-    let top_x = (camera.position.x as f64 * pixels_per_voxel).floor() as i64;
-    let top_y = (camera.position.y as f64 * pixels_per_voxel).floor() as i64;
-    let (mut prev_depth, mut cur_x, mut cur_y) = (top_depth, top_x, top_y);
+    let root_x = (camera.position.x as f64 * pixels_per_voxel).floor() as i64;
+    let root_y = (camera.position.y as f64 * pixels_per_voxel).floor() as i64;
+    // Vertical offset that "angles" the view: layers below the reference sit
+    // progressively lower on screen, layers above it sit higher.
+    let tilt = |z: usize| -> i64 {
+        ((reference as f64 - z as f64) * projection.layer_height as f64 * 20.0).round() as i64
+    };
 
-    for (z, depth) in layers {
+    // Layers at or below the anchor, farthest first (ratio <= 1).
+    let (mut prev_depth, mut cur_x, mut cur_y) = (reference_depth, root_x, root_y);
+    for z in (0..reference).rev() {
+        let Some(depth) = projection.depth(z as f32) else {
+            break;
+        };
+        let depth = depth as f64;
         let ratio = (prev_depth / depth).clamp(0.0, 1.0);
         let ratio_fx = (ratio * GPU_FIXED_ONE).round() as u64;
         let phase = gpu_layer_phase(z);
         cur_x = gpu_step(cur_x, ratio_fx, phase);
         cur_y = gpu_step(cur_y, ratio_fx, phase);
-        off_x[z] = gpu_to_i32(top_x.saturating_sub(cur_x));
-        off_y[z] = gpu_to_i32(top_y.saturating_sub(cur_y));
-        // add y offset to each layer to move higher layers up on the screen to "angle" the view
+        off_x[z] = gpu_to_i32(root_x.saturating_sub(cur_x));
+        off_y[z] = gpu_to_i32(root_y.saturating_sub(cur_y) + tilt(z));
+        prev_depth = depth;
+    }
 
-        off_y[z] += gpu_to_i32(((depth - top_depth) * 20.0).round() as i64);
+    // Layers above the anchor, nearest last (ratio > 1). Stop at the first
+    // layer that reaches the near plane; anything above it cannot be drawn.
+    let (mut prev_depth, mut cur_x, mut cur_y) = (reference_depth, root_x, root_y);
+    for z in (reference + 1)..layer_count {
+        let Some(depth) = projection.depth(z as f32) else {
+            break;
+        };
+        let depth = depth as f64;
+        let ratio = prev_depth / depth;
+        let ratio_fx = (ratio * GPU_FIXED_ONE).round() as u64;
+        let phase = gpu_layer_phase(z);
+        cur_x = gpu_step(cur_x, ratio_fx, phase);
+        cur_y = gpu_step(cur_y, ratio_fx, phase);
+        off_x[z] = gpu_to_i32(root_x.saturating_sub(cur_x));
+        off_y[z] = gpu_to_i32(root_y.saturating_sub(cur_y) + tilt(z));
         prev_depth = depth;
     }
 
     (off_x, off_y)
 }
 
-/// Exact origin of the topmost snapped layer, before per-layer offsets.
+/// Exact origin of the reference layer, before per-layer offsets.
 pub fn gpu_exact_global_origin(
     camera: &Camera,
     projection: &Projection,
@@ -237,16 +304,13 @@ pub fn gpu_exact_global_origin(
         return [0.0, 0.0];
     }
 
-    let Some(highest) = (0..WORLD_LAYERS)
-        .rev()
-        .find(|&z| projection.depth(z as f32).is_some())
-    else {
+    let reference = reference_layer();
+    let Some(depth) = projection.depth(reference as f32) else {
         return [0.0, 0.0];
     };
 
-    let fastest_depth = projection.depth(highest as f32).unwrap();
-    let fastest_scale = camera.zoom() * projection.focal / fastest_depth;
-    let exact = viewport * 0.5 - camera.position * fastest_scale;
+    let scale = camera.zoom() * projection.focal / depth;
+    let exact = viewport * 0.5 - camera.position * scale;
     [exact.x.round(), exact.y.round()]
 }
 
@@ -492,5 +556,55 @@ mod tests {
                 last = n;
             }
         }
+    }
+
+    #[test]
+    fn default_projection_keeps_every_layer_in_front_of_the_camera() {
+        // The whole renderable stack - including the layers above the terrain
+        // that objects and splines use - must be visible with the default
+        // camera. If this fails, the stack was raised past what the camera can
+        // see; raise `camera_height` (or lower `layer_height`) with it.
+        let p = Projection::default();
+        let mut lowest_scale = f32::INFINITY;
+        for z in 0..WORLD_LAYERS {
+            let scale = p
+                .layer_scale(z as f32, 1.0)
+                .unwrap_or_else(|| panic!("layer {z} of {WORLD_LAYERS} is behind the camera"));
+            assert!(scale.is_finite() && scale > 0.0);
+            lowest_scale = lowest_scale.min(scale);
+        }
+        // Higher layers are closer and therefore magnified, never the reverse.
+        let bottom = p.layer_scale(0.0, 1.0).unwrap();
+        assert!(p.layer_scale((WORLD_LAYERS - 1) as f32, 1.0).unwrap() > bottom);
+        assert!(lowest_scale > 0.0);
+    }
+
+    #[test]
+    fn layer_origin_slots_pack_two_origins_and_match_the_stack() {
+        assert!(LAYER_ORIGIN_SLOTS * 2 >= WORLD_LAYERS as usize);
+        assert!((LAYER_ORIGIN_SLOTS - 1) * 2 < WORLD_LAYERS as usize);
+    }
+
+    #[test]
+    fn terrain_layer_offsets_are_independent_of_the_stack_height() {
+        // The core of "chunks stay as they are": raising the renderable stack
+        // must not move a single terrain layer. Compare the same camera against
+        // the old 120-layer stack and a much taller one.
+        let p = Projection::default();
+        let c = cam(13.0, -7.0, 1.3);
+        let reference = ORIGIN_REFERENCE_LAYER as usize;
+        let (x_short, y_short) = snapped_layer_offsets(&c, &p, true, 120, reference);
+        let (x_tall, y_tall) = snapped_layer_offsets(&c, &p, true, 240, reference);
+        for z in 0..crate::world::TERRAIN_LAYERS as usize {
+            assert_eq!(x_short[z], x_tall[z], "x offset for layer {z} moved");
+            assert_eq!(y_short[z], y_tall[z], "y offset for layer {z} moved");
+        }
+
+        // The exact origin is the reference layer's, never the current top.
+        let global = gpu_exact_global_origin(&c, &p, VIEW, true);
+        let depth = p.depth(reference as f32).unwrap();
+        let scale = c.zoom() * p.focal / depth;
+        let exact = VIEW * 0.5 - c.position * scale;
+        assert_eq!(global, [exact.x.round(), exact.y.round()]);
     }
 }

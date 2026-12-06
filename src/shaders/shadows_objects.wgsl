@@ -6,7 +6,7 @@
 // `dispatch_workgroups(x = ceil(footprint / 64), y = placed instances, 1)` means
 // one workgroup per instance, so no per-type instance count has to be uploaded.
 
-const WORLD_LAYERS: u32 = 120u;
+const WORLD_LAYERS: u32 = 180u;
 const BITS_PER_WORD: u32 = 32u;
 
 // Mirrors `ShadowParams` in src/gpu/types.rs.

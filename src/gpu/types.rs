@@ -322,7 +322,7 @@ pub struct LeafInstanceGpu {
     pub position: [f32; 3],
     /// Colour variation in `[0, 1]`.
     pub color: f32,
-    /// Surface normal (roughly radial from the branch).
+    /// Shading normal; leaf cards currently always store straight up (`+z`).
     pub normal: [f32; 3],
     /// Bit 0 selects a horizontal 5x3 card; bit 1 mirrors it left-to-right.
     pub variant: u32,

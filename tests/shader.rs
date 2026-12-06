@@ -112,7 +112,7 @@ fn leaf_generator_parses_and_validates() {
     );
     assert!(source.contains("record.position = snapped;"));
     assert!(source.contains("record.variant = min(u32(random01(index, 67u, seed) * 4.0), 3u);"));
-    assert!(source.contains("record.normal = select("));
+    assert!(source.contains("record.normal = vec3<f32>(0.0, 0.0, 1.0);"));
 }
 
 #[test]

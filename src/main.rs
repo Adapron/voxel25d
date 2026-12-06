@@ -48,16 +48,23 @@ const DEMO_SPHERE_BASE_LAYER: u32 = 64;
 
 /// Builds the procedural demo oak at the chunk centre and returns the tree plus
 /// the trunk node and control point that `Z`/`X` sway at runtime.
-fn demo_tree(centre: Vec2, scale: f32) -> (CurveTree, CurveNodeId, usize) {
+fn demo_tree(
+    centre: Vec2,
+    scale: f32,
+    leaf_density: Option<f32>,
+) -> (CurveTree, CurveNodeId, usize) {
     let base = Vec3::new(
         centre.x,
         centre.y,
         (world::MAX_TERRAIN_HEIGHT as f32) * 0.25,
     );
-    let config = OakConfig {
+    let mut config = OakConfig {
         scale,
         ..OakConfig::default()
     };
+    if let Some(leaf_density) = leaf_density {
+        config.leaf_density = leaf_density;
+    }
     let tree = trees::oak(base, &config);
     let trunk = *tree.roots().first().expect("the oak always has a trunk");
     let demo_point = tree.curve(trunk).map(|curve| curve.len()).unwrap_or(0) / 2;
@@ -262,6 +269,7 @@ impl App {
         show_graph: bool,
         frame_logger: Option<FrameLogger>,
         tree_scale: f32,
+        leaf_density: Option<f32>,
     ) -> Self {
         // The world is infinite, so start at the centre of chunk (0, 0).
         let centre = Vec2::new(world::CHUNK_SIZE as f32, world::CHUNK_SIZE as f32) * 0.5;
@@ -285,7 +293,7 @@ impl App {
             ObjectType::from_name("cylinder").expect("cylinder must be registered"),
             Vec3::new(20.0, 0.0, 64.0),
         ));
-        let (curves, demo_branch, demo_curve_point) = demo_tree(centre, tree_scale);
+        let (curves, demo_branch, demo_curve_point) = demo_tree(centre, tree_scale, leaf_density);
         Self {
             window: None,
             renderer: None,
@@ -617,6 +625,7 @@ fn main() {
     let mut frame_log: Option<FrameLogTarget> = None;
     let mut frame_top = 5usize;
     let mut tree_scale = 3.0f32;
+    let mut leaf_density: Option<f32> = None;
     let args = std::env::args().skip(1);
     for arg in args {
         if let Some(value) = arg.strip_prefix("--profile=") {
@@ -685,6 +694,14 @@ fn main() {
                     std::process::exit(2);
                 }
             }
+        } else if let Some(value) = arg.strip_prefix("--leaf-density=") {
+            match value.parse::<f32>() {
+                Ok(value) if value.is_finite() && value >= 0.0 => leaf_density = Some(value),
+                _ => {
+                    eprintln!("invalid --leaf-density: {value}");
+                    std::process::exit(2);
+                }
+            }
         } else {
             eprintln!("unknown argument: {arg}");
             std::process::exit(2);
@@ -720,6 +737,7 @@ fn main() {
         show_graph,
         frame_logger,
         tree_scale,
+        leaf_density,
     );
     let run_result = event_loop.run_app(&mut app);
     // Print the frame-log summary on every exit path, including Esc/close.

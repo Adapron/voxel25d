@@ -5,8 +5,8 @@
 // budget slot into one deterministic leaf card: it evaluates the same clamped
 // uniform cubic B-spline the curve rasteriser uses, offsets the sample radially
 // from the branch, snaps its centre to the whole-voxel grid the rest of the
-// scene uses, and records its shading normal and pixel-art variant. The leaf
-// array and the indirect draw arguments never round-trip through the CPU.
+// scene uses, and records an upward shading normal and pixel-art variant. The
+// leaf array and the indirect draw arguments never round-trip through the CPU.
 //
 // One invocation per leaf. The record is a pure function of (seed, node, leaf
 // index), so a moved control point regenerates exactly the same leaf identity
@@ -238,15 +238,12 @@ fn cs_generate_leaves(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Voxel leaves share the scene's grid: snap the scattered sample to the
     // nearest whole world voxel, including its layer.
     let snapped = vec3<f32>(round(centre.x), round(centre.y), round(centre.z));
-    let jx = (random01(index, 37u, seed) - 0.5) * 0.7;
-    let jy = (random01(index, 41u, seed) - 0.5) * 0.7;
-    let jz = (random01(index, 43u, seed) - 0.5) * 0.5;
-    let normal = normalize_or_zero(radial + vec3<f32>(0.0, 0.0, 0.45) + vec3<f32>(jx, jy, jz));
 
     var record: LeafInstance;
     record.position = snapped;
     record.color = random01(index, 61u, seed);
-    record.normal = select(vec3<f32>(0.0, 0.0, 1.0), normal, dot(normal, normal) > 0.5);
+    // Leaf cards are flat foliage; all of them shade as if facing straight up.
+    record.normal = vec3<f32>(0.0, 0.0, 1.0);
     record.variant = min(u32(random01(index, 67u, seed) * 4.0), 3u);
     // A leaf outside the layer stack keeps a negative layer, which the vertex
     // shader culls without needing a separate alive flag.

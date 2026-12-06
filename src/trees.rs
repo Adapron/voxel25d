@@ -9,7 +9,9 @@
 
 use glam::Vec3;
 
-use crate::curves::{Attachment, Curve, CurveFrame, CurveNodeId, CurvePoint, CurveTree};
+use crate::curves::{
+    Attachment, Curve, CurveFrame, CurveNodeId, CurvePoint, CurveTree, sanitise_leaf_density,
+};
 use crate::world::Material;
 
 /// Unscaled trunk length in voxels.
@@ -43,6 +45,9 @@ pub struct OakConfig {
     pub depth: u32,
     /// Number of main limbs grown from the trunk.
     pub limbs: u32,
+    /// Multiplier on the baseline per-node GPU leaf budget. `0` disables
+    /// leaves; values outside `[0, 8]` are clamped.
+    pub leaf_density: f32,
 }
 
 impl Default for OakConfig {
@@ -53,6 +58,7 @@ impl Default for OakConfig {
             material: Material::Dirt,
             depth: 3,
             limbs: 7,
+            leaf_density: 1.5,
         }
     }
 }
@@ -76,6 +82,10 @@ impl OakConfig {
     fn limbs(self) -> u32 {
         self.limbs.clamp(1, 24)
     }
+
+    fn leaf_density(self) -> f32 {
+        sanitise_leaf_density(self.leaf_density)
+    }
 }
 
 /// Grow a procedural oak skeleton with its base at `base` (`base.z` is the
@@ -86,6 +96,7 @@ pub fn oak(base: Vec3, config: &OakConfig) -> CurveTree {
     let max_depth = config.depth();
     let mut rng = Rng::new(config.seed);
     let mut tree = CurveTree::new();
+    tree.set_leaf_density(config.leaf_density());
     if !base.is_finite() {
         return tree;
     }
@@ -385,6 +396,38 @@ mod tests {
         assert!(large_span[0] > small_span[0] * 2);
         assert!(large_span[1] > small_span[1] * 2);
         assert!(large_tree.geometry().voxel_bound > small_tree.geometry().voxel_bound);
+    }
+
+    #[test]
+    fn leaf_density_scales_the_budget_and_can_disable_leaves() {
+        let default = OakConfig::default();
+        assert!(default.leaf_density > 1.0);
+        let mut sparse = oak(
+            base(),
+            &OakConfig {
+                leaf_density: 0.5,
+                ..default
+            },
+        );
+        let mut dense = oak(
+            base(),
+            &OakConfig {
+                leaf_density: 2.0,
+                ..default
+            },
+        );
+        let mut bare = oak(
+            base(),
+            &OakConfig {
+                leaf_density: 0.0,
+                ..default
+            },
+        );
+        let sparse = sparse.geometry().leaves;
+        let dense = dense.geometry().leaves;
+        assert!(sparse > 0);
+        assert!(dense > sparse * 2);
+        assert_eq!(bare.geometry().leaves, 0);
     }
 
     #[test]

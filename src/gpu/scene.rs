@@ -16,7 +16,8 @@ use super::pipelines::{BindLayouts, Pipelines};
 use super::resources;
 use super::types::{
     CurveVoxelGpu, INITIAL_CURVE_VOXEL_CAPACITY, INITIAL_INSTANCE_CAPACITY, ObjectSourceGpu,
-    ObjectVolumeGpu, RotateParams, VolumeGpu, VolumeShared, VoxelInstanceGpu,
+    ObjectVolumeGpu, RotateParams, SHADOW_SOURCE_LOCAL, SHADOW_SOURCE_NONE, VolumeGpu,
+    VolumeShared, VoxelInstanceGpu,
 };
 
 /// Local identity of a curve voxel. The segment span and the control-point
@@ -232,8 +233,15 @@ impl Scene {
             let params = RotateParams::new(object.rotation, source.size, volume.extent());
             queue.write_buffer(&volume.rotate_uniform, 0, bytemuck::bytes_of(&params));
             // The draw pass samples albedo in template space, so it needs the
-            // same inverse rotation the rotate pass just used.
+            // same inverse rotation the rotate pass just used. An object that
+            // does not receive shadows selects the always-lit path instead of
+            // its local shadow volume; it still casts into the world mask.
             volume.draw.info.set_rotation(&params);
+            volume.draw.info.local_shadow = if object.receives_shadows {
+                SHADOW_SOURCE_LOCAL
+            } else {
+                SHADOW_SOURCE_NONE
+            };
             queue.write_buffer(
                 &volume.draw.uniform,
                 0,

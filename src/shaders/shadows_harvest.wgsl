@@ -1,9 +1,13 @@
 // Harvests a finished world-space shadow rebuild into the objects' local shadow
 // volumes and the curves' per-voxel shadow buffer.
 //
-// Objects: each solid template voxel is mapped through the pose the rebuild
-// started from, and the world result bit at that pose is written to the
-// template texel the opaque pass samples.
+// Objects: each solid template voxel is mapped to the destination texel the
+// rotation pass actually sampled it from at the rebuild's pose, and that texel's
+// world result bit is written to the template texel the opaque pass samples.
+// Resolving the destination texel with a round-trip search (not a plain forward
+// round) keeps the harvested bit aligned with the drawn voxel as the object
+// turns. A template voxel the pose culls is written lit, so a rotation can never
+// leave a stale shadow behind.
 // Curves: each rasterised voxel stores its world result bit in a stable local
 // slot, so a moved spline keeps those bits until the next harvest.
 // Sampling the world mask directly at the current position is what made a moved
@@ -96,6 +100,53 @@ fn bit(index: u32) -> u32 {
     return 1u << (index % BITS_PER_WORD);
 }
 
+// Destination texel -> template voxel. This mirrors `cs_rotate` exactly: the
+// rotate pass maps a destination texel centre back through the inverse rotation
+// and takes `floor` of the re-centred template coordinate.
+fn template_cell(rotate: RotateParams, dest: vec3<i32>) -> vec3<i32> {
+    let dest_centre = vec3<f32>(f32(dest.x), f32(dest.y), f32(dest.z)) + vec3<f32>(0.5)
+        - rotate.dest_size.xyz * 0.5;
+    let src_centre = transform(rotate.inverse, dest_centre);
+    return vec3<i32>(floor(src_centre + rotate.source_size.xyz * 0.5));
+}
+
+fn in_dest(rotate: RotateParams, cell: vec3<i32>) -> bool {
+    return cell.x >= 0
+        && cell.y >= 0
+        && cell.z >= 0
+        && f32(cell.x) < rotate.dest_size.x
+        && f32(cell.y) < rotate.dest_size.y
+        && f32(cell.z) < rotate.dest_size.z;
+}
+
+// Template voxel -> a destination texel that the rotate pass sampled it from.
+//
+// Forward-mapping the template centre and rounding is not the inverse of the
+// rotate pass's `floor(inverse(...))`: it can land one cell off, which used to
+// harvest a neighbouring world voxel's shadow (and, when that neighbour had no
+// caster, leave the stale bit in place). Search the 3x3x3 neighbourhood for a
+// destination texel that round-trips to this template voxel, in a fixed order so
+// the choice is deterministic. Returns (-1, -1, -1) when the pose culls this
+// template voxel entirely.
+fn dest_cell(rotate: RotateParams, source: vec3<i32>) -> vec3<i32> {
+    let centre = vec3<f32>(f32(source.x), f32(source.y), f32(source.z)) + vec3<f32>(0.5)
+        - rotate.source_size.xyz * 0.5;
+    let dest_centre = transform(rotate.forward, centre) + rotate.dest_size.xyz * 0.5;
+    let base = vec3<i32>(floor(dest_centre - vec3<f32>(0.5)));
+    for (var dz = -1; dz <= 1; dz = dz + 1) {
+        for (var dy = -1; dy <= 1; dy = dy + 1) {
+            for (var dx = -1; dx <= 1; dx = dx + 1) {
+                let candidate = base + vec3<i32>(dx, dy, dz);
+                if in_dest(rotate, candidate)
+                    && all(template_cell(rotate, candidate) == source) {
+                    return candidate;
+                }
+            }
+        }
+    }
+    return vec3<i32>(-1, -1, -1);
+}
+
 @compute @workgroup_size(64)
 fn cs_harvest_objects(@builtin(global_invocation_id) gid: vec3<u32>) {
     let source = vec3<u32>(harvest.rotate.source_size.xyz);
@@ -112,38 +163,43 @@ fn cs_harvest_objects(@builtin(global_invocation_id) gid: vec3<u32>) {
         return; // Air in the template; the draw never samples it.
     }
 
-    // Template cell -> rotated-cube cell at the pose the mask was built with.
-    let centre = vec3<f32>(f32(sx), f32(sy), f32(sz)) + vec3<f32>(0.5)
-        - harvest.rotate.source_size.xyz * 0.5;
-    let dest_cont = transform(harvest.rotate.forward, centre)
-        + harvest.rotate.dest_size.xyz * 0.5;
-    let dest = vec3<i32>(round(dest_cont));
-    if any(vec3<f32>(dest) < vec3<f32>(0.0))
-        || any(vec3<f32>(dest) >= harvest.rotate.dest_size.xyz) {
+    // The destination texel that sampled this template voxel at the rebuild's
+    // pose, so the world bit written here is the one the draw pass will read.
+    let dest = dest_cell(
+        harvest.rotate,
+        vec3<i32>(i32(sx), i32(sy), i32(sz)),
+    );
+    if !in_dest(harvest.rotate, dest) {
+        // The pose culls this template voxel. Keep it lit rather than leaving a
+        // stale bit from an older pose; the next rebuild will fill it in.
+        textureStore(
+            local_shadow,
+            vec2<i32>(i32(sx), i32(sy)),
+            i32(sz),
+            vec4<u32>(1u),
+        );
         return;
     }
 
     let layer = harvest.base_layer + u32(dest.z);
-    if layer >= WORLD_LAYERS {
-        return;
-    }
-    let wx = i32(round(harvest.origin.x)) + dest.x;
-    let wy = i32(round(harvest.origin.y)) + dest.y;
-    let glx = wx - params.origin.x;
-    let gly = wy - params.origin.y;
-
-    // Outside the bounded grid the mask treats voxels as lit. Inside it, only
-    // harvest where the rebuild placed a caster: an Air fallback bit would
-    // otherwise turn a solid template voxel black.
     var lit = true;
-    if in_grid(glx, gly) {
-        let index = (layer * params.size.y + u32(gly)) * params.size.x + u32(glx);
-        let caster = atomicLoad(&scene[index / BITS_PER_WORD]);
-        if (caster & bit(index)) == 0u {
-            return;
+    if layer < WORLD_LAYERS {
+        let wx = i32(round(harvest.origin.x)) + dest.x;
+        let wy = i32(round(harvest.origin.y)) + dest.y;
+        let glx = wx - params.origin.x;
+        let gly = wy - params.origin.y;
+        // Outside the bounded grid the mask treats voxels as lit. Inside it, use
+        // the result only where the rebuild actually placed a caster: the
+        // template voxel may map to a destination texel that resampling left empty,
+        // and an unset result bit must not turn a drawn voxel black.
+        if in_grid(glx, gly) {
+            let index = (layer * params.size.y + u32(gly)) * params.size.x + u32(glx);
+            let caster = atomicLoad(&scene[index / BITS_PER_WORD]);
+            if (caster & bit(index)) != 0u {
+                let result = atomicLoad(&scene[words_per_section() + index / BITS_PER_WORD]);
+                lit = (result & bit(index)) != 0u;
+            }
         }
-        let result = atomicLoad(&scene[words_per_section() + index / BITS_PER_WORD]);
-        lit = (result & bit(index)) != 0u;
     }
 
     textureStore(

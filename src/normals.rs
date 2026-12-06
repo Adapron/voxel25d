@@ -12,6 +12,11 @@
 //! yet it must contribute to the surface orientation. A voxel surrounded by
 //! open space, or one that is fully enclosed, has no preferred direction and
 //! falls back to [`UP`].
+//!
+//! Object templates do not leave enclosed voxels at [`UP`]: `ObjectTemplate::new`
+//! floods the nearest exposed voxel's normal inward so subsurface voxels shade
+//! consistently with the surface above them. The helper here stays the pure
+//! per-voxel estimate used by curves and as that seed.
 
 use glam::{IVec3, Vec3};
 

@@ -257,13 +257,22 @@ fn objects_store_shadows_in_local_space() {
     assert!(opaque.contains("fn local_shadowed("));
     assert!(opaque.contains("volume.local_shadow"));
     assert!(opaque.contains("shade_lit(normal, albedo, !local_shadowed(local, in.local_layer))"));
+    // A per-object flag can disable shadow reception: the tri-state selector
+    // falls back to fully lit shading while keeping the normal-based sun term.
+    assert!(opaque.contains("const SHADOW_SOURCE_NONE: u32 = 2u;"));
+    assert!(opaque.contains("volume.local_shadow == SHADOW_SOURCE_NONE"));
+    assert!(opaque.contains("shade_lit(normal, albedo, true)"));
 
-    // The harvest maps each solid template voxel through the captured rebuild
-    // pose, then copies the world result bit into that template voxel.
+    // The harvest resolves the exact destination texel the rotate pass sampled
+    // each solid template voxel from, then copies the world result bit into that
+    // template voxel.
     let entry_points = validate(include_str!("../src/shaders/shadows_harvest.wgsl"));
     assert!(entry_points.contains(&"cs_harvest_objects".to_string()));
     let harvest = include_str!("../src/shaders/shadows_harvest.wgsl");
-    assert!(harvest.contains("harvest.rotate.forward"));
+    assert!(harvest.contains("fn dest_cell("));
+    assert!(harvest.contains("fn template_cell("));
+    assert!(harvest.contains("rotate.forward"));
+    assert!(harvest.contains("rotate.inverse"));
     assert!(harvest.contains("var local_shadow: texture_storage_2d_array<r32uint, write>;"));
     assert!(harvest.contains("words_per_section()"));
     assert!(harvest.contains("let caster = atomicLoad"));

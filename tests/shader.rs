@@ -36,6 +36,37 @@ fn curve_pass_parses_and_validates() {
 }
 
 #[test]
+fn curve_raster_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/curves_raster.wgsl"));
+    for entry in [
+        "cs_clear_curve_keys",
+        "cs_rasterize_curves",
+        "cs_curve_indirect",
+    ] {
+        assert!(entry_points.contains(&entry.to_string()), "missing {entry}");
+    }
+    let source = include_str!("../src/shaders/curves_raster.wgsl");
+    // The CPU only supplies control points; the spline, disc stamping and
+    // dedup all live in the shader.
+    assert!(source.contains("fn bspline_point("));
+    assert!(source.contains("fn sample_at("));
+    assert!(source.contains("fn emit_disc("));
+    assert!(source.contains("var<storage, read_write> keys: array<atomic<u32>>;"));
+    assert!(source.contains("let previous = atomicCompareExchangeWeak("));
+    assert!(source.contains("var<storage, read_write> voxels: array<CurveVoxel>;"));
+    assert!(source.contains(&format!(
+        "const SAMPLES_PER_SEGMENT: u32 = {}u;",
+        voxel25d::curves::SAMPLES_PER_SEGMENT
+    )));
+    assert!(source.contains("shadow_lit("));
+    assert!(source.contains("record.lit = shadow_lit("));
+    // The live voxel count never reaches the CPU: it is published as indirect
+    // draw and dispatch arguments.
+    assert!(source.contains("indirect[1] = count;"));
+    assert!(source.contains("indirect[4] = (count + 63u) / 64u;"));
+}
+
+#[test]
 fn text_pass_parses_and_validates() {
     let entry_points = validate(include_str!("../src/shaders/text.wgsl"));
     for entry in ["vs_text", "fs_text", "vs_panel", "fs_panel"] {
@@ -154,6 +185,10 @@ fn every_layer_shader_agrees_on_the_stack_height() {
             include_str!("../src/shaders/transparent.wgsl"),
         ),
         ("curves", include_str!("../src/shaders/curves.wgsl")),
+        (
+            "curves_raster",
+            include_str!("../src/shaders/curves_raster.wgsl"),
+        ),
         ("shadows", include_str!("../src/shaders/shadows.wgsl")),
         (
             "shadows_harvest",
@@ -382,22 +417,32 @@ fn render_passes_sample_the_per_voxel_shadow_mask() {
 }
 
 #[test]
-fn curves_store_shadows_in_local_voxel_slots() {
-    // Curve shadows live in one slot per rasterised voxel, not in world space,
-    // so a moved spline keeps its shadow pattern until the next harvest.
+fn curves_carry_a_gpu_computed_shadow_bit() {
+    // Voxels are generated and shaded on the GPU: the draw pass reads the
+    // rasteriser's per-voxel bit and never indexes a CPU-managed slot buffer.
     let curves = include_str!("../src/shaders/curves.wgsl");
-    assert!(curves.contains("var<storage, read> curve_shadows: array<u32>;"));
-    assert!(curves.contains("let lit = curve_shadows[in.shadow_slot] != 0u;"));
+    assert!(curves.contains("lit: u32"));
+    assert!(curves.contains("out.lit = voxel.lit;"));
+    assert!(curves.contains("let lit = in.lit != 0u;"));
+    assert!(!curves.contains("curve_shadows"));
+    assert!(!curves.contains("shadow_slot"));
     assert!(!curves.contains("shadow_scene"));
-    assert!(!curves.contains("shadow_params"));
 
-    let entry_points = validate(include_str!("../src/shaders/shadows_harvest.wgsl"));
-    assert!(entry_points.contains(&"cs_harvest_curves".to_string()));
+    let raster = include_str!("../src/shaders/curves_raster.wgsl");
+    assert!(raster.contains("fn shadow_lit("));
+    assert!(raster.contains("shadow_scene[words_per_section()"));
+
+    // The shadow caster scatter reads the same GPU voxel buffer and stops at the
+    // published live count.
+    let shadows = include_str!("../src/shaders/shadows.wgsl");
+    assert!(shadows.contains("var<storage, read> curve_count: array<u32>;"));
+    assert!(shadows.contains("gid.x >= curve_count[0]"));
+    assert!(!shadows.contains("shadow_slot"));
+
+    // Curves are no longer harvested through a per-voxel CPU slot map.
     let harvest = include_str!("../src/shaders/shadows_harvest.wgsl");
-    assert!(harvest.contains("var<storage, read_write> curve_shadows: array<u32>;"));
-    assert!(harvest.contains("if gid.x >= curve_harvest.count {"));
-    assert!(harvest.contains("let slot = voxel.shadow_slot;"));
-    assert!(harvest.contains("curve_shadows[slot] = select(0u, 1u,"));
+    assert!(!harvest.contains("cs_harvest_curves"));
+    assert!(!harvest.contains("curve_shadows"));
 }
 
 #[test]

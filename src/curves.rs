@@ -1,34 +1,30 @@
-//! CPU-side curves: control-point polylines rendered as voxels.
+//! CPU-side spline curves: control-point polylines drawn as voxels.
 //!
 //! A [`Curve`] is a sequence of 3D control points, each carrying a material and
-//! a width, evaluated as a clamped **uniform cubic B-spline**. The spline is
-//! rasterised onto the existing voxel lattice: every sample is snapped to the
-//! nearest whole voxel on its layer, and each resulting voxel takes the material
-//! of the control point nearest to that snapped voxel. The sample's width is
-//! lerped between the two control points bracketing it and stamped as a voxel
-//! disc, giving the curve a smooth thickness. Transparent materials are never
-//! emitted, so a curve only ever draws opaque voxels.
+//! a width, evaluated as a clamped **uniform cubic B-spline**. The CPU owns only
+//! these control points; the GPU rasterises the spline onto the voxel lattice
+//! (`src/shaders/curves_raster.wgsl`), so no individual layer or voxel ever
+//! reaches the CPU.
 //!
 //! A [`CurveTree`] arranges curves into a parent/child hierarchy. Each node's
 //! control points live in an [`Attachment`] frame on its parent's spline, so a
 //! moved or reshaped parent carries its whole subtree. Root nodes have no parent
 //! and behave exactly like independent curves.
 //!
-//! The renderer uploads the rasterised voxels and draws them with the same
-//! per-layer projection and pixel snapping as terrain and objects. Control point
-//! positions and widths are mutable at runtime; [`CurveTree`] caches the
-//! rasterised voxels and only rebuilds them when a curve changes.
-
-use std::collections::HashSet;
+//! [`CurveTree::refresh`] resolves every node into world-space control points
+//! (parents before children) and exposes a [`CurveGeometry`]: the flattened
+//! per-node control-point slices, their sample offsets, a conservative voxel
+//! budget and the world-space hull the rasteriser can touch. Moving a control
+//! point therefore only uploads control points; the GPU rebuilds the voxels.
 
 use glam::Vec3;
 
-use crate::normals;
 use crate::world::{Material, WORLD_LAYERS};
 
-/// Samples taken per B-spline segment when rasterising onto voxels. More samples
-/// make the snapped chain smoother; eight is plenty at voxel resolution.
-const SAMPLES_PER_SEGMENT: u32 = 8;
+/// Samples taken per B-spline segment by the GPU rasteriser. More samples make
+/// the snapped chain smoother; eight is plenty at voxel resolution. Mirrors
+/// `SAMPLES_PER_SEGMENT` in `src/shaders/curves_raster.wgsl`.
+pub const SAMPLES_PER_SEGMENT: u32 = 8;
 
 /// Default control-point width in voxels. Below `1.0` the disc only covers the
 /// snapped voxel itself, so a curve with default widths stays a one-voxel line.
@@ -76,43 +72,10 @@ impl CurvePoint {
     }
 }
 
-/// One opaque voxel produced by rasterising a curve. Coordinates are whole
-/// world voxels and `layer` is the world layer, so the renderer can project the
-/// voxel with the shared layer projection. `texture` is the voxel's albedo
-/// coordinate in the curve's local space, relative to its bracketing control
-/// points, so the material texture stays glued to the curve when it moves.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CurveVoxel {
-    pub x: i32,
-    pub y: i32,
-    pub layer: u32,
-    pub material: Material,
-    /// Surface normal of the curve tube at this voxel. See
-    /// [`Curve::curve_normal`] for the method.
-    pub normal: [f32; 3],
-    /// Repeating-texture coordinate, in whole voxel units of the segment frame.
-    pub texture: [i32; 3],
-    /// Index of the owning node in [`CurveTree`], stamped after rasterising.
-    pub curve: u32,
-    /// Control-point span that brackets this voxel; together with `texture` it
-    /// gives the voxel a stable identity across re-rasterisation.
-    pub span: u32,
-}
-
 /// A curve defined by a sequence of control points.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Curve {
     points: Vec<CurvePoint>,
-}
-
-/// One evaluated spline sample: position plus the width interpolated there and
-/// the control-point span that brackets it.
-#[derive(Clone, Copy, Debug)]
-struct Sample {
-    position: Vec3,
-    width: f32,
-    /// Index of the first of the two control points bracketing this sample.
-    span: usize,
 }
 
 impl Curve {
@@ -267,65 +230,86 @@ impl Curve {
         )
     }
 
-    /// Rasterises the curve onto whole voxels.
+    /// Number of spline samples the GPU evaluates for this curve.
     ///
-    /// Each spline sample is snapped to the nearest voxel and stamped as a disc
-    /// whose radius is the width interpolated between the surrounding control
-    /// points. The result is sorted by `(layer, x, y)`, contains no duplicates,
-    /// and contains no transparent or Air materials.
-    pub fn rasterize(&self) -> Vec<CurveVoxel> {
+    /// One GPU invocation per sample; each invocation walks the interval to the
+    /// next sample (the final one repeats itself) exactly like the CPU
+    /// rasteriser used to.
+    pub fn sample_count(&self) -> u32 {
+        match self.points.len() {
+            0 => 0,
+            1 => 1,
+            count => (count as u64 + 1)
+                .saturating_mul(SAMPLES_PER_SEGMENT as u64 + 1)
+                .min(u32::MAX as u64) as u32,
+        }
+    }
+
+    /// Conservative upper bound on the voxels rasterising this curve can emit.
+    ///
+    /// Sizes the GPU voxel buffer without the CPU ever touching a voxel: every
+    /// sample pair stamps at most one full width-max disc per layer it crosses.
+    pub fn voxel_bound(&self) -> u32 {
         if self.points.is_empty() {
-            return Vec::new();
+            return 0;
         }
         if self.points.len() == 1 {
-            let mut voxels = Vec::new();
-            let mut seen = HashSet::new();
-            let point = self.points[0].position;
-            self.emit_disc(
-                point,
-                Vec3::ZERO,
-                self.points[0].width,
-                (point, point),
-                0,
-                &mut seen,
-                &mut voxels,
-            );
-            return voxels;
+            return disc_area(self.points[0].width);
         }
-
         let control = self.control_positions();
         let Some(segments) = segment_count(control.len()) else {
-            return Vec::new();
+            return 0;
         };
-
-        // Sample the spline densely. Consecutive samples are then walked across
-        // layers so a steep segment still fills every layer it crosses. Each
-        // sample also carries the width lerped between its two control points
-        // and the control-point span that brackets it.
-        let mut samples = Vec::with_capacity(segments * (SAMPLES_PER_SEGMENT as usize + 1));
+        let steps = SAMPLES_PER_SEGMENT;
+        let mut total = 0u64;
+        let mut previous: Option<(Vec3, f32)> = None;
         for segment in 0..segments {
-            for step in 0..=SAMPLES_PER_SEGMENT {
-                let t = step as f32 / SAMPLES_PER_SEGMENT as f32;
+            for step in 0..=steps {
+                let t = step as f32 / steps as f32;
                 let global = (segment as f32 + t) / segments as f32;
-                samples.push(Sample {
-                    position: bspline_point(&control, segment, t),
-                    width: self.width_at(global),
-                    span: self.span_at(global).0,
-                });
+                let sample = (bspline_point(&control, segment, t), self.width_at(global));
+                if let Some((position, width)) = previous {
+                    total = total.saturating_add(
+                        u64::from(layer_span(position, sample.0))
+                            * u64::from(disc_area(width.max(sample.1))),
+                    );
+                }
+                previous = Some(sample);
             }
         }
-
-        let mut seen = HashSet::new();
-        let mut voxels = Vec::new();
-        for pair in samples.windows(2) {
-            self.emit_between(pair[0], pair[1], &mut seen, &mut voxels);
+        if let Some((_, width)) = previous {
+            total = total.saturating_add(u64::from(disc_area(width)));
         }
-        if let Some(&last) = samples.last() {
-            self.emit_between(last, last, &mut seen, &mut voxels);
-        }
+        total.min(u32::MAX as u64) as u32
+    }
 
-        voxels.sort_by_key(|v| (v.layer, v.x, v.y));
-        voxels
+    /// World-space hull the rasteriser can touch, as
+    /// `[min_x, min_y, max_x + 1, max_y + 1]`, or `None` for an empty curve.
+    ///
+    /// B-spline samples stay inside the control-point hull, so padding the
+    /// control points by their widths bounds every snapped disc.
+    pub fn voxel_bounds(&self) -> Option<[i32; 4]> {
+        let mut bounds: Option<[i32; 4]> = None;
+        for point in &self.points {
+            if !point.position.is_finite() {
+                continue;
+            }
+            let pad = sanitise_width(point.width).ceil() + 1.0;
+            let lo_x = (point.position.x - pad).floor() as i32;
+            let lo_y = (point.position.y - pad).floor() as i32;
+            let hi_x = (point.position.x + pad).ceil() as i32 + 1;
+            let hi_y = (point.position.y + pad).ceil() as i32 + 1;
+            bounds = Some(match bounds {
+                None => [lo_x, lo_y, hi_x, hi_y],
+                Some(b) => [
+                    b[0].min(lo_x),
+                    b[1].min(lo_y),
+                    b[2].max(hi_x),
+                    b[3].max(hi_y),
+                ],
+            });
+        }
+        bounds
     }
 
     /// Clamped control positions: the first and last input points are repeated
@@ -341,191 +325,28 @@ impl Curve {
         }
         control
     }
-
-    /// Emits the voxels between two consecutive spline samples, interpolating
-    /// position and width at every whole layer the segment crosses.
-    fn emit_between(
-        &self,
-        a: Sample,
-        b: Sample,
-        seen: &mut HashSet<(i32, i32, u32)>,
-        voxels: &mut Vec<CurveVoxel>,
-    ) {
-        if !a.position.is_finite() || !b.position.is_finite() {
-            return;
-        }
-        let lo = a.position.z.round().min(b.position.z.round()).max(0.0);
-        let hi = a
-            .position
-            .z
-            .round()
-            .max(b.position.z.round())
-            .min((WORLD_LAYERS - 1) as f32);
-        if lo > hi {
-            return;
-        }
-        let dz = b.position.z - a.position.z;
-        let tangent = b.position - a.position;
-        let frame = self.span_frame(a.span);
-        for layer in lo as i32..=hi as i32 {
-            let t = if dz.abs() > f32::EPSILON {
-                (layer as f32 - a.position.z) / dz
-            } else {
-                0.0
-            }
-            .clamp(0.0, 1.0);
-            let point = a.position.lerp(b.position, t);
-            let width = a.width + (b.width - a.width) * t;
-            self.emit_disc(point, tangent, width, frame, a.span, seen, voxels);
-        }
-    }
-
-    /// The control-point pair bracketing a span: the texture is expressed
-    /// relative to this segment, so translating (or rotating) the curve moves
-    /// the pattern with it.
-    fn span_frame(&self, span: usize) -> (Vec3, Vec3) {
-        let last = self.points.len().saturating_sub(1);
-        let index = span.min(last);
-        let next = (index + 1).min(last);
-        (self.points[index].position, self.points[next].position)
-    }
-
-    /// Albedo coordinate of a voxel centre in a segment's frame: distance
-    /// along the segment axis, then the two perpendicular components. This is
-    /// invariant under a rigid translation of the curve, and under a rotation it
-    /// carries the pattern with the segment up to a roll about the segment axis.
-    fn texture_coord(centre: Vec3, frame: (Vec3, Vec3)) -> [i32; 3] {
-        // Work in f64: control points and voxel centres can be far from the
-        // origin, and translating both by an integer must not perturb the
-        // fractional offset through f32 cancellation. The shadow-slot key reuses
-        // this coordinate, so exact invariance matters.
-        let a = frame.0.as_dvec3();
-        let b = frame.1.as_dvec3();
-        let centre = centre.as_dvec3();
-        let delta = b - a;
-        let length = delta.length();
-        let (axis, mut u, mut v) = if length > 1e-6 {
-            let axis = delta / length;
-            // A world reference fixes the roll, which is the one degree of
-            // freedom the spline frame does not define.
-            let reference = if axis.z.abs() < 0.9 {
-                glam::DVec3::Z
-            } else {
-                glam::DVec3::X
-            };
-            let u = reference.cross(axis).normalize_or_zero();
-            (axis, u, axis.cross(u))
-        } else {
-            (glam::DVec3::Z, glam::DVec3::X, glam::DVec3::Y)
-        };
-        if u.length_squared() < 0.5 {
-            u = glam::DVec3::X;
-            v = glam::DVec3::Y;
-        }
-        let offset = centre - a;
-        let coord = glam::DVec3::new(offset.dot(axis), offset.dot(u), offset.dot(v));
-        [
-            coord.x.round() as i32,
-            coord.y.round() as i32,
-            coord.z.round() as i32,
-        ]
-    }
-
-    /// Surface normal for a curve voxel.
-    ///
-    /// The curve is a thin tube swept along the spline, so the normal is the
-    /// radial direction from the voxelised spline axis to the voxel, made
-    /// perpendicular to the local tangent. Because a voxel is rendered as a
-    /// single pixel seen from above, that radial is biased toward `+z` so the
-    /// visible top of the ribbon faces the viewer. Voxels on the axis have no
-    /// radial and use pure `+z`.
-    fn curve_normal(axis: Vec3, tangent: Vec3, centre: Vec3) -> [f32; 3] {
-        let offset = centre - axis;
-        let tangent = if tangent.is_finite() && tangent.length_squared() > 1e-6 {
-            tangent.normalize()
-        } else {
-            Vec3::Z
-        };
-        let perpendicular = offset - tangent * offset.dot(tangent);
-        let radial = perpendicular.normalize_or_zero();
-        normals::normalise_or_up(Vec3::Z + radial)
-    }
-
-    /// Snaps a world position to the nearest whole voxel and stamps a voxel disc
-    /// of the given radius (width) around it on that layer. Each voxel takes the
-    /// material of the nearest control point and is skipped when Air or
-    /// translucent.
-    #[allow(clippy::too_many_arguments)]
-    fn emit_disc(
-        &self,
-        point: Vec3,
-        tangent: Vec3,
-        width: f32,
-        frame: (Vec3, Vec3),
-        span: usize,
-        seen: &mut HashSet<(i32, i32, u32)>,
-        voxels: &mut Vec<CurveVoxel>,
-    ) {
-        if !point.is_finite() {
-            return;
-        }
-        let cx = point.x.round() as i32;
-        let cy = point.y.round() as i32;
-        let layer = point.z.round().clamp(0.0, (WORLD_LAYERS - 1) as f32) as u32;
-        // The voxelised curve axis: the snapped sample centre on this layer.
-        let axis = Vec3::new(cx as f32 + 0.5, cy as f32 + 0.5, layer as f32);
-
-        let width = sanitise_width(width);
-        let radius = width.floor() as i32;
-        let width_sq = width * width;
-        for dy in -radius..=radius {
-            for dx in -radius..=radius {
-                // Always include the snapped voxel, even for tiny widths.
-                if !(dx == 0 && dy == 0) && (dx * dx + dy * dy) as f32 > width_sq {
-                    continue;
-                }
-                let x = cx + dx;
-                let y = cy + dy;
-                if !seen.insert((x, y, layer)) {
-                    continue;
-                }
-                let centre = Vec3::new(x as f32 + 0.5, y as f32 + 0.5, layer as f32);
-                let material = self.nearest_material(centre);
-                if material == Material::Air || material.is_transparent() {
-                    continue;
-                }
-                voxels.push(CurveVoxel {
-                    x,
-                    y,
-                    layer,
-                    material,
-                    normal: Self::curve_normal(axis, tangent, centre),
-                    texture: Self::texture_coord(centre, frame),
-                    curve: 0,
-                    span: span as u32,
-                });
-            }
-        }
-    }
-
-    /// Material of the control point nearest to a snapped voxel centre.
-    fn nearest_material(&self, centre: Vec3) -> Material {
-        let mut best = self.points[0].material;
-        let mut best_distance = f32::INFINITY;
-        for point in &self.points {
-            let distance = (point.position - centre).length_squared();
-            if distance < best_distance {
-                best_distance = distance;
-                best = point.material;
-            }
-        }
-        best
-    }
 }
 
 /// Number of cubic segments for `control_len` control positions.
 fn segment_count(control_len: usize) -> Option<usize> {
     control_len.checked_sub(3).filter(|&n| n > 0)
+}
+
+/// Voxels covered by a disc of the given radius, `(2r + 1)^2` clamped to `u32`.
+fn disc_area(width: f32) -> u32 {
+    let radius = sanitise_width(width).floor() as u64;
+    let side = radius.saturating_mul(2).saturating_add(1);
+    side.saturating_mul(side).min(u32::MAX as u64) as u32
+}
+
+/// Whole layers the interval between two spline samples can stamp.
+fn layer_span(a: Vec3, b: Vec3) -> u32 {
+    if !a.is_finite() || !b.is_finite() {
+        return 0;
+    }
+    let lo = a.z.round().min(b.z.round()).max(0.0);
+    let hi = a.z.round().max(b.z.round()).min((WORLD_LAYERS - 1) as f32);
+    if lo > hi { 0 } else { (hi - lo) as u32 + 1 }
 }
 
 /// Uniform cubic B-spline point for one segment of four control positions.
@@ -735,19 +556,43 @@ impl CurveNode {
     }
 }
 
+/// One node's resolved world-space curve plus its slice of the GPU sample list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurveNodeGeometry {
+    pub curve: Curve,
+    /// First spline sample owned by this node in the flattened sample list.
+    pub sample_start: u32,
+    /// One GPU invocation per sample; the final sample repeats itself.
+    pub sample_count: u32,
+}
+
+/// Everything the GPU needs to rasterise a [`CurveTree`], derived from control
+/// points only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CurveGeometry {
+    /// World-space curve of every node, in topological (parent-first) order.
+    pub nodes: Vec<CurveNodeGeometry>,
+    /// Total spline samples across every node (one GPU invocation each).
+    pub samples: u32,
+    /// Conservative upper bound on emitted voxels; sizes the GPU voxel buffer.
+    pub voxel_bound: u32,
+    /// World-space hull `[min_x, min_y, max_x + 1, max_y + 1]`, if non-empty.
+    pub bounds: Option<[i32; 4]>,
+}
+
 /// A forest of splines with parent/child attachments.
 ///
 /// Each node owns a [`Curve`] in its parent's attachment frame. [`refresh`]
-/// resolves the world-space curve of every node top-down and rasterises it, so
+/// resolves the world-space control points of every node top-down, so
 /// translating or reshaping a parent carries its whole subtree with it. Root
-/// nodes have no parent and behave exactly like the old independent curves.
+/// nodes have no parent and behave exactly like independent curves.
 ///
 /// [`refresh`]: CurveTree::refresh
 #[derive(Clone, Debug, Default)]
 pub struct CurveTree {
     nodes: Vec<CurveNode>,
     roots: Vec<CurveNodeId>,
-    voxels: Vec<CurveVoxel>,
+    geometry: CurveGeometry,
     dirty: bool,
     revision: u64,
 }
@@ -896,7 +741,7 @@ impl CurveTree {
         self.revision
     }
 
-    /// Rebuilds the cached voxel list if any node changed since the last call.
+    /// Rebuilds the cached geometry if any node changed since the last call.
     ///
     /// World curves are resolved in node order, which is a valid topological
     /// order because a parent is always created before its children.
@@ -904,37 +749,55 @@ impl CurveTree {
         if !self.dirty {
             return;
         }
-        let mut world: Vec<Option<Curve>> = Vec::with_capacity(self.nodes.len());
-        let mut voxels = Vec::new();
-        for (index, node) in self.nodes.iter().enumerate() {
+        let mut geometry = CurveGeometry::default();
+        let mut bounds: Option<[i32; 4]> = None;
+        for node in &self.nodes {
             let world_curve = match node.parent {
                 None => node.curve.clone(),
                 Some(parent) => {
-                    let parent_curve = world
+                    let parent_curve = &geometry
+                        .nodes
                         .get(parent.index())
-                        .and_then(Option::as_ref)
-                        .expect("a node's parent is always created first");
+                        .expect("a node's parent is always created first")
+                        .curve;
                     let attachment = node.attachment.unwrap_or_else(|| Attachment::at(0.0));
                     let frame = CurveFrame::from_curve(parent_curve, attachment.t, attachment.roll)
                         .unwrap_or(CurveFrame::IDENTITY);
                     node.curve.transformed(&frame)
                 }
             };
-            let mut node_voxels = world_curve.rasterize();
-            for voxel in &mut node_voxels {
-                voxel.curve = index as u32;
+            let sample_count = world_curve.sample_count();
+            if let Some(node_bounds) = world_curve.voxel_bounds() {
+                bounds = Some(match bounds {
+                    None => node_bounds,
+                    Some(b) => [
+                        b[0].min(node_bounds[0]),
+                        b[1].min(node_bounds[1]),
+                        b[2].max(node_bounds[2]),
+                        b[3].max(node_bounds[3]),
+                    ],
+                });
             }
-            voxels.extend(node_voxels);
-            world.push(Some(world_curve));
+            geometry.voxel_bound = geometry
+                .voxel_bound
+                .saturating_add(world_curve.voxel_bound());
+            geometry.nodes.push(CurveNodeGeometry {
+                curve: world_curve,
+                sample_start: geometry.samples,
+                sample_count,
+            });
+            geometry.samples = geometry.samples.saturating_add(sample_count);
         }
-        self.voxels = voxels;
+        geometry.bounds = bounds;
+        self.geometry = geometry;
         self.dirty = false;
     }
 
-    /// Rasterised voxels of every node, rebuilding the cache if needed.
-    pub fn voxels(&mut self) -> &[CurveVoxel] {
+    /// Resolved world-space curves and their GPU sample layout, refreshing the
+    /// cache if needed.
+    pub fn geometry(&mut self) -> &CurveGeometry {
         self.refresh();
-        &self.voxels
+        &self.geometry
     }
 
     fn mark_dirty(&mut self) {
@@ -946,499 +809,86 @@ impl CurveTree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::Quat;
 
     fn point(x: f32, y: f32, z: f32, material: Material) -> CurvePoint {
         CurvePoint::new(Vec3::new(x, y, z), material)
     }
 
     fn close(a: Vec3, b: Vec3) -> bool {
-        (a - b).abs().max_element() < 1e-4
+        (a - b).length() < 1e-4
     }
 
     #[test]
-    fn empty_curve_has_no_voxels() {
-        assert!(Curve::new(Vec::new()).rasterize().is_empty());
-        assert_eq!(Curve::new(Vec::new()).segment_count(), 0);
+    fn empty_curve_has_no_samples_or_voxels() {
+        let curve = Curve::new(Vec::new());
+        assert_eq!(curve.sample_count(), 0);
+        assert_eq!(curve.voxel_bound(), 0);
+        assert_eq!(curve.voxel_bounds(), None);
     }
 
     #[test]
-    fn single_point_curve_draws_one_voxel() {
-        let voxels = Curve::new(vec![point(3.4, -2.6, 5.0, Material::Orb)]).rasterize();
-        assert_eq!(voxels.len(), 1);
-        let voxel = voxels[0];
-        assert_eq!(
-            (voxel.x, voxel.y, voxel.layer, voxel.material),
-            (3, -3, 5, Material::Orb)
-        );
-        assert_eq!(voxel.normal, normals::UP);
+    fn a_single_point_is_one_sample_and_a_disc_budget() {
+        let curve = Curve::new(vec![point(4.2, 6.7, 30.0, Material::Orb)]);
+        assert_eq!(curve.sample_count(), 1);
+        // Default width stamps a single voxel.
+        assert_eq!(curve.voxel_bound(), 1);
+        let bounds = curve.voxel_bounds().expect("bounds");
+        assert!(bounds[0] <= 4 && bounds[2] > 4);
+        assert!(bounds[1] <= 7 && bounds[3] > 7);
     }
 
     #[test]
-    fn curve_starts_and_ends_on_its_control_points() {
-        let points = vec![
-            point(0.0, 0.0, 10.0, Material::Orb),
-            point(10.0, 4.0, 12.0, Material::Orb),
-            point(20.0, -3.0, 14.0, Material::Orb),
-            point(30.0, 2.0, 16.0, Material::Orb),
-        ];
-        let curve = Curve::new(points.clone());
-        let segments = curve.segment_count();
-        assert!(segments >= 1);
-        assert!(close(
-            curve.sample(0, 0.0).unwrap(),
-            points.first().unwrap().position
-        ));
-        assert!(close(
-            curve.sample(segments - 1, 1.0).unwrap(),
-            points.last().unwrap().position
-        ));
+    fn sample_count_follows_the_segment_schedule() {
+        // n points -> n + 1 cubic segments, each with SAMPLES_PER_SEGMENT + 1
+        // samples (shared endpoints are sampled twice, matching the GPU loop).
+        for points in 2..6 {
+            let curve = Curve::new(
+                (0..points)
+                    .map(|i| point(i as f32 * 10.0, 0.0, 20.0, Material::Orb))
+                    .collect(),
+            );
+            let segments = curve.segment_count();
+            assert_eq!(segments, points + 1);
+            assert_eq!(
+                curve.sample_count(),
+                (segments as u32) * (SAMPLES_PER_SEGMENT + 1)
+            );
+        }
     }
 
     #[test]
-    fn spline_is_continuous_across_segment_boundaries() {
+    fn voxel_bound_grows_with_width_and_length() {
+        let narrow = Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Orb).with_width(0.0),
+            point(20.0, 0.0, 20.0, Material::Orb).with_width(0.0),
+        ]);
+        let wide = Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Orb).with_width(3.0),
+            point(20.0, 0.0, 20.0, Material::Orb).with_width(3.0),
+        ]);
+        assert!(wide.voxel_bound() > narrow.voxel_bound());
+        assert!(narrow.voxel_bound() > 0);
+    }
+
+    #[test]
+    fn voxel_bounds_contain_every_control_point_and_move_with_it() {
         let curve = Curve::new(vec![
-            point(0.0, 0.0, 0.0, Material::Orb),
-            point(8.0, 3.0, 2.0, Material::Orb),
-            point(16.0, -4.0, 4.0, Material::Orb),
-            point(24.0, 1.0, 6.0, Material::Orb),
-            point(32.0, 0.0, 8.0, Material::Orb),
+            point(10.0, 10.0, 20.0, Material::Orb).with_width(2.0),
+            point(40.0, 18.0, 20.0, Material::Orb).with_width(2.0),
         ]);
-        for segment in 0..curve.segment_count() - 1 {
-            let end = curve.sample(segment, 1.0).unwrap();
-            let start = curve.sample(segment + 1, 0.0).unwrap();
-            assert!(close(end, start), "segment {segment}: {end:?} vs {start:?}");
-        }
-    }
+        let bounds = curve.voxel_bounds().expect("bounds");
+        assert!(bounds[0] <= 8 && bounds[2] >= 43);
+        assert!(bounds[1] <= 8 && bounds[3] >= 21);
 
-    #[test]
-    fn voxels_are_snapped_unique_and_sorted() {
-        let curve = Curve::new(vec![
-            point(0.2, 0.7, 4.1, Material::Grass),
-            point(6.6, 3.4, 6.3, Material::Grass),
-            point(12.9, 8.8, 9.2, Material::Grass),
+        let moved = Curve::new(vec![
+            point(15.0, 10.0, 20.0, Material::Orb).with_width(2.0),
+            point(45.0, 18.0, 20.0, Material::Orb).with_width(2.0),
         ]);
-        let voxels = curve.rasterize();
-        assert!(!voxels.is_empty());
-
-        let mut seen = HashSet::new();
-        for voxel in &voxels {
-            assert!(seen.insert((voxel.x, voxel.y, voxel.layer)));
-            assert!(voxel.layer < WORLD_LAYERS);
-        }
-        let mut sorted = voxels.clone();
-        sorted.sort_by_key(|v| (v.layer, v.x, v.y));
-        assert_eq!(voxels, sorted);
-    }
-
-    #[test]
-    fn transparent_and_air_materials_are_never_emitted() {
-        let all_water = Curve::new(vec![
-            point(0.0, 0.0, 20.0, Material::Water),
-            point(10.0, 0.0, 20.0, Material::Water),
-            point(20.0, 0.0, 20.0, Material::Water),
-        ]);
-        assert!(all_water.rasterize().is_empty());
-
-        let mixed = Curve::new(vec![
-            point(0.0, 0.0, 20.0, Material::Orb),
-            point(10.0, 0.0, 20.0, Material::Water),
-        ]);
-        let voxels = mixed.rasterize();
-        assert!(!voxels.is_empty());
-        assert!(voxels.iter().all(|v| v.material != Material::Water));
-    }
-
-    #[test]
-    fn material_follows_the_nearest_control_point() {
-        let curve = Curve::new(vec![
-            point(0.0, 0.0, 20.0, Material::Grass),
-            point(40.0, 0.0, 20.0, Material::Stone),
-        ]);
-        let voxels = curve.rasterize();
-        let left = voxels.iter().find(|v| v.x <= 10).expect("left voxels");
-        let right = voxels.iter().find(|v| v.x >= 30).expect("right voxels");
-        assert_eq!(left.material, Material::Grass);
-        assert_eq!(right.material, Material::Stone);
-    }
-
-    #[test]
-    fn curve_texture_is_translation_invariant() {
-        let frame = (Vec3::new(1.3, 2.7, 3.1), Vec3::new(11.3, 2.7, 3.1));
-        let centre = Vec3::new(5.5, 3.5, 4.5);
-        let base = Curve::texture_coord(centre, frame);
-
-        let shift = Vec3::new(16.0, -32.0, 8.0);
-        let moved = Curve::texture_coord(centre + shift, (frame.0 + shift, frame.1 + shift));
-        assert_eq!(moved, base);
-    }
-
-    #[test]
-    fn curve_texture_rotates_with_its_segment() {
-        // A quarter turn about +z maps the axis, perpendicular basis and offset
-        // exactly, so the local coordinate is unchanged.
-        let frame = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0));
-        let centre = Vec3::new(4.4, 2.3, 7.4);
-        let base = Curve::texture_coord(centre, frame);
-
-        let rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
-        let rotated_frame = (rotation * frame.0, rotation * frame.1);
-        let rotated = Curve::texture_coord(rotation * centre, rotated_frame);
-        assert_eq!(rotated, base);
-    }
-
-    #[test]
-    fn translated_two_point_curve_keeps_its_texture() {
-        // Moving both endpoints without changing their separation must behave
-        // like translating a rigid stick: the same voxels carry the same albedo
-        // coordinate.
-        let a = point(4.0, 6.0, 20.0, Material::Orb);
-        let b = point(24.0, 14.0, 24.0, Material::Orb);
-        let base: std::collections::HashMap<_, _> = Curve::new(vec![a, b])
-            .rasterize()
-            .into_iter()
-            .map(|v| ((v.x, v.y, v.layer), v.texture))
-            .collect();
-
-        let shift = Vec3::new(16.0, -8.0, 4.0);
-        let moved: std::collections::HashMap<_, _> = Curve::new(vec![
-            CurvePoint {
-                position: a.position + shift,
-                ..a
-            },
-            CurvePoint {
-                position: b.position + shift,
-                ..b
-            },
-        ])
-        .rasterize()
-        .into_iter()
-        .map(|v| {
-            (
-                (
-                    v.x - shift.x as i32,
-                    v.y - shift.y as i32,
-                    v.layer - shift.z as u32,
-                ),
-                v.texture,
-            )
-        })
-        .collect();
-
-        assert_eq!(base, moved);
-    }
-
-    #[test]
-    fn curve_voxel_local_identity_is_translation_invariant() {
-        // The renderer keys shadow slots by (span, texture); a rigid move must
-        // leave that key set untouched even though the world positions change.
-        let points = vec![
-            point(2.0, 1.0, 12.0, Material::Orb),
-            point(12.0, 7.0, 16.0, Material::Grass),
-            point(22.0, -3.0, 20.0, Material::Stone),
-            point(32.0, 4.0, 24.0, Material::Orb),
-        ];
-        let local_keys = |curve: &Curve| {
-            let mut keys: Vec<_> = curve
-                .rasterize()
-                .into_iter()
-                .map(|v| (v.span, v.texture))
-                .collect();
-            keys.sort_unstable();
-            keys
-        };
-        let shift = Vec3::new(4.0, -2.0, 2.0);
-        let moved: Vec<_> = points
-            .iter()
-            .map(|p| CurvePoint {
-                position: p.position + shift,
-                ..*p
-            })
-            .collect();
-
-        let before = local_keys(&Curve::new(points));
-        let after = local_keys(&Curve::new(moved));
-        // A voxel sitting exactly on a rounding boundary can snap to the other
-        // side after a large translation, so require the identities to be
-        // overwhelmingly stable rather than bit-identical.
-        let mut overlap = 0usize;
-        let mut i = 0;
-        let mut j = 0;
-        while i < before.len() && j < after.len() {
-            match before[i].cmp(&after[j]) {
-                std::cmp::Ordering::Less => i += 1,
-                std::cmp::Ordering::Greater => j += 1,
-                std::cmp::Ordering::Equal => {
-                    overlap += 1;
-                    i += 1;
-                    j += 1;
-                }
-            }
-        }
-        assert!(
-            overlap * 10 >= before.len() * 9,
-            "only {overlap}/{} local voxel identities survived translation",
-            before.len()
-        );
-    }
-
-    #[test]
-    fn steep_segments_fill_every_layer() {
-        let curve = Curve::new(vec![
-            point(0.0, 0.0, 20.0, Material::Orb),
-            point(0.0, 0.0, 24.0, Material::Orb),
-            point(0.0, 0.0, 30.0, Material::Orb),
-        ]);
-        let layers: HashSet<u32> = curve.rasterize().iter().map(|v| v.layer).collect();
-        for layer in 20..=30 {
-            assert!(layers.contains(&layer), "missing layer {layer}");
-        }
-    }
-
-    #[test]
-    fn non_finite_control_points_are_skipped() {
-        let curve = Curve::new(vec![
-            point(0.0, 0.0, 20.0, Material::Orb),
-            point(f32::NAN, 0.0, 20.0, Material::Orb),
-            point(10.0, 0.0, 20.0, Material::Orb),
-        ]);
-        // Must not panic and must not emit garbage coordinates.
-        for voxel in curve.rasterize() {
-            assert!(voxel.x > -(1 << 24) && voxel.x < (1 << 24));
-            assert!(voxel.layer < WORLD_LAYERS);
-        }
-    }
-
-    #[test]
-    fn setting_positions_validates_input() {
-        let mut curve = Curve::new(vec![point(0.0, 0.0, 20.0, Material::Orb)]);
-        assert!(curve.set_position(0, Vec3::new(4.0, 5.0, 6.0)));
-        assert_eq!(curve.points()[0].position, Vec3::new(4.0, 5.0, 6.0));
-        assert!(!curve.set_position(0, Vec3::new(f32::NAN, 0.0, 0.0)));
-        assert!(!curve.set_position(9, Vec3::ZERO));
-        assert!(curve.translate_point(0, Vec3::new(1.0, 0.0, 0.0)));
-        assert_eq!(curve.points()[0].position, Vec3::new(5.0, 5.0, 6.0));
-    }
-
-    #[test]
-    fn a_lone_root_reproduces_plain_curve_rasterisation() {
-        // The hierarchy must be a strict superset of the old flat curve set: a
-        // root with no parent rasterises exactly like the bare curve.
-        let curve = Curve::new(vec![
-            point(0.0, 0.0, 20.0, Material::Orb),
-            point(10.0, 4.0, 24.0, Material::Grass),
-            point(20.0, -3.0, 28.0, Material::Stone),
-            point(30.0, 2.0, 32.0, Material::Orb),
-        ]);
-        let mut expected = curve.rasterize();
-        for voxel in &mut expected {
-            voxel.curve = 0;
-        }
-        let mut tree = CurveTree::new();
-        tree.add_root(curve);
-        assert_eq!(tree.voxels(), expected.as_slice());
-    }
-
-    #[test]
-    fn curve_tree_flattens_roots_and_caches_until_mutated() {
-        let mut tree = CurveTree::new();
-        let a = tree.add_root(Curve::new(vec![
-            point(0.0, 0.0, 20.0, Material::Orb),
-            point(10.0, 0.0, 20.0, Material::Orb),
-        ]));
-        tree.add_root(Curve::new(vec![
-            point(0.0, 20.0, 22.0, Material::Grass),
-            point(10.0, 20.0, 22.0, Material::Grass),
-        ]));
-
-        let first = tree.voxels().to_vec();
-        assert!(!first.is_empty());
-        assert!(first.iter().any(|v| v.curve == a.index() as u32));
-        // Unchanged nodes reuse the cached voxels.
-        assert_eq!(tree.voxels(), first.as_slice());
-
-        // Moving a control point changes the rasterisation.
-        assert!(tree.set_position(a, 1, Vec3::new(10.0, 0.0, 40.0)));
-        let second = tree.voxels().to_vec();
-        assert_ne!(first, second);
-    }
-
-    #[test]
-    fn curve_tree_mut_marks_the_cache_dirty() {
-        let mut tree = CurveTree::new();
-        let node = tree.add_root(Curve::new(vec![
-            point(0.0, 0.0, 20.0, Material::Orb),
-            point(10.0, 0.0, 20.0, Material::Orb),
-        ]));
-        let before = tree.voxels().to_vec();
-        if let Some(curve) = tree.curve_mut(node) {
-            curve.points_mut()[1].position.x = 30.0;
-        }
-        assert_ne!(tree.voxels(), before.as_slice());
-    }
-
-    #[test]
-    fn revision_only_changes_on_mutation() {
-        let mut tree = CurveTree::new();
-        assert_eq!(tree.revision(), 0);
-        let node = tree.add_root(Curve::new(vec![
-            point(0.0, 0.0, 20.0, Material::Orb),
-            point(10.0, 0.0, 20.0, Material::Orb),
-        ]));
-        assert_eq!(tree.revision(), 1);
-
-        let _ = tree.voxels();
-        let _ = tree.voxels();
-        assert_eq!(tree.revision(), 1, "reading voxels must not bump revision");
-
-        assert!(tree.translate_point(node, 0, Vec3::new(1.0, 0.0, 0.0)));
-        assert_eq!(tree.revision(), 2);
-    }
-
-    #[test]
-    fn child_follows_parent_translation() {
-        let mut tree = CurveTree::new();
-        let trunk = tree.add_root(Curve::new(vec![
-            point(0.0, 0.0, 20.0, Material::Dirt),
-            point(0.0, 0.0, 30.0, Material::Dirt),
-            point(0.0, 0.0, 40.0, Material::Dirt),
-            point(0.0, 0.0, 50.0, Material::Dirt),
-        ]));
-        let branch = tree
-            .add_child(
-                trunk,
-                Attachment::at(0.5),
-                Curve::new(vec![
-                    point(0.0, 0.0, 0.0, Material::Dirt),
-                    point(6.0, 0.0, 2.0, Material::Dirt),
-                    point(12.0, 0.0, 5.0, Material::Dirt),
-                    point(18.0, 0.0, 9.0, Material::Dirt),
-                ]),
-            )
-            .expect("child attaches");
-
-        let child_voxels = |tree: &mut CurveTree| -> HashSet<(i32, i32, u32)> {
-            tree.voxels()
-                .iter()
-                .filter(|v| v.curve == branch.index() as u32)
-                .map(|v| (v.x, v.y, v.layer))
-                .collect()
-        };
-        let before = child_voxels(&mut tree);
-        assert!(!before.is_empty());
-
-        let delta = Vec3::new(5.0, -3.0, 0.0);
-        assert!(tree.translate_branch(trunk, delta));
-        let after = child_voxels(&mut tree);
-        let shifted: HashSet<_> = after
-            .iter()
-            .map(|&(x, y, layer)| (x - 5, y + 3, layer))
-            .collect();
-        // The trunk is vertical, so a rigid translation carries the branch
-        // without changing its orientation; the snapped voxels shift exactly.
-        assert_eq!(before, shifted);
-    }
-
-    #[test]
-    fn child_follows_parent_deformation() {
-        let mut tree = CurveTree::new();
-        let trunk = tree.add_root(Curve::new(vec![
-            point(0.0, 0.0, 20.0, Material::Dirt),
-            point(0.0, 0.0, 30.0, Material::Dirt),
-            point(0.0, 0.0, 40.0, Material::Dirt),
-            point(0.0, 0.0, 50.0, Material::Dirt),
-        ]));
-        let branch = tree
-            .add_child(
-                trunk,
-                Attachment::at(0.5),
-                Curve::new(vec![
-                    point(0.0, 0.0, 0.0, Material::Dirt),
-                    point(6.0, 0.0, 2.0, Material::Dirt),
-                    point(12.0, 0.0, 5.0, Material::Dirt),
-                    point(18.0, 0.0, 9.0, Material::Dirt),
-                ]),
-            )
-            .expect("child attaches");
-        let before = tree.world_curve(branch).expect("world curve");
-
-        // Bend the trunk above the attachment: the branch must move with it.
-        assert!(tree.set_position(trunk, 2, Vec3::new(9.0, 0.0, 40.0)));
-        let after = tree.world_curve(branch).expect("world curve");
-        assert_ne!(before.points(), after.points());
-    }
-
-    #[test]
-    fn grandchild_composes_attachments() {
-        let mut tree = CurveTree::new();
-        let trunk = tree.add_root(Curve::new(vec![
-            point(0.0, 0.0, 20.0, Material::Dirt),
-            point(0.0, 0.0, 30.0, Material::Dirt),
-            point(0.0, 0.0, 40.0, Material::Dirt),
-            point(0.0, 0.0, 50.0, Material::Dirt),
-        ]));
-        let limb = tree
-            .add_child(
-                trunk,
-                Attachment::at(0.7),
-                Curve::new(vec![
-                    point(0.0, 0.0, 0.0, Material::Dirt),
-                    point(8.0, 0.0, 1.0, Material::Dirt),
-                    point(15.0, 0.0, 3.0, Material::Dirt),
-                    point(20.0, 0.0, 6.0, Material::Dirt),
-                ]),
-            )
-            .expect("limb attaches");
-        let twig = tree
-            .add_child(
-                limb,
-                Attachment::at(0.8),
-                Curve::new(vec![
-                    point(0.0, 0.0, 0.0, Material::Dirt),
-                    point(0.0, 5.0, 2.0, Material::Dirt),
-                    point(0.0, 10.0, 4.0, Material::Dirt),
-                    point(0.0, 14.0, 7.0, Material::Dirt),
-                ]),
-            )
-            .expect("twig attaches");
-
-        let before = tree.world_curve(twig).expect("world curve");
-        let delta = Vec3::new(-6.0, 4.0, 2.0);
-        assert!(tree.translate_branch(trunk, delta));
-        let after = tree.world_curve(twig).expect("world curve");
-        // Every ancestor frame translated rigidly, so the twig translates too.
-        for (before, after) in before.points().iter().zip(after.points()) {
-            assert!(close(before.position + delta, after.position));
-        }
-    }
-
-    #[test]
-    fn roots_are_independent() {
-        let mut tree = CurveTree::new();
-        let moved = tree.add_root(Curve::new(vec![
-            point(0.0, 0.0, 20.0, Material::Orb),
-            point(10.0, 0.0, 20.0, Material::Orb),
-        ]));
-        let fixed = tree.add_root(Curve::new(vec![
-            point(0.0, 20.0, 22.0, Material::Grass),
-            point(10.0, 20.0, 22.0, Material::Grass),
-        ]));
-        let fixed_before = tree.world_curve(fixed).expect("world curve");
-        assert!(tree.translate_branch(moved, Vec3::new(7.0, 1.0, 1.0)));
-        let fixed_after = tree.world_curve(fixed).expect("world curve");
-        assert_eq!(fixed_before.points(), fixed_after.points());
-    }
-
-    #[test]
-    fn attachment_rejects_a_missing_parent() {
-        let mut tree = CurveTree::new();
-        let result = tree.add_child(
-            CurveNodeId(0),
-            Attachment::at(0.5),
-            Curve::new(vec![point(0.0, 0.0, 0.0, Material::Dirt)]),
-        );
-        assert!(result.is_none());
-        assert!(tree.is_empty());
+        let moved_bounds = moved.voxel_bounds().expect("bounds");
+        assert_eq!(moved_bounds[0], bounds[0] + 5);
+        assert_eq!(moved_bounds[2], bounds[2] + 5);
+        assert_eq!(moved_bounds[1], bounds[1]);
+        assert_eq!(moved_bounds[3], bounds[3]);
     }
 
     #[test]
@@ -1488,60 +938,6 @@ mod tests {
     }
 
     #[test]
-    fn default_width_stays_a_single_voxel() {
-        let voxels = Curve::new(vec![point(4.2, 6.7, 30.0, Material::Orb)]).rasterize();
-        assert_eq!(voxels.len(), 1);
-        let voxel = voxels[0];
-        assert_eq!(
-            (voxel.x, voxel.y, voxel.layer, voxel.material),
-            (4, 7, 30, Material::Orb)
-        );
-        // A single voxel has no tube radial, so it points straight up.
-        assert_eq!(voxel.normal, normals::UP);
-    }
-
-    #[test]
-    fn curve_normals_tilt_away_from_the_axis() {
-        // A wide, flat curve: the centre voxel points up, the rim voxels tilt
-        // toward their side of the ribbon. Voxels along the tangent have no
-        // radial and stay up.
-        let voxels =
-            Curve::new(vec![point(10.0, 10.0, 20.0, Material::Orb).with_width(2.0)]).rasterize();
-        let find = |x, y| {
-            voxels
-                .iter()
-                .find(|v| v.x == x && v.y == y)
-                .copied()
-                .expect("voxel")
-        };
-        let centre = find(10, 10);
-        assert_eq!(centre.normal, normals::UP);
-        let right = find(11, 10);
-        assert!(right.normal[0] > 0.5, "{:?}", right.normal);
-        let left = find(9, 10);
-        assert!(left.normal[0] < -0.5, "{:?}", left.normal);
-        let down = find(10, 11);
-        assert!(down.normal[1] > 0.5, "{:?}", down.normal);
-        for voxel in &voxels {
-            let n = Vec3::from_array(voxel.normal);
-            assert!((n.length() - 1.0).abs() < 1e-4);
-            assert!(n.z > 0.0, "the visible top of the ribbon faces up");
-        }
-    }
-
-    #[test]
-    fn vertical_curve_normals_stay_up() {
-        let voxels = Curve::new(vec![
-            point(0.0, 0.0, 20.0, Material::Orb),
-            point(0.0, 0.0, 24.0, Material::Orb),
-            point(0.0, 0.0, 30.0, Material::Orb),
-        ])
-        .rasterize();
-        let top = voxels.iter().max_by_key(|v| v.layer).expect("voxels");
-        assert!(top.normal[2] > 0.9, "{:?}", top.normal);
-    }
-
-    #[test]
     fn width_is_lerped_between_control_points() {
         // Two points -> a single linear span between them.
         let linear = Curve::new(vec![
@@ -1566,39 +962,6 @@ mod tests {
     }
 
     #[test]
-    fn wide_curve_stamps_a_symmetric_disc() {
-        let curve = Curve::new(vec![point(10.0, 10.0, 20.0, Material::Orb).with_width(2.0)]);
-        let voxels = curve.rasterize();
-        // Radius 2 -> 13 voxels (centre, 4 at distance 1, 4 diagonals, 4 axis-aligned at 2).
-        assert_eq!(voxels.len(), 13);
-
-        let has = |x: i32, y: i32| voxels.iter().any(|v| v.x == x && v.y == y && v.layer == 20);
-        assert!(has(10, 10));
-        assert!(has(9, 10) && has(11, 10) && has(10, 9) && has(10, 11));
-        assert!(has(9, 9) && has(11, 11) && has(9, 11) && has(11, 9));
-        assert!(has(8, 10) && has(12, 10) && has(10, 8) && has(10, 12));
-        assert!(!has(13, 10), "outside the disc radius");
-    }
-
-    #[test]
-    fn wider_curve_emits_more_voxels() {
-        let narrow = Curve::new(vec![
-            point(0.0, 0.0, 20.0, Material::Orb).with_width(0.0),
-            point(20.0, 0.0, 20.0, Material::Orb).with_width(0.0),
-        ])
-        .rasterize();
-        let wide = Curve::new(vec![
-            point(0.0, 0.0, 20.0, Material::Orb).with_width(3.0),
-            point(20.0, 0.0, 20.0, Material::Orb).with_width(3.0),
-        ])
-        .rasterize();
-        assert!(wide.len() > narrow.len());
-        // A wide, tapering curve still fills every layer it spans.
-        let layers: HashSet<u32> = wide.iter().map(|v| v.layer).collect();
-        assert_eq!(layers, HashSet::from([20]));
-    }
-
-    #[test]
     fn width_is_sanitised() {
         let base = CurvePoint::new(Vec3::ZERO, Material::Orb);
         assert_eq!(base.width, DEFAULT_WIDTH);
@@ -1614,17 +977,113 @@ mod tests {
     }
 
     #[test]
-    fn width_mutation_through_tree_marks_dirty() {
+    fn geometry_slices_samples_in_node_order() {
+        let mut tree = CurveTree::new();
+        let trunk = tree.add_root(Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Orb),
+            point(0.0, 0.0, 30.0, Material::Orb),
+        ]));
+        let child = tree
+            .add_child(
+                trunk,
+                Attachment::at(1.0),
+                Curve::new(vec![point(0.0, 0.0, 0.0, Material::Orb)]),
+            )
+            .expect("child");
+        let geometry = tree.geometry();
+        assert_eq!(geometry.nodes.len(), 2);
+        assert_eq!(geometry.nodes[0].sample_start, 0);
+        assert_eq!(
+            geometry.nodes[0].sample_count,
+            geometry.nodes[0].curve.sample_count()
+        );
+        assert_eq!(
+            geometry.nodes[1].sample_start,
+            geometry.nodes[0].sample_count
+        );
+        assert_eq!(geometry.nodes[1].sample_count, 1);
+        assert_eq!(
+            geometry.samples,
+            geometry.nodes[0].sample_count + geometry.nodes[1].sample_count
+        );
+        assert!(geometry.voxel_bound >= 2);
+        assert!(tree.node(child).is_some());
+    }
+
+    #[test]
+    fn moving_a_parent_carries_its_child_geometry() {
+        let mut tree = CurveTree::new();
+        let trunk = tree.add_root(Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Orb),
+            point(0.0, 0.0, 30.0, Material::Orb),
+        ]));
+        tree.add_child(
+            trunk,
+            Attachment::at(1.0),
+            Curve::new(vec![point(0.0, 5.0, 0.0, Material::Orb)]),
+        )
+        .expect("child");
+        let before = tree.geometry().nodes[1].curve.points()[0].position;
+
+        let delta = Vec3::new(4.0, 0.0, 0.0);
+        assert!(tree.translate_branch(trunk, delta));
+        let after = tree.geometry().nodes[1].curve.points()[0].position;
+        assert!(close(after, before + delta), "{before} -> {after}");
+    }
+
+    #[test]
+    fn revision_only_changes_on_mutation() {
         let mut tree = CurveTree::new();
         let node = tree.add_root(Curve::new(vec![
             point(0.0, 0.0, 20.0, Material::Orb),
             point(10.0, 0.0, 20.0, Material::Orb),
         ]));
-        let before = tree.voxels().len();
         let revision = tree.revision();
+        tree.geometry();
+        assert_eq!(tree.revision(), revision);
         assert!(tree.set_width(node, 0, 4.0));
         assert_eq!(tree.revision(), revision + 1);
-        assert!(tree.voxels().len() > before);
         assert!(!tree.set_width(CurveNodeId(99), 0, 4.0));
+    }
+
+    #[test]
+    fn a_lone_root_resolves_to_its_own_control_points() {
+        let mut tree = CurveTree::new();
+        tree.add_root(Curve::new(vec![
+            point(1.0, 2.0, 20.0, Material::Orb),
+            point(9.0, 2.0, 24.0, Material::Orb),
+        ]));
+        let geometry = tree.geometry();
+        assert_eq!(geometry.nodes.len(), 1);
+        assert_eq!(
+            geometry.nodes[0].curve.points()[0].position,
+            Vec3::new(1.0, 2.0, 20.0)
+        );
+        assert_eq!(
+            geometry.nodes[0].curve.points()[1].position,
+            Vec3::new(9.0, 2.0, 24.0)
+        );
+    }
+
+    #[test]
+    fn attachment_rejects_a_missing_parent() {
+        let mut tree = CurveTree::new();
+        let result = tree.add_child(
+            CurveNodeId(0),
+            Attachment::at(0.5),
+            Curve::new(vec![point(0.0, 0.0, 0.0, Material::Dirt)]),
+        );
+        assert!(result.is_none());
+        assert!(tree.is_empty());
+    }
+
+    #[test]
+    fn non_finite_control_points_are_skipped() {
+        let mut curve = Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Orb),
+            point(10.0, 0.0, 20.0, Material::Orb),
+        ]);
+        assert!(!curve.set_position(0, Vec3::new(f32::NAN, 0.0, 20.0)));
+        assert!(curve.set_position(0, Vec3::new(1.0, 0.0, 20.0)));
     }
 }

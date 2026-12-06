@@ -49,7 +49,11 @@ const DEMO_SPHERE_BASE_LAYER: u32 = 64;
 /// Builds the procedural demo oak at the chunk centre and returns the tree plus
 /// the trunk node and control point that `Z`/`X` sway at runtime.
 fn demo_tree(centre: Vec2, scale: f32) -> (CurveTree, CurveNodeId, usize) {
-    let base = Vec3::new(centre.x, centre.y, (world::MAX_TERRAIN_HEIGHT as f32) * 0.25);
+    let base = Vec3::new(
+        centre.x,
+        centre.y,
+        (world::MAX_TERRAIN_HEIGHT as f32) * 0.25,
+    );
     let config = OakConfig {
         scale,
         ..OakConfig::default()
@@ -544,7 +548,7 @@ impl ApplicationHandler for App {
                         && let Some(average_fps) = profiler.sample(dt)
                     {
                         let line = format!(
-                            "PROFILE {}x{} | {:.1} fps | mode={} latency={} | render={}us sync={}us upload={}us surface={}us encode={}us submit={}us present={}us graph={}us | chunks={} loaded/{} visible | draws={} opaque/{} transparent/{} curve | instances={} opaque/{} transparent/{} curve voxels | shadow cpu={}us gpu={}us gpu_total={}us batches={} cols={} left={} stage={} jobs={}",
+                            "PROFILE {}x{} | {:.1} fps | mode={} latency={} | render={}us sync={}us upload={}us surface={}us encode={}us submit={}us present={}us graph={}us | chunks={} loaded/{} visible | draws={} opaque/{} transparent/{} curve | instances={} opaque/{} transparent/{} curve budget | shadow cpu={}us gpu={}us gpu_total={}us batches={} cols={} left={} stage={} jobs={}",
                             viewport.x as u32,
                             viewport.y as u32,
                             average_fps,
@@ -612,7 +616,7 @@ fn main() {
     let mut show_graph = false;
     let mut frame_log: Option<FrameLogTarget> = None;
     let mut frame_top = 5usize;
-    let mut tree_scale = 4.0f32;
+    let mut tree_scale = 3.0f32;
     let args = std::env::args().skip(1);
     for arg in args {
         if let Some(value) = arg.strip_prefix("--profile=") {

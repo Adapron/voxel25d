@@ -66,7 +66,7 @@ struct CurveVoxel {
     normal: vec3<f32>,
     _padding: f32,
     texture: vec3<i32>,
-    shadow_slot: u32,
+    lit: u32,
 };
 
 // Group 0: the dense scene bitmask, its grid parameters and the curve voxels.
@@ -77,6 +77,9 @@ struct CurveVoxel {
 @group(0) @binding(2) var<storage, read> curve_voxels: array<CurveVoxel>;
 // The column range this dispatch owns. Written by the CPU before each batch.
 @group(0) @binding(3) var<uniform> batch: ShadowBatch;
+// Live voxel count. The buffer is capacity-sized, so the scatter must stop at
+// the count the GPU rasteriser published.
+@group(0) @binding(4) var<storage, read> curve_count: array<u32>;
 
 // ---------------------------------------------------------------------------
 // Terrain (duplicated from terrain.wgsl so a shadow ray can query the infinite
@@ -292,11 +295,11 @@ fn cs_build_terrain(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// Scatters rasterised curve voxels into the caster section. The CPU rasteriser
+// Scatters GPU-rasterised curve voxels into the caster section. The rasteriser
 // never emits Air or translucent voxels, so every record is an opaque caster.
 @compute @workgroup_size(64)
 fn cs_scatter_curves(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x >= arrayLength(&curve_voxels) {
+    if gid.x >= arrayLength(&curve_voxels) || gid.x >= curve_count[0] {
         return;
     }
     let voxel = curve_voxels[gid.x];

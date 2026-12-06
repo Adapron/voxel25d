@@ -139,7 +139,8 @@ fn shadow_shared<'a>(
         layer_origins: &frame.layer_origins_buffer,
         instances: &scene.voxel_instances_buffer,
         curve_voxels: &scene.curve_voxels_buffer,
-        curve_shadows: &scene.curve_shadows_buffer,
+        curve_count: &scene.curve_count_buffer,
+        curve_indirect: &scene.curve_indirect_buffer,
         material_textures: &frame.material_texture_view,
     }
 }
@@ -378,9 +379,16 @@ impl Renderer {
         let instances_changed = self
             .scene
             .sync_volumes(&self.gpu.device, &self.gpu.queue, objects);
-        let curves_changed = self
-            .scene
-            .sync_curves(&self.gpu.device, &self.gpu.queue, curves);
+        let (shadow_scene, shadow_params) = self.shadows.active_shadow_buffers();
+        let curves_changed = self.scene.sync_curves(
+            &self.gpu.device,
+            &self.gpu.queue,
+            curves,
+            &mut encoder,
+            shadow_scene,
+            shadow_params,
+            &self.frame.palette_buffer,
+        );
         if instances_changed {
             self.shadows.on_instances_changed(
                 &self.gpu.device,
@@ -429,7 +437,7 @@ impl Renderer {
         self.profile.curve_draw_calls = 0;
         self.profile.curve_instances = 0;
 
-        let curve_count = self.scene.curve_voxel_count;
+        let curve_bound = self.scene.curve_voxel_bound;
         let (transparent_draw_calls, transparent_instances);
         {
             let (voxel_globals, curve_globals) = self.shadows.active_render_bindings();
@@ -453,15 +461,17 @@ impl Renderer {
                 passes::CurveDraw {
                     pipeline: &self.gpu.pipelines.curve,
                     globals_bind_group: curve_globals,
-                    voxel_count: curve_count,
+                    indirect: &self.scene.curve_indirect_buffer,
                 },
             );
             self.scene.visible_chunks = opaque.visible_chunks;
             self.profile.opaque_draw_calls = opaque.draw_calls;
             self.profile.opaque_instances = opaque.instances;
-            if opaque.curve_instances > 0 {
+            if curve_bound > 0 {
                 self.profile.curve_draw_calls = 1;
-                self.profile.curve_instances = opaque.curve_instances;
+                // The exact count stays on the GPU (indirect draw); report the
+                // CPU's conservative budget instead of reading voxels back.
+                self.profile.curve_instances = curve_bound as u32;
             }
 
             (transparent_draw_calls, transparent_instances) =
@@ -497,7 +507,6 @@ impl Renderer {
         let submit_start = Instant::now();
         self.gpu.queue.submit(Some(encoder.finish()));
         let submit_us = submit_start.elapsed().as_micros();
-
         let present_start = Instant::now();
         self.gpu.queue.present(frame);
         let present_us = present_start.elapsed().as_micros();
@@ -511,7 +520,6 @@ impl Renderer {
             &self.gpu.queue,
             desired_shadow,
             objects,
-            self.scene.curve_voxel_count,
             &self.scene.object_volumes,
         );
         let shadow_batch_us = shadow_start.elapsed().as_micros();

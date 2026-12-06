@@ -12,6 +12,7 @@ pub(super) struct Shaders {
     pub terrain: wgpu::ShaderModule,
     pub blit: wgpu::ShaderModule,
     pub curve: wgpu::ShaderModule,
+    pub curve_raster: wgpu::ShaderModule,
     pub shadow: wgpu::ShaderModule,
     pub shadow_objects: wgpu::ShaderModule,
     pub shadow_harvest: wgpu::ShaderModule,
@@ -51,6 +52,10 @@ impl Shaders {
             label: Some("curve shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/curves.wgsl").into()),
         });
+        let curve_raster_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("curve raster shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/curves_raster.wgsl").into()),
+        });
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shadow shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/shadows.wgsl").into()),
@@ -79,6 +84,7 @@ impl Shaders {
             terrain: terrain_shader,
             blit: blit_shader,
             curve: curve_shader,
+            curve_raster: curve_raster_shader,
             shadow: shadow_shader,
             shadow_objects: shadow_objects_shader,
             shadow_harvest: shadow_harvest_shader,
@@ -95,6 +101,8 @@ pub(super) struct BindLayouts {
     pub compute: wgpu::BindGroupLayout,
     pub volume: wgpu::BindGroupLayout,
     pub curve: wgpu::BindGroupLayout,
+    /// Group 0 of the GPU curve rasteriser.
+    pub curve_raster: wgpu::BindGroupLayout,
     /// Group 0 of the rotation compute pass: one object type's original
     /// material and normal volumes.
     pub rotate_source: wgpu::BindGroupLayout,
@@ -338,18 +346,47 @@ impl BindLayouts {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
             ],
         });
+        // Curve rasteriser, group 0: control points, node slices, dedup keys, the
+        // output voxels, the append counter, the active shadow mask, the palette
+        // and the indirect arguments.
+        let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let uniform = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let curve_raster_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("curve raster layout"),
+                entries: &[
+                    uniform(0),
+                    storage(1, true),
+                    storage(2, true),
+                    storage(3, false),
+                    storage(4, false),
+                    storage(5, false),
+                    storage(6, true),
+                    uniform(7),
+                    uniform(8),
+                    storage(9, false),
+                ],
+            });
         // Rotation compute pass, group 0: read the original type volume.
         let rotate_source_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -466,6 +503,7 @@ impl BindLayouts {
             compute: compute_bind_layout,
             volume: volume_bind_layout,
             curve: curve_bind_layout,
+            curve_raster: curve_raster_layout,
             rotate_source: rotate_source_layout,
             rotate_dest: rotate_dest_layout,
             harvest: harvest_layout,
@@ -480,6 +518,9 @@ pub(super) struct Pipelines {
     pub opaque: wgpu::RenderPipeline,
     pub transparent: wgpu::RenderPipeline,
     pub curve: wgpu::RenderPipeline,
+    pub curve_raster_clear: wgpu::ComputePipeline,
+    pub curve_raster: wgpu::ComputePipeline,
+    pub curve_indirect: wgpu::ComputePipeline,
     pub compute: wgpu::ComputePipeline,
     pub rotate: wgpu::ComputePipeline,
     pub text: wgpu::RenderPipeline,
@@ -655,6 +696,25 @@ impl Pipelines {
             multiview_mask: None,
             cache: None,
         });
+        let curve_raster_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("curve raster pipeline layout"),
+                bind_group_layouts: &[Some(&layouts.curve_raster)],
+                immediate_size: 0,
+            });
+        let curve_compute = |label, entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&curve_raster_pipeline_layout),
+                module: &shaders.curve_raster,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let curve_raster_clear = curve_compute("curve clear keys pipeline", "cs_clear_curve_keys");
+        let curve_raster = curve_compute("curve raster pipeline", "cs_rasterize_curves");
+        let curve_indirect = curve_compute("curve indirect pipeline", "cs_curve_indirect");
         let text_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("text bind layout"),
             entries: &[
@@ -878,6 +938,9 @@ impl Pipelines {
             opaque: opaque_pipeline,
             transparent: transparent_pipeline,
             curve: curve_pipeline,
+            curve_raster_clear,
+            curve_raster,
+            curve_indirect,
             compute: compute_pipeline,
             rotate: rotate_pipeline,
             text: text_pipeline,

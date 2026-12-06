@@ -41,7 +41,7 @@ pub struct CurveDraw<'a> {
     pub indirect: &'a wgpu::Buffer,
 }
 
-/// The leaf card draw folded into the same opaque pass after the curves.
+/// The leaf voxel draw folded into the same opaque pass after the curves.
 pub struct LeafDraw<'a> {
     pub pipeline: &'a wgpu::RenderPipeline,
     /// Group 0 for the leaf pipeline (globals, origins, leaf instances, shadows).
@@ -137,7 +137,7 @@ pub fn opaque_voxels(
         pass.set_bind_group(0, curve.globals_bind_group, &[]);
         pass.draw_indirect(curve.indirect, 0);
 
-        // Leaf cards last: one instanced draw whose count is GPU-published.
+        // Leaf voxels last: one instanced draw whose count is GPU-published.
         pass.set_pipeline(leaf.pipeline);
         pass.set_bind_group(0, leaf.bind_group, &[]);
         pass.draw_indirect(leaf.indirect, 0);

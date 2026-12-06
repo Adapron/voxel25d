@@ -219,7 +219,6 @@ pub(super) struct ShadowShared<'a> {
     pub curve_count: &'a wgpu::Buffer,
     pub curve_indirect: &'a wgpu::Buffer,
     pub leaf_instances: &'a wgpu::Buffer,
-    pub leaf_params: &'a wgpu::Buffer,
     pub material_textures: &'a wgpu::TextureView,
 }
 
@@ -399,7 +398,6 @@ impl ShadowSet {
             shared.leaf_instances,
             &scene_buffer,
             &params_buffer,
-            shared.leaf_params,
         );
         let compute_bind_group = resources::shadow_compute_bind_group(
             device,
@@ -663,7 +661,6 @@ impl ShadowRenderer {
                 shared.leaf_instances,
                 &set.scene_buffer,
                 &set.params_buffer,
-                shared.leaf_params,
             );
             set.compute_bind_group = resources::shadow_compute_bind_group(
                 device,

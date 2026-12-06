@@ -1,11 +1,12 @@
-// GPU leaf particle generator.
+// GPU leaf voxel generator.
 //
 // The CPU uploads only spline control points and a per-node leaf budget
 // (derived from the control polygon's length). This compute pass turns every
-// budget slot into one deterministic leaf card: it evaluates the same clamped
+// budget slot into one deterministic leaf voxel: it evaluates the same clamped
 // uniform cubic B-spline the curve rasteriser uses, offsets the sample radially
-// from the branch, and orients the card. The particle array and the indirect
-// draw arguments never round-trip through the CPU.
+// from the branch, snaps it to the whole-voxel grid the rest of the scene uses,
+// and records its shading normal. The voxel array and the indirect draw
+// arguments never round-trip through the CPU.
 //
 // One invocation per leaf. The record is a pure function of (seed, node, leaf
 // index), so a moved control point regenerates exactly the same leaf identity
@@ -47,15 +48,9 @@ struct LeafNode {
 // Mirrors `LeafInstanceGpu` in src/gpu/types.rs.
 struct LeafInstance {
     position: vec3<f32>,
-    size: f32,
-    axis: vec3<f32>,
-    width: f32,
-    normal: vec3<f32>,
-    phase: f32,
     color: f32,
+    normal: vec3<f32>,
     _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: LeafParams;
@@ -240,36 +235,22 @@ fn cs_generate_leaves(@builtin(global_invocation_id) gid: vec3<u32>) {
     var centre = position + radial * spread;
     centre.z = centre.z + (random01(index, 31u, seed) - 0.5) * 0.9 + 0.12;
 
-    // Orient the card: long axis roughly along the branch, normal roughly
-    // outward, with a little per-leaf jitter so the canopy is not uniform.
+    // Voxel leaves share the scene's grid: snap the scattered sample to the
+    // nearest whole world voxel, including its layer.
+    let snapped = vec3<f32>(round(centre.x), round(centre.y), round(centre.z));
     let jx = (random01(index, 37u, seed) - 0.5) * 0.7;
     let jy = (random01(index, 41u, seed) - 0.5) * 0.7;
     let jz = (random01(index, 43u, seed) - 0.5) * 0.5;
-    let jitter = vec3<f32>(jx, jy, jz);
-    var normal = normalize_or_zero(radial + vec3<f32>(0.0, 0.0, 0.45) + jitter);
-    var axis = normalize_or_zero(tangent * 0.65 + radial * 0.25 + jitter * 1.4);
-    if (dot(axis, axis) < 0.5) {
-        axis = normalize_or_zero(cross(normal, vec3<f32>(0.0, 0.0, 1.0)));
-    }
-    if (dot(normal, normal) < 0.5) {
-        normal = vec3<f32>(0.0, 0.0, 1.0);
-    }
-    if (dot(axis, axis) < 0.5) {
-        axis = vec3<f32>(0.0, 1.0, 0.0);
-    }
+    let normal = normalize_or_zero(radial + vec3<f32>(0.0, 0.0, 0.45) + vec3<f32>(jx, jy, jz));
 
     var record: LeafInstance;
-    record.position = centre;
-    record.axis = axis;
-    record.normal = normal;
-    record.size = 0.5 + random01(index, 47u, seed) * 0.45;
-    record.width = 0.3 + random01(index, 53u, seed) * 0.22;
-    record.phase = random01(index, 59u, seed) * TAU;
+    record.position = snapped;
     record.color = random01(index, 61u, seed);
-    // An out-of-stack leaf collapses; the vertex shader culls zero-size cards.
-    if (centre.z < 0.0 || centre.z > f32(WORLD_LAYERS - 1u)) {
-        record.size = 0.0;
-        record.width = 0.0;
+    record.normal = select(vec3<f32>(0.0, 0.0, 1.0), normal, dot(normal, normal) > 0.5);
+    // A leaf outside the layer stack keeps a negative layer, which the vertex
+    // shader culls without needing a separate alive flag.
+    if (snapped.z < 0.0 || snapped.z > f32(WORLD_LAYERS - 1u)) {
+        record.position = vec3<f32>(0.0, 0.0, -1.0);
     }
     leaves[index] = record;
 }

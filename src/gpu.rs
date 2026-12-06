@@ -143,7 +143,6 @@ fn shadow_shared<'a>(
         curve_count: &scene.curve_count_buffer,
         curve_indirect: &scene.curve_indirect_buffer,
         leaf_instances: &scene.leaf_instances_buffer,
-        leaf_params: &scene.leaf_render_params_buffer,
         material_textures: &frame.material_texture_view,
     }
 }
@@ -156,8 +155,6 @@ pub struct Renderer {
     text: TextRenderer,
     graph: GraphOverlay,
     profile: RenderProfile,
-    /// Monotonic clock for GPU-side leaf wind animation.
-    started: Instant,
 }
 
 impl Renderer {
@@ -235,7 +232,6 @@ impl Renderer {
                 present_mode: present_mode_name,
                 frame_latency: 1,
             },
-            started: Instant::now(),
         })
     }
 
@@ -407,8 +403,6 @@ impl Renderer {
                 &shadow_shared(&self.gpu.layouts, &self.frame, &self.scene),
             );
         }
-        self.scene
-            .sync_leaf_time(&self.gpu.queue, self.started.elapsed().as_secs_f32());
         let desired_shadow = self.shadows.desired_target(
             objects,
             sun_direction,

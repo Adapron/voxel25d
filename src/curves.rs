@@ -34,12 +34,12 @@ pub const DEFAULT_WIDTH: f32 = 0.5;
 /// rasterisation scan an unbounded area.
 pub const MAX_WIDTH: f32 = 32.0;
 
-/// Leaf particles generated per voxel of control-polygon length. The GPU turns
-/// these counts into instanced leaf cards; the CPU only derives the budget.
+/// Leaf voxels generated per voxel of control-polygon length. The GPU turns
+/// these counts into instanced leaf voxels; the CPU only derives the budget.
 pub const LEAVES_PER_VOXEL: f32 = 2.4;
 
 /// Hard cap on the leaves generated for one spline node, so a pathological
-/// control polygon cannot explode the particle budget.
+/// control polygon cannot explode the leaf budget.
 pub const MAX_LEAVES_PER_NODE: u32 = 512;
 
 /// Clamps a width into `[0, MAX_WIDTH]`; non-finite widths become `0`.
@@ -605,7 +605,7 @@ pub struct CurveNodeGeometry {
     pub sample_start: u32,
     /// One GPU invocation per sample; the final sample repeats itself.
     pub sample_count: u32,
-    /// First leaf particle owned by this node in the flattened leaf list.
+    /// First leaf voxel owned by this node in the flattened leaf list.
     pub leaf_start: u32,
     /// Leaves the GPU generates around this node.
     pub leaf_count: u32,
@@ -624,8 +624,8 @@ pub struct CurveGeometry {
     pub samples: u32,
     /// Conservative upper bound on emitted voxels; sizes the GPU voxel buffer.
     pub voxel_bound: u32,
-    /// Total leaf particles across every node. The GPU generates one instanced
-    /// card per leaf unless the renderer's capacity caps it.
+    /// Total leaf voxels across every node. The GPU generates one instanced
+    /// quad per leaf unless the renderer's capacity caps it.
     pub leaves: u32,
     /// World-space hull `[min_x, min_y, max_x + 1, max_y + 1]`, if non-empty.
     pub bounds: Option<[i32; 4]>,

@@ -6,9 +6,9 @@ use voxel25d::world::{CHUNK_SIZE, ChunkPos, TERRAIN_LAYERS, WORLD_LAYERS};
 
 use super::types::{
     ChunkUniform, ChunkVolumeGpu, CurveNodeGpu, CurvePointGpu, CurveRasterParams, CurveVoxelGpu,
-    HarvestParams, LeafInstanceGpu, LeafNodeGpu, LeafParams, LeafRenderParams, ObjectSourceGpu,
-    ObjectVolumeGpu, RotateParams, ShadowBatch, ShadowParams, VolumeGpu, VolumeShared,
-    VolumeUniform, VoxelInstanceGpu,
+    HarvestParams, LeafInstanceGpu, LeafNodeGpu, LeafParams, ObjectSourceGpu, ObjectVolumeGpu,
+    RotateParams, ShadowBatch, ShadowParams, VolumeGpu, VolumeShared, VolumeUniform,
+    VoxelInstanceGpu,
 };
 
 /// Storage for the dense shadow bitmask: two sections (casters and shadow
@@ -209,7 +209,7 @@ pub fn curve_raster_params_buffer(device: &wgpu::Device, queue: &wgpu::Queue) ->
     buffer
 }
 
-/// GPU-generated leaf cards, written by the generator and read by the draw
+/// GPU-generated leaf voxels, written by the generator and read by the draw
 /// pass. Never uploaded from the CPU.
 pub fn leaf_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
@@ -240,25 +240,6 @@ pub fn leaf_params_buffer(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::B
     buffer
 }
 
-pub fn leaf_render_params_buffer(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Buffer {
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("leaf render params"),
-        size: std::mem::size_of::<LeafRenderParams>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(
-        &buffer,
-        0,
-        bytemuck::bytes_of(&LeafRenderParams {
-            time: 0.0,
-            wind: 1.0,
-            _padding: [0.0; 2],
-        }),
-    );
-    buffer
-}
-
 /// Indirect draw arguments (6 vertices, live leaf count, 0, 0), written by the
 /// leaf generator so the CPU never publishes an instance count.
 pub fn leaf_indirect_buffer(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Buffer {
@@ -275,8 +256,7 @@ pub fn leaf_indirect_buffer(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu:
 }
 
 /// Group 0 of the leaf render pass: the shared globals/origins, the generated
-/// leaf cards, the active shadow mask and the per-frame wind uniform.
-#[allow(clippy::too_many_arguments)]
+/// leaf voxels and the active shadow mask.
 pub fn leaf_render_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -285,7 +265,6 @@ pub fn leaf_render_bind_group(
     leaves: &wgpu::Buffer,
     shadow_scene: &wgpu::Buffer,
     shadow_params: &wgpu::Buffer,
-    leaf_params: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("leaf render bind group"),
@@ -310,10 +289,6 @@ pub fn leaf_render_bind_group(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: shadow_params.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: leaf_params.as_entire_binding(),
             },
         ],
     })

@@ -17,9 +17,9 @@ use super::resources;
 use super::types::{
     CURVE_RASTER_WORKGROUP_SIZE, CurveNodeGpu, CurvePointGpu, CurveRasterParams,
     INITIAL_CURVE_VOXEL_CAPACITY, INITIAL_INSTANCE_CAPACITY, INITIAL_LEAF_CAPACITY,
-    LEAF_WORKGROUP_SIZE, LeafNodeGpu, LeafParams, LeafRenderParams, MAX_CURVE_VOXELS, MAX_LEAVES,
-    ObjectSourceGpu, ObjectVolumeGpu, RotateParams, SHADOW_SOURCE_LOCAL, SHADOW_SOURCE_NONE,
-    VolumeGpu, VolumeShared, VoxelInstanceGpu,
+    LEAF_WORKGROUP_SIZE, LeafNodeGpu, LeafParams, MAX_CURVE_VOXELS, MAX_LEAVES, ObjectSourceGpu,
+    ObjectVolumeGpu, RotateParams, SHADOW_SOURCE_LOCAL, SHADOW_SOURCE_NONE, VolumeGpu,
+    VolumeShared, VoxelInstanceGpu,
 };
 
 pub(super) struct Scene {
@@ -76,17 +76,14 @@ pub(super) struct Scene {
     pub curve_revision: u64,
     /// World-space hull the GPU rasteriser can touch, or `None` when empty.
     pub curve_bounds: Option<[i32; 4]>,
-    /// GPU-generated leaf cards. Written by the leaf generator and read by the
-    /// draw pass; the CPU never sees a particle position.
+    /// GPU-generated leaf voxels. Written by the leaf generator and read by the
+    /// draw pass; the CPU never sees a leaf position.
     pub leaf_instances_buffer: wgpu::Buffer,
     leaf_instance_capacity: usize,
     leaf_nodes_buffer: wgpu::Buffer,
     leaf_nodes_capacity: usize,
     leaf_params_buffer: wgpu::Buffer,
-    /// Tiny per-frame wind uniform. Rewritten each frame; regeneration of the
-    /// particle array itself only happens when the curve revision changes.
-    pub leaf_render_params_buffer: wgpu::Buffer,
-    /// Indirect draw arguments for the leaf cards, written on the GPU.
+    /// Indirect draw arguments for the leaf voxels, written on the GPU.
     pub leaf_indirect_buffer: wgpu::Buffer,
     leaf_generate_layout: wgpu::BindGroupLayout,
     leaf_generate: wgpu::ComputePipeline,
@@ -169,7 +166,6 @@ impl Scene {
             leaf_nodes_buffer: resources::leaf_node_buffer(device, INITIAL_LEAF_CAPACITY),
             leaf_nodes_capacity: INITIAL_LEAF_CAPACITY,
             leaf_params_buffer: resources::leaf_params_buffer(device, queue),
-            leaf_render_params_buffer: resources::leaf_render_params_buffer(device, queue),
             leaf_indirect_buffer: resources::leaf_indirect_buffer(device, queue),
             leaf_generate_layout: layouts.leaf_generate.clone(),
             leaf_generate: pipelines.leaf_generate.clone(),
@@ -618,8 +614,8 @@ impl Scene {
         pass.set_pipeline(&self.curve_indirect);
         pass.dispatch_workgroups(1, 1, 1);
 
-        // Generate the leaf cards from the same control points. This runs only
-        // when the curve revision changed; wind is a vertex-shader effect.
+        // Generate the leaf voxels from the same control points. This runs only
+        // when the curve revision changed.
         let leaf_bind_group = resources::leaf_generate_bind_group(
             device,
             &self.leaf_generate_layout,
@@ -637,20 +633,6 @@ impl Scene {
         pass.set_pipeline(&self.leaf_indirect);
         pass.dispatch_workgroups(1, 1, 1);
         grew
-    }
-
-    /// Uploads the tiny per-frame leaf wind uniform. The particle array itself
-    /// is untouched, so a static canopy costs one 16-byte write per frame.
-    pub fn sync_leaf_time(&self, queue: &wgpu::Queue, time: f32) {
-        queue.write_buffer(
-            &self.leaf_render_params_buffer,
-            0,
-            bytemuck::bytes_of(&LeafRenderParams {
-                time,
-                wind: 1.0,
-                _padding: [0.0; 2],
-            }),
-        );
     }
 
     /// Grows the shared instance buffer (chunks + objects). The caller rebuilds

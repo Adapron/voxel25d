@@ -117,7 +117,7 @@ pub(super) struct BindLayouts {
     pub curve: wgpu::BindGroupLayout,
     /// Group 0 of the GPU curve rasteriser.
     pub curve_raster: wgpu::BindGroupLayout,
-    /// Group 0 of the leaf card render pass.
+    /// Group 0 of the leaf voxel render pass.
     pub leaf: wgpu::BindGroupLayout,
     /// Group 0 of the GPU leaf generator.
     pub leaf_generate: wgpu::BindGroupLayout,
@@ -406,7 +406,7 @@ impl BindLayouts {
                 ],
             });
         // Leaf render pass, group 0: shared globals/origins, generated leaf
-        // cards, the active shadow mask and the per-frame wind uniform.
+        // voxels and the active shadow mask.
         let leaf_vertex_uniform = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::VERTEX,
@@ -444,7 +444,6 @@ impl BindLayouts {
                 leaf_vertex_storage(2),
                 leaf_vertex_storage(3),
                 leaf_vertex_uniform(4),
-                leaf_vertex_uniform(5),
             ],
         });
         // Leaf generator, group 0: control points, per-node leaf slices, the
@@ -814,7 +813,7 @@ impl Pipelines {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: None, // opaque alpha-tested cards
+                    blend: None, // opaque voxel quads
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),

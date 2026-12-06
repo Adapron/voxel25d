@@ -16,9 +16,9 @@ pub const MAX_CURVE_VOXELS: usize = 1 << 21;
 /// `@workgroup_size(64)` in `curves_raster.wgsl`.
 pub const CURVE_RASTER_WORKGROUP_SIZE: u32 = 64;
 
-/// Initial instance capacity of the GPU leaf particle buffer.
+/// Initial instance capacity of the GPU leaf voxel buffer.
 pub const INITIAL_LEAF_CAPACITY: usize = 2048;
-/// Hard cap on generated leaf cards. The CPU only derives a conservative
+/// Hard cap on generated leaf voxels. The CPU only derives a conservative
 /// control-point budget, so a pathological tree is truncated instead of
 /// allocating without bound.
 pub const MAX_LEAVES: usize = 1 << 14;
@@ -311,27 +311,20 @@ pub struct CurveVoxelGpu {
     pub lit: u32,
 }
 
-/// One GPU-generated leaf card. The generator writes these from the curve
-/// control points; the render pass expands each into a two-triangle quad.
-/// Mirrors `LeafInstance` in `leaves_generate.wgsl` and `leaves.wgsl`.
+/// One GPU-generated leaf voxel. The generator writes these from the curve
+/// control points; the render pass expands each into the same screen-facing
+/// quad the opaque and curve voxel passes use. Mirrors `LeafInstance` in
+/// `leaves_generate.wgsl` and `leaves.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct LeafInstanceGpu {
-    /// World-space centre in voxels; `z` is fractional.
+    /// Whole world voxel coordinate; a negative `z` marks a culled leaf.
     pub position: [f32; 3],
-    /// Half length along `axis`, in voxels.
-    pub size: f32,
-    /// Long axis in world space.
-    pub axis: [f32; 3],
-    /// Half width across the leaf, in voxels.
-    pub width: f32,
-    /// Surface normal (roughly radial from the branch).
-    pub normal: [f32; 3],
-    /// Per-leaf wind phase, so the canopy does not sway in lockstep.
-    pub phase: f32,
     /// Colour variation in `[0, 1]`.
     pub color: f32,
-    pub _padding: [f32; 3],
+    /// Surface normal (roughly radial from the branch).
+    pub normal: [f32; 3],
+    pub _padding: f32,
 }
 
 /// Per-node slice of the leaf list. Mirrors `LeafNode` in
@@ -358,19 +351,8 @@ pub struct LeafParams {
     pub node_count: u32,
     /// Instance buffer capacity; the published instance count never exceeds it.
     pub capacity: u32,
-    /// Deterministic particle seed.
+    /// Deterministic leaf seed.
     pub seed: u32,
-}
-
-/// Per-frame leaf render inputs. Mirrors `LeafRenderParams` in `leaves.wgsl`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
-pub struct LeafRenderParams {
-    /// Animation time in seconds, driving the GPU-side wind.
-    pub time: f32,
-    /// Wind amplitude multiplier.
-    pub wind: f32,
-    pub _padding: [f32; 2],
 }
 
 /// Placement and scale for the frame-time graph overlay. Mirrors `GraphParams`
@@ -583,17 +565,12 @@ mod tests {
         assert_eq!(std::mem::size_of::<CurveRasterParams>(), 16);
 
         // `leaves.wgsl` and `leaves_generate.wgsl` mirror these layouts.
-        assert_eq!(std::mem::size_of::<LeafInstanceGpu>(), 64);
-        assert_eq!(std::mem::offset_of!(LeafInstanceGpu, size), 12);
-        assert_eq!(std::mem::offset_of!(LeafInstanceGpu, axis), 16);
-        assert_eq!(std::mem::offset_of!(LeafInstanceGpu, normal), 32);
-        assert_eq!(std::mem::offset_of!(LeafInstanceGpu, phase), 44);
-        assert_eq!(std::mem::offset_of!(LeafInstanceGpu, color), 48);
+        assert_eq!(std::mem::size_of::<LeafInstanceGpu>(), 32);
+        assert_eq!(std::mem::offset_of!(LeafInstanceGpu, color), 12);
+        assert_eq!(std::mem::offset_of!(LeafInstanceGpu, normal), 16);
         assert_eq!(std::mem::size_of::<LeafNodeGpu>(), 32);
         assert_eq!(std::mem::offset_of!(LeafNodeGpu, leaf_start), 8);
         assert_eq!(std::mem::size_of::<LeafParams>(), 16);
-        assert_eq!(std::mem::size_of::<LeafRenderParams>(), 16);
-        assert_eq!(std::mem::offset_of!(LeafRenderParams, wind), 4);
 
         // Shared by chunks and objects; the WGSL `VoxelInstance`/`VolumeInfo`
         // structs must match these layouts.

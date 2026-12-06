@@ -405,22 +405,22 @@ and pixel snapping of the opaque voxel pass; `src/shaders/curves.wgsl`
 rule. Moving one control point therefore uploads control points and rebuilds
 voxels on the GPU instead of re-uploading the whole spline.
 
-Leaves follow the same GPU-first rule. The CPU derives a deterministic per-node
-leaf budget from the control polygon's length and uploads only the control
-points, point slices and that budget. `src/shaders/leaves_generate.wgsl`
-evaluates the B-spline, scatters one leaf card per budget slot from
-`(seed, node, leaf index)`, and writes the instance array plus indirect draw
-arguments; the particle array is never uploaded or read back. Generation reruns
-only when the `CurveTree` revision changes, so reshaping a branch regenerates
-its canopy with identical leaf identities at the new positions.
-`src/shaders/leaves.wgsl` draws the cards in the opaque pass after the curve
-voxels (same layer origins and depth ordering) with a single indirect instanced
-draw; wind is a small per-vertex displacement from a 16-byte per-frame uniform,
-so a static canopy costs no compute dispatch. Leaves sample the active
-hard-shadow mask; they do not cast into it.
+Leaves follow the same GPU-first rule and the same voxel grid. The CPU derives a
+deterministic per-node leaf budget from the control polygon's length and uploads
+only the control points, point slices and that budget.
+`src/shaders/leaves_generate.wgsl` evaluates the B-spline, scatters one leaf per
+budget slot from `(seed, node, leaf index)`, snaps it to a whole world voxel and
+layer, and writes the instance array plus indirect draw arguments; the leaf
+array is never uploaded or read back. Generation reruns only when the
+`CurveTree` revision changes, so reshaping a branch regenerates its canopy with
+identical leaf identities at the new positions. `src/shaders/leaves.wgsl` draws
+each leaf as the same unit quad as a voxel in the opaque pass after the curve
+voxels (same integer layer origins and depth ordering) with a single indirect
+instanced draw. Leaves sample the active hard-shadow mask; they do not cast into
+it.
 
 The demo scene is a procedural oak from `src/trees.rs`: a deterministic branch
-skeleton (the skeleton carries no leaf voxels; leaf cards are derived on the GPU)
+skeleton (the skeleton carries no leaf voxels; leaf voxels are derived on the GPU)
 grown from a fixed seed, with `OakConfig::scale` exposed as
 `--tree-scale=<factor>`. The generator uses a small seeded PRNG and ordered
 iteration, so the same config always produces the same tree across sessions;

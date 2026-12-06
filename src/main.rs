@@ -49,7 +49,7 @@ const DEMO_SPHERE_BASE_LAYER: u32 = 64;
 /// Builds the procedural demo oak at the chunk centre and returns the tree plus
 /// the trunk node and control point that `Z`/`X` sway at runtime.
 fn demo_tree(centre: Vec2, scale: f32) -> (CurveTree, CurveNodeId, usize) {
-    let base = Vec3::new(centre.x, centre.y, world::MAX_TERRAIN_HEIGHT as f32);
+    let base = Vec3::new(centre.x, centre.y, (world::MAX_TERRAIN_HEIGHT as f32) * 0.25);
     let config = OakConfig {
         scale,
         ..OakConfig::default()
@@ -612,7 +612,7 @@ fn main() {
     let mut show_graph = false;
     let mut frame_log: Option<FrameLogTarget> = None;
     let mut frame_top = 5usize;
-    let mut tree_scale = 1.0f32;
+    let mut tree_scale = 4.0f32;
     let args = std::env::args().skip(1);
     for arg in args {
         if let Some(value) = arg.strip_prefix("--profile=") {

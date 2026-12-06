@@ -8,12 +8,22 @@
 
 /// Voxels per chunk along each horizontal axis.
 pub const CHUNK_SIZE: u32 = 32;
-/// Number of stacked layers (z). Every chunk spans the full layer stack.
-pub const WORLD_LAYERS: u32 = 120;
+/// Number of stacked layers (z) that placed objects and splines may occupy.
+///
+/// Terrain only fills the lower [`TERRAIN_LAYERS`] layers; the space above the
+/// terrain is reserved for objects and splines, which may move up to layer
+/// `WORLD_LAYERS - 1`. Must stay even: the per-layer origin table packs two
+/// origins per `vec4`, and the default camera must be able to see the top layer
+/// (see the tests in `src/projection.rs`).
+pub const WORLD_LAYERS: u32 = 180;
 /// Maximum terrain height in voxels. Mirrors `MAX_HEIGHT` in
-/// `shaders/terrain.wgsl`; layers above this are always Air and are culled on
-/// the CPU.
+/// `shaders/terrain.wgsl`; layers above this are always Air.
 pub const MAX_TERRAIN_HEIGHT: u32 = 60;
+/// Layers a terrain chunk actually allocates and generates. Terrain never
+/// reaches above [`MAX_TERRAIN_HEIGHT`], so chunks keep their original height
+/// and memory footprint as the renderable stack grows. Mirrors
+/// `GENERATED_LAYERS` in `shaders/terrain.wgsl` and `shaders/shadows.wgsl`.
+pub const TERRAIN_LAYERS: u32 = MAX_TERRAIN_HEIGHT + 1;
 
 /// Number of material slots in the GPU palette and material texture.
 pub const MATERIAL_SLOTS: usize = 8;
@@ -192,6 +202,15 @@ mod tests {
             assert!(MAX_TERRAIN_HEIGHT < WORLD_LAYERS);
             // The per-layer origin table packs two origins per vec4.
             assert!(WORLD_LAYERS.is_multiple_of(2));
+        }
+    }
+
+    #[test]
+    fn terrain_layers_cover_only_the_generated_terrain() {
+        assert_eq!(TERRAIN_LAYERS, MAX_TERRAIN_HEIGHT + 1);
+        // The empty layers above the terrain are what objects and splines use.
+        const {
+            assert!(TERRAIN_LAYERS < WORLD_LAYERS);
         }
     }
 }

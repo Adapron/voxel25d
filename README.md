@@ -254,9 +254,14 @@ voxel is already much larger than a pixel in the common zoom range.
 
 - **Chunk textures**: the world is an infinite plane of chunks. Each chunk is a
   `texture_2d_array<u32>`, format `R32Uint`, `CHUNK_SIZE x CHUNK_SIZE
-  x WORLD_LAYERS`, usable both as a storage texture (for generation) and as a
-  sampled texture (for rendering). Each texel is a material id; the array slice
-  is the layer.
+  x TERRAIN_LAYERS`, usable both as a storage texture (for generation) and as a
+  sampled texture (for rendering). `TERRAIN_LAYERS` is `MAX_TERRAIN_HEIGHT + 1`,
+  so chunks stay as tall as the terrain even though objects and splines may use
+  the full `WORLD_LAYERS` stack above it. Each texel is a material id; the array
+  slice is the layer.
+- **Layer stack**: `WORLD_LAYERS` is the number of layers objects and splines may
+  occupy. Terrain only fills the lower `TERRAIN_LAYERS`; the layers above the
+  terrain are empty for chunks but available to placed content.
 - **Chunk normals**: every chunk also owns a matching `texture_2d_array<f32>`
   with format `Rgba8Snorm` (same size and layer count). The generation pass
   writes one surface normal per voxel into it, and the terrain passes sample it

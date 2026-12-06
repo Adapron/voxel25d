@@ -2,7 +2,7 @@ use voxel25d::normals;
 use voxel25d::objects::ObjectType;
 use voxel25d::shadows::{SHADOW_GRID_MAX_DIM, SHADOW_GRID_SECTIONS};
 use voxel25d::textures::TextureSet;
-use voxel25d::world::{CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT, WORLD_LAYERS};
+use voxel25d::world::{CHUNK_SIZE, ChunkPos, TERRAIN_LAYERS, WORLD_LAYERS};
 
 use super::types::{
     ChunkUniform, ChunkVolumeGpu, CurveHarvestParams, CurveVoxelGpu, HarvestParams,
@@ -758,7 +758,7 @@ pub fn chunk_volume(
     });
     let layer_bounds = shared.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("chunk layer bounds"),
-        size: (WORLD_LAYERS as u64) * 16,
+        size: (TERRAIN_LAYERS as u64) * 16,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -786,7 +786,7 @@ pub fn chunk_volume(
     });
     let info = VolumeUniform::world_space(
         [CHUNK_SIZE, CHUNK_SIZE],
-        (MAX_TERRAIN_HEIGHT + 1).min(WORLD_LAYERS),
+        TERRAIN_LAYERS,
         chunk.world_offset().map(|v| v as f32),
     );
     let uniform = shared.device.create_buffer(&wgpu::BufferDescriptor {
@@ -852,7 +852,7 @@ pub fn regenerate_chunk(
     shared
         .queue
         .write_buffer(&volume.uniform, 0, bytemuck::bytes_of(&volume.info));
-    let mut initial_bounds = [[0u32; 4]; WORLD_LAYERS as usize];
+    let mut initial_bounds = [[0u32; 4]; TERRAIN_LAYERS as usize];
     initial_bounds.fill([CHUNK_SIZE, CHUNK_SIZE, 0, 0]);
     shared
         .queue
@@ -877,7 +877,7 @@ fn chunk_texture(device: &wgpu::Device) -> wgpu::TextureView {
         size: wgpu::Extent3d {
             width: CHUNK_SIZE,
             height: CHUNK_SIZE,
-            depth_or_array_layers: WORLD_LAYERS,
+            depth_or_array_layers: TERRAIN_LAYERS,
         },
         mip_level_count: 1,
         sample_count: 1,
@@ -962,7 +962,7 @@ fn chunk_normal_texture(device: &wgpu::Device) -> wgpu::TextureView {
         size: wgpu::Extent3d {
             width: CHUNK_SIZE,
             height: CHUNK_SIZE,
-            depth_or_array_layers: WORLD_LAYERS,
+            depth_or_array_layers: TERRAIN_LAYERS,
         },
         mip_level_count: 1,
         sample_count: 1,

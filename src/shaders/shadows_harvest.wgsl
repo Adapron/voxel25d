@@ -21,7 +21,7 @@
 //   group 0: the rebuild's scene bitmask and grid (shared with the ray passes)
 //   group 1: source template, captured pose and this object's local shadows
 
-const WORLD_LAYERS: u32 = 120u;
+const WORLD_LAYERS: u32 = 180u;
 const BITS_PER_WORD: u32 = 32u;
 
 // Mirrors `ShadowParams` in src/gpu/types.rs.

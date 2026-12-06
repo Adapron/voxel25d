@@ -15,7 +15,7 @@
 // projection/sampling helpers below are duplicated from opaque.wgsl because WGSL
 // has no `#include`.
 
-const WORLD_LAYERS: u32 = 120u;
+const WORLD_LAYERS: u32 = 180u;
 // Edge length of each material's cubic albedo block. Mirrors
 // `MATERIAL_TEXTURE_SIZE` in src/textures.rs.
 const TEXTURE_SIZE: u32 = 16u;
@@ -64,7 +64,7 @@ struct VolumeInfo {
 // Opacity in `.a` per material id.
 @group(0) @binding(1) var<uniform> palette: array<vec4<f32>, 8>;
 // Per-layer origins are uploaded from the shared src/projection.rs implementation.
-@group(0) @binding(2) var<uniform> layer_origins: array<vec4<f32>, 60>;
+@group(0) @binding(2) var<uniform> layer_origins: array<vec4<f32>, 90>;
 @group(0) @binding(3) var<storage, read> instances: array<VoxelInstance>;
 // One cubic albedo block per material, stacked along the depth axis.
 @group(0) @binding(4) var material_textures: texture_3d<f32>;

@@ -1,12 +1,12 @@
-// GPU leaf voxel generator.
+// GPU leaf card generator.
 //
 // The CPU uploads only spline control points and a per-node leaf budget
 // (derived from the control polygon's length). This compute pass turns every
-// budget slot into one deterministic leaf voxel: it evaluates the same clamped
+// budget slot into one deterministic leaf card: it evaluates the same clamped
 // uniform cubic B-spline the curve rasteriser uses, offsets the sample radially
-// from the branch, snaps it to the whole-voxel grid the rest of the scene uses,
-// and records its shading normal. The voxel array and the indirect draw
-// arguments never round-trip through the CPU.
+// from the branch, snaps its centre to the whole-voxel grid the rest of the
+// scene uses, and records its shading normal and pixel-art variant. The leaf
+// array and the indirect draw arguments never round-trip through the CPU.
 //
 // One invocation per leaf. The record is a pure function of (seed, node, leaf
 // index), so a moved control point regenerates exactly the same leaf identity
@@ -50,7 +50,7 @@ struct LeafInstance {
     position: vec3<f32>,
     color: f32,
     normal: vec3<f32>,
-    _pad0: f32,
+    variant: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: LeafParams;
@@ -247,6 +247,7 @@ fn cs_generate_leaves(@builtin(global_invocation_id) gid: vec3<u32>) {
     record.position = snapped;
     record.color = random01(index, 61u, seed);
     record.normal = select(vec3<f32>(0.0, 0.0, 1.0), normal, dot(normal, normal) > 0.5);
+    record.variant = min(u32(random01(index, 67u, seed) * 4.0), 3u);
     // A leaf outside the layer stack keeps a negative layer, which the vertex
     // shader culls without needing a separate alive flag.
     if (snapped.z < 0.0 || snapped.z > f32(WORLD_LAYERS - 1u)) {

@@ -311,20 +311,21 @@ pub struct CurveVoxelGpu {
     pub lit: u32,
 }
 
-/// One GPU-generated leaf voxel. The generator writes these from the curve
-/// control points; the render pass expands each into the same screen-facing
-/// quad the opaque and curve voxel passes use. Mirrors `LeafInstance` in
-/// `leaves_generate.wgsl` and `leaves.wgsl`.
+/// One GPU-generated leaf card. The generator writes these from the curve
+/// control points; the render pass expands each into a screen-facing quad on
+/// the leaf's integer layer and masks it with a 3x5 pixel-art texture. Mirrors
+/// `LeafInstance` in `leaves_generate.wgsl` and `leaves.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct LeafInstanceGpu {
-    /// Whole world voxel coordinate; a negative `z` marks a culled leaf.
+    /// Whole world voxel at the card centre; a negative `z` marks a culled leaf.
     pub position: [f32; 3],
     /// Colour variation in `[0, 1]`.
     pub color: f32,
     /// Surface normal (roughly radial from the branch).
     pub normal: [f32; 3],
-    pub _padding: f32,
+    /// Bit 0 selects a horizontal 5x3 card; bit 1 mirrors it left-to-right.
+    pub variant: u32,
 }
 
 /// Per-node slice of the leaf list. Mirrors `LeafNode` in
@@ -568,6 +569,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<LeafInstanceGpu>(), 32);
         assert_eq!(std::mem::offset_of!(LeafInstanceGpu, color), 12);
         assert_eq!(std::mem::offset_of!(LeafInstanceGpu, normal), 16);
+        assert_eq!(std::mem::offset_of!(LeafInstanceGpu, variant), 28);
         assert_eq!(std::mem::size_of::<LeafNodeGpu>(), 32);
         assert_eq!(std::mem::offset_of!(LeafNodeGpu, leaf_start), 8);
         assert_eq!(std::mem::size_of::<LeafParams>(), 16);

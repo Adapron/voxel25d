@@ -72,12 +72,23 @@ fn leaf_pass_parses_and_validates() {
     assert!(entry_points.contains(&"vs_leaves".to_string()));
     assert!(entry_points.contains(&"fs_leaves".to_string()));
     let source = include_str!("../src/shaders/leaves.wgsl");
-    // Leaves are instanced voxels generated on the GPU, drawn indirectly on the
-    // same integer layer grid as the opaque and curve passes.
+    // Leaves are instanced pixel-art cards generated on the GPU, drawn
+    // indirectly on the same integer layer grid as the voxel passes.
     assert!(source.contains("var<storage, read> leaves: array<LeafInstance>;"));
     assert!(source.contains("let voxel = vec3<i32>(round(leaf.position));"));
-    assert!(source.contains("layer_origin(layer)"));
-    assert!(source.contains("let min_world = vec2<f32>(f32(voxel.x), f32(voxel.y));"));
+    assert!(source.contains(&format!(
+        "const LEAF_WIDTH: i32 = {};",
+        voxel25d::curves::LEAF_CARD_WIDTH
+    )));
+    assert!(source.contains(&format!(
+        "const LEAF_HEIGHT: i32 = {};",
+        voxel25d::curves::LEAF_CARD_HEIGHT
+    )));
+    assert!(source.contains("let half = vec2<i32>(width / 2, height / 2);"));
+    assert!(source.contains("out.uv = corner;"));
+    assert!(source.contains("const LEAF_MASK_UPRIGHT: u32 = 0x2FFAu;"));
+    assert!(source.contains("const LEAF_MASK_SIDEWAYS: u32 = 0x3BEEu;"));
+    assert!(source.contains("discard;"));
     assert!(source.contains("fn shadow_lit("));
 }
 
@@ -100,6 +111,7 @@ fn leaf_generator_parses_and_validates() {
         )
     );
     assert!(source.contains("record.position = snapped;"));
+    assert!(source.contains("record.variant = min(u32(random01(index, 67u, seed) * 4.0), 3u);"));
     assert!(source.contains("record.normal = select("));
 }
 

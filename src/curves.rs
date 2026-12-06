@@ -34,9 +34,15 @@ pub const DEFAULT_WIDTH: f32 = 0.5;
 /// rasterisation scan an unbounded area.
 pub const MAX_WIDTH: f32 = 32.0;
 
-/// Leaf voxels generated per voxel of control-polygon length. The GPU turns
-/// these counts into instanced leaf voxels; the CPU only derives the budget.
-pub const LEAVES_PER_VOXEL: f32 = 2.4;
+/// Pixel-art leaf card size in whole voxels. Mirrors `LEAF_WIDTH` and
+/// `LEAF_HEIGHT` in `leaves.wgsl`; bit 0 of a leaf's variant transposes them.
+pub const LEAF_CARD_WIDTH: u32 = 3;
+pub const LEAF_CARD_HEIGHT: u32 = 5;
+
+/// Leaf cards generated per voxel of control-polygon length. Each card covers
+/// `LEAF_CARD_WIDTH * LEAF_CARD_HEIGHT` voxels, so this is about one seventh of
+/// the old one-voxel-leaf count and roughly twice its total green area.
+pub const LEAVES_PER_VOXEL: f32 = 5.25 / (LEAF_CARD_WIDTH * LEAF_CARD_HEIGHT) as f32;
 
 /// Hard cap on the leaves generated for one spline node, so a pathological
 /// control polygon cannot explode the leaf budget.
@@ -1102,11 +1108,11 @@ mod tests {
     fn leaf_counts_scale_with_length_and_are_capped() {
         let short = Curve::new(vec![
             point(0.0, 0.0, 20.0, Material::Orb),
-            point(2.0, 0.0, 20.0, Material::Orb),
+            point(20.0, 0.0, 20.0, Material::Orb),
         ]);
         let long = Curve::new(vec![
             point(0.0, 0.0, 20.0, Material::Orb),
-            point(1000.0, 0.0, 20.0, Material::Orb),
+            point(8000.0, 0.0, 20.0, Material::Orb),
         ]);
         assert!(short.leaf_count(false) > 0);
         assert!(long.leaf_count(false) > short.leaf_count(false));

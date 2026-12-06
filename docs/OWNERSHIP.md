@@ -9,7 +9,8 @@ This is a small single-maintainer prototype unless maintainers are later added t
 | Demo world and materials | Owners of `src/world.rs` and `src/textures.rs` |
 | Material 3D texture assets | Owners of `assets/textures/` and `tools/generate_textures.py` |
 | Placed objects and object templates | Owners of `src/objects.rs`, `src/object_defs.rs` and `src/shaders/opaque.wgsl` |
-| Curves and spline rasterisation | Owners of `src/curves.rs` and `src/shaders/curves.wgsl` |
+| Curves, spline hierarchy and rasterisation | Owners of `src/curves.rs` and `src/shaders/curves.wgsl` |
+| Procedural tree generation | Owners of `src/trees.rs` |
 | GPU window lifecycle, synchronization, and public renderer API | Owners of `src/gpu.rs` and `src/main.rs` |
 | GPU render-pass encoding | Owners of `src/gpu/passes.rs` |
 | GPU buffers, textures, bind groups, and chunk/object resources | Owners of `src/gpu/resources.rs` |

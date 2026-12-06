@@ -12,7 +12,7 @@ use glam::{Vec2, Vec3};
 use winit::window::Window;
 
 use voxel25d::camera::Camera;
-use voxel25d::curves::CurveWorld;
+use voxel25d::curves::CurveTree;
 use voxel25d::objects::ObjectWorld;
 use voxel25d::profile::{FrameHistory, FrameSample};
 use voxel25d::projection::{Projection, gpu_layer_origins};
@@ -263,7 +263,7 @@ impl Renderer {
         show_normals: bool,
         sun_direction: Vec3,
         objects: &ObjectWorld,
-        curves: &mut CurveWorld,
+        curves: &mut CurveTree,
         frame_history: &FrameHistory,
         show_debug: bool,
         show_graph: bool,

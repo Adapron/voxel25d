@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use glam::Vec2;
 
 use voxel25d::camera::Camera;
-use voxel25d::curves::{CurveVoxel, CurveWorld};
+use voxel25d::curves::{CurveTree, CurveVoxel};
 use voxel25d::objects::{ObjectType, ObjectWorld};
 use voxel25d::projection::Projection;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT};
@@ -473,7 +473,7 @@ impl Scene {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        curves: &mut CurveWorld,
+        curves: &mut CurveTree,
     ) -> bool {
         let revision = curves.revision();
         if revision == self.curve_revision {
@@ -690,8 +690,8 @@ mod tests {
         .into_iter()
         .map(|(x, y, z)| CurvePoint::new(Vec3::new(x, y, z), Material::Orb))
         .collect();
-        let mut world = CurveWorld::new();
-        world.add(Curve::new(points));
+        let mut world = CurveTree::new();
+        let node = world.add_root(Curve::new(points));
         let mut slots = CurveShadowSlots::default();
 
         let (first, _) = {
@@ -707,7 +707,7 @@ mod tests {
 
         let shift = Vec3::new(4.0, -2.0, 2.0);
         for point in 0..4 {
-            assert!(world.translate_point(0, point, shift));
+            assert!(world.translate_point(node, point, shift));
         }
         let (moved, first_new) = {
             let voxels = world.voxels();
@@ -729,7 +729,7 @@ mod tests {
 
         // Returning to the original pose must recover the exact same slots.
         for point in 0..4 {
-            assert!(world.translate_point(0, point, -shift));
+            assert!(world.translate_point(node, point, -shift));
         }
         let (returned, _) = {
             let voxels = world.voxels();

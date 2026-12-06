@@ -3,7 +3,8 @@
 //! Controls: WASD / arrows move, mouse wheel zooms, P toggles pixel snapping,
 //! N toggles the normal overlay, F3 toggles the frame graph, F4 toggles the
 //! debug panel, `,` / `.` move its focus layer, `[` / `]` rotate the sun, R
-//! toggles shadow reception on the tumbling cube, Esc quits.
+//! toggles shadow reception on the tumbling cube, `Z` / `X` sway the trunk of
+//! the procedural demo tree (its limbs follow), Esc quits.
 
 mod gpu;
 
@@ -24,13 +25,14 @@ use winit::window::{Window, WindowId};
 
 use gpu::{DEFAULT_SHADOW_COLUMNS_PER_FRAME, Renderer};
 use voxel25d::camera::Camera;
-use voxel25d::curves::{Curve, CurvePoint, CurveWorld};
+use voxel25d::curves::{CurveNodeId, CurveTree};
 use voxel25d::object_defs;
 use voxel25d::objects::{Object, ObjectType, ObjectWorld};
 use voxel25d::profile::{CSV_HEADER, FrameHistory, FrameSample, FrameStats, slowest};
 use voxel25d::projection::Projection;
 use voxel25d::sun::{ROTATE_STEP, Sun};
-use voxel25d::world::{self, Material};
+use voxel25d::trees::{self, OakConfig};
+use voxel25d::world;
 
 /// Camera speed in voxels per second at zoom 1.
 const MOVE_SPEED: f32 = 30.0;
@@ -44,53 +46,18 @@ const PIXELS_PER_NOTCH: f32 = 40.0;
 /// floating and `Q` can lower it into the terrain to show depth occlusion.
 const DEMO_SPHERE_BASE_LAYER: u32 = 64;
 
-/// Builds the demo curves and returns the world plus the index of the curve whose
-/// middle control point `Z`/`X` move at runtime.
-fn demo_curves(centre: Vec2) -> (CurveWorld, usize) {
-    // A rising helix whose control points alternate materials and widths, so
-    // each voxel takes the nearest control point's material and the width lerps
-    // along the curve.
-    let materials = [Material::Orb, Material::Stone, Material::Grass];
-    let mut helix = Vec::with_capacity(14);
-    for i in 0..14 {
-        let t = i as f32 / 13.0;
-        let angle = t * std::f32::consts::TAU * 2.0;
-        let radius = 11.0 + 3.0 * (t * std::f32::consts::TAU).sin();
-        let width = 0.5 + 3.0 * (0.5 + 0.5 * (t * std::f32::consts::TAU).sin());
-        helix.push(
-            CurvePoint::new(
-                Vec3::new(
-                    centre.x + radius * angle.cos(),
-                    centre.y + radius * angle.sin(),
-                    46.0 + t * 46.0,
-                ),
-                materials[i % materials.len()],
-            )
-            .with_width(width),
-        );
-    }
-
-    // A sweeping arc off to one side that tapers from thin to thick.
-    let arc = (0..7)
-        .map(|i| {
-            let t = i as f32 / 6.0;
-            let angle = std::f32::consts::PI * (0.15 + 0.7 * t);
-            CurvePoint::new(
-                Vec3::new(
-                    centre.x + 16.0 + 14.0 * angle.cos(),
-                    centre.y + 16.0 + 14.0 * angle.sin(),
-                    34.0 + 8.0 * (t * std::f32::consts::TAU).sin(),
-                ),
-                Material::Grass,
-            )
-            .with_width(0.5 + 3.5 * t)
-        })
-        .collect();
-
-    let mut curves = CurveWorld::new();
-    let demo = curves.add(Curve::new(helix));
-    curves.add(Curve::new(arc));
-    (curves, demo)
+/// Builds the procedural demo oak at the chunk centre and returns the tree plus
+/// the trunk node and control point that `Z`/`X` sway at runtime.
+fn demo_tree(centre: Vec2, scale: f32) -> (CurveTree, CurveNodeId, usize) {
+    let base = Vec3::new(centre.x, centre.y, world::MAX_TERRAIN_HEIGHT as f32);
+    let config = OakConfig {
+        scale,
+        ..OakConfig::default()
+    };
+    let tree = trees::oak(base, &config);
+    let trunk = *tree.roots().first().expect("the oak always has a trunk");
+    let demo_point = tree.curve(trunk).map(|curve| curve.len()).unwrap_or(0) / 2;
+    (tree, trunk, demo_point)
 }
 
 struct FrameProfiler {
@@ -245,8 +212,9 @@ struct App {
     spinning_object: usize,
     /// Accumulated seconds driving the tumbling rotation.
     rotation_time: f32,
-    curves: CurveWorld,
-    demo_curve: usize,
+    curves: CurveTree,
+    /// Trunk node swayed by `Z`/`X` at runtime, and the control point to move.
+    demo_branch: CurveNodeId,
     demo_curve_point: usize,
     snap: bool,
     show_normals: bool,
@@ -289,16 +257,18 @@ impl App {
         vsync: bool,
         show_graph: bool,
         frame_logger: Option<FrameLogger>,
+        tree_scale: f32,
     ) -> Self {
         // The world is infinite, so start at the centre of chunk (0, 0).
         let centre = Vec2::new(world::CHUNK_SIZE as f32, world::CHUNK_SIZE as f32) * 0.5;
         let sphere = ObjectType::from_name(object_defs::SPHERE).expect("sphere must be registered");
         let [sphere_w, sphere_h, _] = sphere.dimensions();
         let mut objects = ObjectWorld::new();
+        // Keep the sphere clear of the demo tree, which stands at the centre.
         objects.add(Object::new(
             sphere,
             Vec3::new(
-                centre.x - (sphere_w / 2) as f32,
+                centre.x - 26.0 - (sphere_w / 2) as f32,
                 centre.y - (sphere_h / 2) as f32,
                 DEMO_SPHERE_BASE_LAYER as f32,
             ),
@@ -311,12 +281,7 @@ impl App {
             ObjectType::from_name("cylinder").expect("cylinder must be registered"),
             Vec3::new(20.0, 0.0, 64.0),
         ));
-        let (curves, demo_curve) = demo_curves(centre);
-        let demo_curve_point = curves
-            .curves()
-            .get(demo_curve)
-            .map(|curve| curve.len() / 2)
-            .unwrap_or(0);
+        let (curves, demo_branch, demo_curve_point) = demo_tree(centre, tree_scale);
         Self {
             window: None,
             renderer: None,
@@ -327,7 +292,7 @@ impl App {
             spinning_object,
             rotation_time: 0.0,
             curves,
-            demo_curve,
+            demo_branch,
             demo_curve_point,
             snap: true,
             show_normals,
@@ -510,14 +475,14 @@ impl ApplicationHandler for App {
                                     "GPU 2.5D voxel renderer - cube receives shadows {mode}"
                                 ));
                             }
-                            // Mutate a demo curve control point at runtime; the
-                            // renderer re-rasterises it on the next frame.
+                            // Sway the demo tree's trunk at runtime; every limb
+                            // follows because it is attached to the trunk spline.
                             if code == KeyCode::KeyZ || code == KeyCode::KeyX {
                                 let delta = if code == KeyCode::KeyZ { 1.0 } else { -1.0 };
                                 self.curves.translate_point(
-                                    self.demo_curve,
+                                    self.demo_branch,
                                     self.demo_curve_point,
-                                    Vec3::new(0.0, 0.0, delta * 2.0),
+                                    Vec3::new(delta * 1.5, 0.0, 0.0),
                                 );
                             }
                             self.keys.insert(code);
@@ -647,6 +612,7 @@ fn main() {
     let mut show_graph = false;
     let mut frame_log: Option<FrameLogTarget> = None;
     let mut frame_top = 5usize;
+    let mut tree_scale = 1.0f32;
     let args = std::env::args().skip(1);
     for arg in args {
         if let Some(value) = arg.strip_prefix("--profile=") {
@@ -707,6 +673,14 @@ fn main() {
                     std::process::exit(2);
                 }
             }
+        } else if let Some(value) = arg.strip_prefix("--tree-scale=") {
+            match value.parse::<f32>() {
+                Ok(value) if value.is_finite() && value > 0.0 => tree_scale = value,
+                _ => {
+                    eprintln!("invalid --tree-scale: {value}");
+                    std::process::exit(2);
+                }
+            }
         } else {
             eprintln!("unknown argument: {arg}");
             std::process::exit(2);
@@ -741,6 +715,7 @@ fn main() {
         vsync,
         show_graph,
         frame_logger,
+        tree_scale,
     );
     let run_result = event_loop.run_app(&mut app);
     // Print the frame-log summary on every exit path, including Esc/close.

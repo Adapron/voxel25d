@@ -29,7 +29,8 @@ cargo run -- --profile=5 --width=1280 --height=720
 ```
 
 Add `--normals` to start with the normal overlay enabled (it can be toggled
-at runtime with `N`).
+at runtime with `N`). `--tree-scale=<factor>` scales the procedural demo oak
+(default `1.0`, e.g. `--tree-scale=0.5`).
 
 Present mode is chosen automatically: `Mailbox` or `Immediate` when available
 (uncapped, which is best for profiling), otherwise `Fifo`. Pass `--vsync` to
@@ -220,7 +221,7 @@ shadow pacing/queue logic in `shadows.rs` rather than growing `gpu.rs`.
 | `W A S D`/arrows  | Move camera (constant on-screen speed at any zoom)  |
 | Mouse wheel       | Zoom (limits 0.4x to 4x)                            |
 | `E` / `Q`         | Raise / lower the demo sphere by one layer          |
-| `Z` / `X`         | Raise / lower a demo curve control point (runtime mutation) |
+| `Z` / `X`         | Sway the demo tree's trunk; its limbs follow the spline |
 | `P`               | Toggle pixel snapping (on by default), for comparing shimmer |
 | `N`               | Toggle the normal overlay                           |
 | `F3`              | Toggle the frame-time graph                         |
@@ -345,13 +346,21 @@ The sphere demo (`object_defs::SPHERE`, radius 5, `Orb` material) keeps its
 identity orientation; `E`/`Q` move it up/down, letting the depth buffer occlude
 it against the terrain as it is lowered into the ground.
 
-## Curves
+## Curves and trees
 
 A curve is a sequence of control points, each carrying a material and a width:
 `CurvePoint { position, material, width }` in `src/curves.rs`. Positions and
-widths are mutable at runtime (`CurveWorld::set_position` / `translate_point` /
+widths are mutable at runtime (`CurveTree::set_position` / `translate_point` /
 `set_width`), so a curve can be reshaped without rebuilding any GPU resource by
 hand.
+
+`CurveTree` arranges curves into a parent/child hierarchy. Each node owns a
+`Curve` whose control points are expressed in a `CurveFrame` attached at a
+normalised parameter `t` (`Attachment`) on its parent's spline, with local `+z`
+along the parent tangent. Reshaping or translating a parent therefore carries
+its whole subtree; root nodes have no parent and behave exactly like
+independent curves. World curves are resolved parents-first (node index order is
+always topological), so a child never needs its own update step.
 
 `Curve::rasterize` evaluates the points as a **clamped uniform cubic B-spline**:
 the first and last control points are repeated so the curve starts and ends
@@ -376,17 +385,20 @@ result is snapped onto the existing voxel lattice:
 Only opaque materials are emitted (`Air` and translucent materials such as
 `Water` are dropped), so curves never need the transparent pass.
 
-`CurveWorld` caches the rasterised voxels and only rebuilds them when a control
+`CurveTree` caches the rasterised voxels and only rebuilds them when a control
 point changes; a revision counter lets the renderer skip re-uploading an
 unchanged frame. The renderer uploads one 48-byte record per curve voxel
 (`x, y, layer, material, normal, texture`) and draws **one instanced call** for
-all curves. Every
-voxel is drawn as a quad covering exactly that voxel's footprint on its layer, so
-it shares the per-layer origin, scale and pixel snapping of the opaque voxel
-pass. `src/shaders/curves.wgsl` `discard`s translucent and Air
-materials, matching the "curves are opaque only" rule. The demo helix varies
-both material and width along the curve and `Z`/`X` move its middle point
-up/down, showing the re-rasterisation.
+all curves. Every voxel is drawn as a quad covering exactly that voxel's
+footprint on its layer, so it shares the per-layer origin, scale and pixel
+snapping of the opaque voxel pass. `src/shaders/curves.wgsl` `discard`s
+translucent and Air materials, matching the "curves are opaque only" rule.
+
+The demo scene is a procedural oak from `src/trees.rs`: deterministic branches
+only (no leaves) grown from a fixed seed, with `OakConfig::scale` exposed as
+`--tree-scale=<factor>`. The generator uses a small seeded PRNG and ordered
+iteration, so the same config always produces the same tree across sessions;
+`Z`/`X` sway the trunk's middle control point and every attached limb follows.
 
 ## Surface normals and shading
 

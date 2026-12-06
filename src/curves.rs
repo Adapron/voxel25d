@@ -9,9 +9,14 @@
 //! disc, giving the curve a smooth thickness. Transparent materials are never
 //! emitted, so a curve only ever draws opaque voxels.
 //!
+//! A [`CurveTree`] arranges curves into a parent/child hierarchy. Each node's
+//! control points live in an [`Attachment`] frame on its parent's spline, so a
+//! moved or reshaped parent carries its whole subtree. Root nodes have no parent
+//! and behave exactly like independent curves.
+//!
 //! The renderer uploads the rasterised voxels and draws them with the same
 //! per-layer projection and pixel snapping as terrain and objects. Control point
-//! positions and widths are mutable at runtime; [`CurveWorld`] caches the
+//! positions and widths are mutable at runtime; [`CurveTree`] caches the
 //! rasterised voxels and only rebuilds them when a curve changes.
 
 use std::collections::HashSet;
@@ -87,7 +92,7 @@ pub struct CurveVoxel {
     pub normal: [f32; 3],
     /// Repeating-texture coordinate, in whole voxel units of the segment frame.
     pub texture: [i32; 3],
-    /// Index of the owning curve in [`CurveWorld`], stamped after rasterising.
+    /// Index of the owning node in [`CurveTree`], stamped after rasterising.
     pub curve: u32,
     /// Control-point span that brackets this voxel; together with `texture` it
     /// gives the voxel a stable identity across re-rasterisation.
@@ -119,7 +124,7 @@ impl Curve {
         &self.points
     }
 
-    /// Mutable control points. Callers must refresh the owning [`CurveWorld`]
+    /// Mutable control points. Callers must refresh the owning [`CurveTree`]
     /// (or use its mutating helpers) so the cached voxels are rebuilt.
     pub fn points_mut(&mut self) -> &mut [CurvePoint] {
         &mut self.points
@@ -213,6 +218,53 @@ impl Curve {
     /// Number of cubic segments in the evaluated spline.
     pub fn segment_count(&self) -> usize {
         self.control_positions().len().saturating_sub(3)
+    }
+
+    /// Evaluates the spline at a normalised parameter `t` in `[0, 1]`.
+    ///
+    /// Unlike [`Curve::sample`], which takes a segment index, this spans the
+    /// whole curve. `t == 0` is the first control point and `t == 1` the last.
+    pub fn evaluate(&self, t: f32) -> Option<Vec3> {
+        let control = self.control_positions();
+        let segments = segment_count(control.len())?;
+        let scaled = sanitise_parameter(t) * segments as f32;
+        let segment = (scaled.floor() as usize).min(segments - 1);
+        let local = (scaled - segment as f32).clamp(0.0, 1.0);
+        Some(bspline_point(&control, segment, local))
+    }
+
+    /// Normalised tangent of the spline at a normalised parameter `t`.
+    ///
+    /// The clamped cubic B-spline has a zero derivative at its exact endpoints,
+    /// so degenerate derivatives fall back to the segment chord. Returns `None`
+    /// only for an empty curve.
+    pub fn tangent(&self, t: f32) -> Option<Vec3> {
+        let control = self.control_positions();
+        let segments = segment_count(control.len())?;
+        let scaled = sanitise_parameter(t) * segments as f32;
+        let segment = (scaled.floor() as usize).min(segments - 1);
+        let local = (scaled - segment as f32).clamp(0.0, 1.0);
+        let derivative = bspline_derivative(&control, segment, local);
+        if derivative.length_squared() > 1e-8 {
+            return Some(derivative.normalize());
+        }
+        let chord = control[segment + 3] - control[segment];
+        (chord.length_squared() > 1e-8).then(|| chord.normalize())
+    }
+
+    /// Re-expresses the curve in another frame. Positions are mapped through
+    /// [`CurveFrame`]; materials and widths are unchanged.
+    pub fn transformed(&self, frame: &CurveFrame) -> Curve {
+        Curve::new(
+            self.points
+                .iter()
+                .map(|point| CurvePoint {
+                    position: frame.to_world(point.position),
+                    material: point.material,
+                    width: point.width,
+                })
+                .collect(),
+        )
     }
 
     /// Rasterises the curve onto whole voxels.
@@ -493,67 +545,349 @@ fn bspline_point(control: &[Vec3], segment: usize, t: f32) -> Vec3 {
     p0 * b0 + p1 * b1 + p2 * b2 + p3 * b3
 }
 
-/// The set of curves plus a cache of their rasterised voxels.
+/// Derivative of the uniform cubic B-spline with respect to its local `t`.
+fn bspline_derivative(control: &[Vec3], segment: usize, t: f32) -> Vec3 {
+    let p0 = control[segment];
+    let p1 = control[segment + 1];
+    let p2 = control[segment + 2];
+    let p3 = control[segment + 3];
+
+    let t2 = t * t;
+    let d0 = -(1.0 - t) * (1.0 - t) / 2.0;
+    let d1 = 1.5 * t2 - 2.0 * t;
+    let d2 = -1.5 * t2 + t + 0.5;
+    let d3 = 0.5 * t2;
+
+    p0 * d0 + p1 * d1 + p2 * d2 + p3 * d3
+}
+
+/// Clamps a normalised spline parameter into `[0, 1]`; non-finite becomes `0`.
+fn sanitise_parameter(t: f32) -> f32 {
+    if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Sanitises a roll angle: non-finite becomes `0`.
+fn sanitise_roll(roll: f32) -> f32 {
+    if roll.is_finite() { roll } else { 0.0 }
+}
+
+/// Identifier of a spline node in a [`CurveTree`].
+///
+/// Nodes are created in order and [`CurveTree::add_child`] only attaches to an
+/// existing node, so a child always has a larger index than its parent. Every
+/// tree walk that needs parents before children can therefore iterate node
+/// indices in ascending order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CurveNodeId(usize);
+
+impl CurveNodeId {
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Where and how a child spline attaches to its parent spline.
+///
+/// The attachment frame sits at parameter [`Attachment::t`] on the parent,
+/// with its local `+z` along the parent's tangent. The child's control points
+/// are expressed in that frame, so moving or deforming the parent moves and
+/// rotates the child with it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Attachment {
+    /// Normalised position along the parent spline, clamped into `[0, 1]`.
+    pub t: f32,
+    /// Roll around the parent tangent, in radians.
+    pub roll: f32,
+}
+
+impl Attachment {
+    /// Attaches at parameter `t` with no roll.
+    pub fn at(t: f32) -> Self {
+        Self {
+            t: sanitise_parameter(t),
+            roll: 0.0,
+        }
+    }
+
+    /// Sets the roll around the parent tangent, in radians.
+    pub fn with_roll(mut self, roll: f32) -> Self {
+        self.roll = sanitise_roll(roll);
+        self
+    }
+}
+
+/// A rigid coordinate frame anchored on a spline.
+///
+/// `origin` is the sample position and `z` the unit tangent, with `x` and `y`
+/// completing a right-handed basis fixed by a world reference. This is the
+/// frame a child spline's local control points live in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CurveFrame {
+    pub origin: Vec3,
+    pub x: Vec3,
+    pub y: Vec3,
+    pub z: Vec3,
+}
+
+impl CurveFrame {
+    /// The world frame: origin at zero, axes aligned with the world axes.
+    pub const IDENTITY: CurveFrame = CurveFrame {
+        origin: Vec3::ZERO,
+        x: Vec3::X,
+        y: Vec3::Y,
+        z: Vec3::Z,
+    };
+
+    /// Builds the attachment frame at parameter `t` on `curve`.
+    ///
+    /// Returns `None` for an empty curve. The zero tangent at a clamped
+    /// B-spline endpoint falls back to `+z`, matching a straight stem.
+    pub fn from_curve(curve: &Curve, t: f32, roll: f32) -> Option<Self> {
+        let origin = curve.evaluate(t)?;
+        let tangent = curve.tangent(t).unwrap_or(Vec3::Z);
+        Some(Self::from_origin_tangent(origin, tangent, roll))
+    }
+
+    /// Builds a frame from an origin and a tangent direction.
+    pub fn from_origin_tangent(origin: Vec3, tangent: Vec3, roll: f32) -> Self {
+        let z = if tangent.is_finite() && tangent.length_squared() > 1e-8 {
+            tangent.normalize()
+        } else {
+            Vec3::Z
+        };
+        // A fixed reference axis keeps the roll reproducible. When the tangent
+        // is parallel to it, use the next axis instead.
+        let reference = if z.dot(Vec3::X).abs() < 0.95 {
+            Vec3::X
+        } else {
+            Vec3::Z
+        };
+        let mut x = reference.cross(z).normalize_or_zero();
+        if x.length_squared() < 0.5 {
+            x = Vec3::Y.cross(z).normalize_or_zero();
+        }
+        let mut y = z.cross(x);
+        let roll = sanitise_roll(roll);
+        if roll != 0.0 {
+            let (s, c) = roll.sin_cos();
+            let rotated = x * c + y * s;
+            y = y * c - x * s;
+            x = rotated;
+        }
+        Self { origin, x, y, z }
+    }
+
+    /// Maps a local point into world space.
+    pub fn to_world(self, local: Vec3) -> Vec3 {
+        self.origin + self.to_world_direction(local)
+    }
+
+    /// Maps a local direction into world space (no translation).
+    pub fn to_world_direction(self, local: Vec3) -> Vec3 {
+        self.x * local.x + self.y * local.y + self.z * local.z
+    }
+
+    /// Maps a world point into this frame's local space.
+    pub fn to_local(self, world: Vec3) -> Vec3 {
+        self.to_local_direction(world - self.origin)
+    }
+
+    /// Maps a world direction into this frame's local space (no translation).
+    pub fn to_local_direction(self, world: Vec3) -> Vec3 {
+        Vec3::new(world.dot(self.x), world.dot(self.y), world.dot(self.z))
+    }
+}
+
+/// One spline in a [`CurveTree`].
+#[derive(Clone, Debug)]
+pub struct CurveNode {
+    /// Control points in the node's local frame: world space for a root, or
+    /// the parent's attachment frame for a child.
+    curve: Curve,
+    parent: Option<CurveNodeId>,
+    attachment: Option<Attachment>,
+    children: Vec<CurveNodeId>,
+}
+
+impl CurveNode {
+    /// Control points in the node's local frame.
+    pub fn curve(&self) -> &Curve {
+        &self.curve
+    }
+
+    /// Parent node, or `None` for a root.
+    pub fn parent(&self) -> Option<CurveNodeId> {
+        self.parent
+    }
+
+    /// Attachment to the parent, or `None` for a root.
+    pub fn attachment(&self) -> Option<Attachment> {
+        self.attachment
+    }
+
+    /// Direct child nodes, in creation order.
+    pub fn children(&self) -> &[CurveNodeId] {
+        &self.children
+    }
+}
+
+/// A forest of splines with parent/child attachments.
+///
+/// Each node owns a [`Curve`] in its parent's attachment frame. [`refresh`]
+/// resolves the world-space curve of every node top-down and rasterises it, so
+/// translating or reshaping a parent carries its whole subtree with it. Root
+/// nodes have no parent and behave exactly like the old independent curves.
+///
+/// [`refresh`]: CurveTree::refresh
 #[derive(Clone, Debug, Default)]
-pub struct CurveWorld {
-    curves: Vec<Curve>,
+pub struct CurveTree {
+    nodes: Vec<CurveNode>,
+    roots: Vec<CurveNodeId>,
     voxels: Vec<CurveVoxel>,
     dirty: bool,
     revision: u64,
 }
 
-impl CurveWorld {
+impl CurveTree {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Adds a curve and returns its index.
-    pub fn add(&mut self, curve: Curve) -> usize {
-        self.curves.push(curve);
+    /// Adds an independent root spline and returns its node id.
+    pub fn add_root(&mut self, curve: Curve) -> CurveNodeId {
+        let id = CurveNodeId(self.nodes.len());
+        self.nodes.push(CurveNode {
+            curve,
+            parent: None,
+            attachment: None,
+            children: Vec::new(),
+        });
+        self.roots.push(id);
         self.mark_dirty();
-        self.curves.len() - 1
+        id
     }
 
-    pub fn curves(&self) -> &[Curve] {
-        &self.curves
+    /// Adds a child spline attached to `parent` at `attachment`.
+    ///
+    /// Returns `None` when `parent` does not exist.
+    pub fn add_child(
+        &mut self,
+        parent: CurveNodeId,
+        attachment: Attachment,
+        curve: Curve,
+    ) -> Option<CurveNodeId> {
+        if parent.index() >= self.nodes.len() {
+            return None;
+        }
+        let id = CurveNodeId(self.nodes.len());
+        self.nodes.push(CurveNode {
+            curve,
+            parent: Some(parent),
+            attachment: Some(attachment),
+            children: Vec::new(),
+        });
+        self.nodes[parent.index()].children.push(id);
+        self.mark_dirty();
+        Some(id)
     }
 
-    /// Mutable access to a curve. Marks the voxel cache dirty.
-    pub fn curve_mut(&mut self, index: usize) -> Option<&mut Curve> {
-        self.mark_dirty();
-        self.curves.get_mut(index)
+    pub fn node(&self, id: CurveNodeId) -> Option<&CurveNode> {
+        self.nodes.get(id.index())
     }
 
-    /// Sets a control point position of curve `curve`. Marks the cache dirty.
-    pub fn set_position(&mut self, curve: usize, point: usize, position: Vec3) -> bool {
+    /// Mutable access to a node. Marks the voxel cache dirty.
+    pub fn node_mut(&mut self, id: CurveNodeId) -> Option<&mut CurveNode> {
         self.mark_dirty();
-        self.curves
-            .get_mut(curve)
-            .is_some_and(|c| c.set_position(point, position))
+        self.nodes.get_mut(id.index())
     }
 
-    /// Moves a control point of curve `curve`. Marks the cache dirty.
-    pub fn translate_point(&mut self, curve: usize, point: usize, delta: Vec3) -> bool {
-        self.mark_dirty();
-        self.curves
-            .get_mut(curve)
-            .is_some_and(|c| c.translate_point(point, delta))
+    /// Control points of a node in its local frame.
+    pub fn curve(&self, id: CurveNodeId) -> Option<&Curve> {
+        self.nodes.get(id.index()).map(CurveNode::curve)
     }
 
-    /// Sets a control point width of curve `curve`. Marks the cache dirty.
-    pub fn set_width(&mut self, curve: usize, point: usize, width: f32) -> bool {
+    /// Mutable control points of a node. Marks the voxel cache dirty.
+    pub fn curve_mut(&mut self, id: CurveNodeId) -> Option<&mut Curve> {
         self.mark_dirty();
-        self.curves
-            .get_mut(curve)
-            .is_some_and(|c| c.set_width(point, width))
+        self.nodes.get_mut(id.index()).map(|node| &mut node.curve)
+    }
+
+    pub fn nodes(&self) -> &[CurveNode] {
+        &self.nodes
+    }
+
+    /// Root node ids, in creation order.
+    pub fn roots(&self) -> &[CurveNodeId] {
+        &self.roots
     }
 
     pub fn len(&self) -> usize {
-        self.curves.len()
+        self.nodes.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.curves.is_empty()
+        self.nodes.is_empty()
+    }
+
+    /// Resolves a node's world-space curve by composing every ancestor frame.
+    pub fn world_curve(&self, id: CurveNodeId) -> Option<Curve> {
+        let node = self.nodes.get(id.index())?;
+        match node.parent {
+            None => Some(node.curve.clone()),
+            Some(parent) => {
+                let parent_curve = self.world_curve(parent)?;
+                let attachment = node.attachment?;
+                let frame = CurveFrame::from_curve(&parent_curve, attachment.t, attachment.roll)
+                    .unwrap_or(CurveFrame::IDENTITY);
+                Some(node.curve.transformed(&frame))
+            }
+        }
+    }
+
+    /// Sets a control point position of node `node`. Marks the cache dirty.
+    pub fn set_position(&mut self, node: CurveNodeId, point: usize, position: Vec3) -> bool {
+        self.mark_dirty();
+        self.nodes
+            .get_mut(node.index())
+            .is_some_and(|n| n.curve.set_position(point, position))
+    }
+
+    /// Moves a control point of node `node`. Marks the cache dirty.
+    pub fn translate_point(&mut self, node: CurveNodeId, point: usize, delta: Vec3) -> bool {
+        self.mark_dirty();
+        self.nodes
+            .get_mut(node.index())
+            .is_some_and(|n| n.curve.translate_point(point, delta))
+    }
+
+    /// Sets a control point width of node `node`. Marks the cache dirty.
+    pub fn set_width(&mut self, node: CurveNodeId, point: usize, width: f32) -> bool {
+        self.mark_dirty();
+        self.nodes
+            .get_mut(node.index())
+            .is_some_and(|n| n.curve.set_width(point, width))
+    }
+
+    /// Translates every control point of `node`, carrying its subtree along.
+    /// Non-finite deltas are ignored.
+    pub fn translate_branch(&mut self, node: CurveNodeId, delta: Vec3) -> bool {
+        if !delta.is_finite() {
+            return false;
+        }
+        self.mark_dirty();
+        match self.nodes.get_mut(node.index()) {
+            Some(node) => {
+                for point in node.curve.points_mut() {
+                    point.position += delta;
+                }
+                true
+            }
+            None => false,
+        }
     }
 
     /// Monotonic counter bumped on every mutation, so the renderer can skip
@@ -562,23 +896,42 @@ impl CurveWorld {
         self.revision
     }
 
-    /// Rebuilds the cached voxel list if any curve changed since the last call.
+    /// Rebuilds the cached voxel list if any node changed since the last call.
+    ///
+    /// World curves are resolved in node order, which is a valid topological
+    /// order because a parent is always created before its children.
     pub fn refresh(&mut self) {
         if !self.dirty {
             return;
         }
-        self.voxels.clear();
-        for (index, curve) in self.curves.iter().enumerate() {
-            let mut voxels = curve.rasterize();
-            for voxel in &mut voxels {
+        let mut world: Vec<Option<Curve>> = Vec::with_capacity(self.nodes.len());
+        let mut voxels = Vec::new();
+        for (index, node) in self.nodes.iter().enumerate() {
+            let world_curve = match node.parent {
+                None => node.curve.clone(),
+                Some(parent) => {
+                    let parent_curve = world
+                        .get(parent.index())
+                        .and_then(Option::as_ref)
+                        .expect("a node's parent is always created first");
+                    let attachment = node.attachment.unwrap_or_else(|| Attachment::at(0.0));
+                    let frame = CurveFrame::from_curve(parent_curve, attachment.t, attachment.roll)
+                        .unwrap_or(CurveFrame::IDENTITY);
+                    node.curve.transformed(&frame)
+                }
+            };
+            let mut node_voxels = world_curve.rasterize();
+            for voxel in &mut node_voxels {
                 voxel.curve = index as u32;
             }
-            self.voxels.extend(voxels);
+            voxels.extend(node_voxels);
+            world.push(Some(world_curve));
         }
+        self.voxels = voxels;
         self.dirty = false;
     }
 
-    /// Rasterised voxels of every curve, rebuilding the cache if needed.
+    /// Rasterised voxels of every node, rebuilding the cache if needed.
     pub fn voxels(&mut self) -> &[CurveVoxel] {
         self.refresh();
         &self.voxels
@@ -868,58 +1221,270 @@ mod tests {
     }
 
     #[test]
-    fn curve_world_flattens_and_caches_until_mutated() {
-        let mut world = CurveWorld::new();
-        let a = world.add(Curve::new(vec![
+    fn a_lone_root_reproduces_plain_curve_rasterisation() {
+        // The hierarchy must be a strict superset of the old flat curve set: a
+        // root with no parent rasterises exactly like the bare curve.
+        let curve = Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Orb),
+            point(10.0, 4.0, 24.0, Material::Grass),
+            point(20.0, -3.0, 28.0, Material::Stone),
+            point(30.0, 2.0, 32.0, Material::Orb),
+        ]);
+        let mut expected = curve.rasterize();
+        for voxel in &mut expected {
+            voxel.curve = 0;
+        }
+        let mut tree = CurveTree::new();
+        tree.add_root(curve);
+        assert_eq!(tree.voxels(), expected.as_slice());
+    }
+
+    #[test]
+    fn curve_tree_flattens_roots_and_caches_until_mutated() {
+        let mut tree = CurveTree::new();
+        let a = tree.add_root(Curve::new(vec![
             point(0.0, 0.0, 20.0, Material::Orb),
             point(10.0, 0.0, 20.0, Material::Orb),
         ]));
-        world.add(Curve::new(vec![
+        tree.add_root(Curve::new(vec![
             point(0.0, 20.0, 22.0, Material::Grass),
             point(10.0, 20.0, 22.0, Material::Grass),
         ]));
 
-        let first = world.voxels().to_vec();
+        let first = tree.voxels().to_vec();
         assert!(!first.is_empty());
-        // Unchanged curves reuse the cached voxels.
-        assert_eq!(world.voxels(), first.as_slice());
+        assert!(first.iter().any(|v| v.curve == a.index() as u32));
+        // Unchanged nodes reuse the cached voxels.
+        assert_eq!(tree.voxels(), first.as_slice());
 
         // Moving a control point changes the rasterisation.
-        assert!(world.set_position(a, 1, Vec3::new(10.0, 0.0, 40.0)));
-        let second = world.voxels().to_vec();
+        assert!(tree.set_position(a, 1, Vec3::new(10.0, 0.0, 40.0)));
+        let second = tree.voxels().to_vec();
         assert_ne!(first, second);
     }
 
     #[test]
-    fn curve_mut_marks_the_cache_dirty() {
-        let mut world = CurveWorld::new();
-        let index = world.add(Curve::new(vec![
+    fn curve_tree_mut_marks_the_cache_dirty() {
+        let mut tree = CurveTree::new();
+        let node = tree.add_root(Curve::new(vec![
             point(0.0, 0.0, 20.0, Material::Orb),
             point(10.0, 0.0, 20.0, Material::Orb),
         ]));
-        let before = world.voxels().to_vec();
-        if let Some(curve) = world.curve_mut(index) {
+        let before = tree.voxels().to_vec();
+        if let Some(curve) = tree.curve_mut(node) {
             curve.points_mut()[1].position.x = 30.0;
         }
-        assert_ne!(world.voxels(), before.as_slice());
+        assert_ne!(tree.voxels(), before.as_slice());
     }
 
     #[test]
     fn revision_only_changes_on_mutation() {
-        let mut world = CurveWorld::new();
-        assert_eq!(world.revision(), 0);
-        let index = world.add(Curve::new(vec![
+        let mut tree = CurveTree::new();
+        assert_eq!(tree.revision(), 0);
+        let node = tree.add_root(Curve::new(vec![
             point(0.0, 0.0, 20.0, Material::Orb),
             point(10.0, 0.0, 20.0, Material::Orb),
         ]));
-        assert_eq!(world.revision(), 1);
+        assert_eq!(tree.revision(), 1);
 
-        let _ = world.voxels();
-        let _ = world.voxels();
-        assert_eq!(world.revision(), 1, "reading voxels must not bump revision");
+        let _ = tree.voxels();
+        let _ = tree.voxels();
+        assert_eq!(tree.revision(), 1, "reading voxels must not bump revision");
 
-        assert!(world.translate_point(index, 0, Vec3::new(1.0, 0.0, 0.0)));
-        assert_eq!(world.revision(), 2);
+        assert!(tree.translate_point(node, 0, Vec3::new(1.0, 0.0, 0.0)));
+        assert_eq!(tree.revision(), 2);
+    }
+
+    #[test]
+    fn child_follows_parent_translation() {
+        let mut tree = CurveTree::new();
+        let trunk = tree.add_root(Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Dirt),
+            point(0.0, 0.0, 30.0, Material::Dirt),
+            point(0.0, 0.0, 40.0, Material::Dirt),
+            point(0.0, 0.0, 50.0, Material::Dirt),
+        ]));
+        let branch = tree
+            .add_child(
+                trunk,
+                Attachment::at(0.5),
+                Curve::new(vec![
+                    point(0.0, 0.0, 0.0, Material::Dirt),
+                    point(6.0, 0.0, 2.0, Material::Dirt),
+                    point(12.0, 0.0, 5.0, Material::Dirt),
+                    point(18.0, 0.0, 9.0, Material::Dirt),
+                ]),
+            )
+            .expect("child attaches");
+
+        let child_voxels = |tree: &mut CurveTree| -> HashSet<(i32, i32, u32)> {
+            tree.voxels()
+                .iter()
+                .filter(|v| v.curve == branch.index() as u32)
+                .map(|v| (v.x, v.y, v.layer))
+                .collect()
+        };
+        let before = child_voxels(&mut tree);
+        assert!(!before.is_empty());
+
+        let delta = Vec3::new(5.0, -3.0, 0.0);
+        assert!(tree.translate_branch(trunk, delta));
+        let after = child_voxels(&mut tree);
+        let shifted: HashSet<_> = after
+            .iter()
+            .map(|&(x, y, layer)| (x - 5, y + 3, layer))
+            .collect();
+        // The trunk is vertical, so a rigid translation carries the branch
+        // without changing its orientation; the snapped voxels shift exactly.
+        assert_eq!(before, shifted);
+    }
+
+    #[test]
+    fn child_follows_parent_deformation() {
+        let mut tree = CurveTree::new();
+        let trunk = tree.add_root(Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Dirt),
+            point(0.0, 0.0, 30.0, Material::Dirt),
+            point(0.0, 0.0, 40.0, Material::Dirt),
+            point(0.0, 0.0, 50.0, Material::Dirt),
+        ]));
+        let branch = tree
+            .add_child(
+                trunk,
+                Attachment::at(0.5),
+                Curve::new(vec![
+                    point(0.0, 0.0, 0.0, Material::Dirt),
+                    point(6.0, 0.0, 2.0, Material::Dirt),
+                    point(12.0, 0.0, 5.0, Material::Dirt),
+                    point(18.0, 0.0, 9.0, Material::Dirt),
+                ]),
+            )
+            .expect("child attaches");
+        let before = tree.world_curve(branch).expect("world curve");
+
+        // Bend the trunk above the attachment: the branch must move with it.
+        assert!(tree.set_position(trunk, 2, Vec3::new(9.0, 0.0, 40.0)));
+        let after = tree.world_curve(branch).expect("world curve");
+        assert_ne!(before.points(), after.points());
+    }
+
+    #[test]
+    fn grandchild_composes_attachments() {
+        let mut tree = CurveTree::new();
+        let trunk = tree.add_root(Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Dirt),
+            point(0.0, 0.0, 30.0, Material::Dirt),
+            point(0.0, 0.0, 40.0, Material::Dirt),
+            point(0.0, 0.0, 50.0, Material::Dirt),
+        ]));
+        let limb = tree
+            .add_child(
+                trunk,
+                Attachment::at(0.7),
+                Curve::new(vec![
+                    point(0.0, 0.0, 0.0, Material::Dirt),
+                    point(8.0, 0.0, 1.0, Material::Dirt),
+                    point(15.0, 0.0, 3.0, Material::Dirt),
+                    point(20.0, 0.0, 6.0, Material::Dirt),
+                ]),
+            )
+            .expect("limb attaches");
+        let twig = tree
+            .add_child(
+                limb,
+                Attachment::at(0.8),
+                Curve::new(vec![
+                    point(0.0, 0.0, 0.0, Material::Dirt),
+                    point(0.0, 5.0, 2.0, Material::Dirt),
+                    point(0.0, 10.0, 4.0, Material::Dirt),
+                    point(0.0, 14.0, 7.0, Material::Dirt),
+                ]),
+            )
+            .expect("twig attaches");
+
+        let before = tree.world_curve(twig).expect("world curve");
+        let delta = Vec3::new(-6.0, 4.0, 2.0);
+        assert!(tree.translate_branch(trunk, delta));
+        let after = tree.world_curve(twig).expect("world curve");
+        // Every ancestor frame translated rigidly, so the twig translates too.
+        for (before, after) in before.points().iter().zip(after.points()) {
+            assert!(close(before.position + delta, after.position));
+        }
+    }
+
+    #[test]
+    fn roots_are_independent() {
+        let mut tree = CurveTree::new();
+        let moved = tree.add_root(Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Orb),
+            point(10.0, 0.0, 20.0, Material::Orb),
+        ]));
+        let fixed = tree.add_root(Curve::new(vec![
+            point(0.0, 20.0, 22.0, Material::Grass),
+            point(10.0, 20.0, 22.0, Material::Grass),
+        ]));
+        let fixed_before = tree.world_curve(fixed).expect("world curve");
+        assert!(tree.translate_branch(moved, Vec3::new(7.0, 1.0, 1.0)));
+        let fixed_after = tree.world_curve(fixed).expect("world curve");
+        assert_eq!(fixed_before.points(), fixed_after.points());
+    }
+
+    #[test]
+    fn attachment_rejects_a_missing_parent() {
+        let mut tree = CurveTree::new();
+        let result = tree.add_child(
+            CurveNodeId(0),
+            Attachment::at(0.5),
+            Curve::new(vec![point(0.0, 0.0, 0.0, Material::Dirt)]),
+        );
+        assert!(result.is_none());
+        assert!(tree.is_empty());
+    }
+
+    #[test]
+    fn evaluate_spans_the_whole_curve() {
+        let curve = Curve::new(vec![
+            point(0.0, 0.0, 10.0, Material::Orb),
+            point(10.0, 0.0, 10.0, Material::Orb),
+            point(0.0, 0.0, 20.0, Material::Orb),
+            point(10.0, 0.0, 20.0, Material::Orb),
+        ]);
+        assert!(close(
+            curve.evaluate(0.0).unwrap(),
+            Vec3::new(0.0, 0.0, 10.0)
+        ));
+        assert!(close(
+            curve.evaluate(1.0).unwrap(),
+            Vec3::new(10.0, 0.0, 20.0)
+        ));
+        let tangent = curve.tangent(0.5).expect("tangent");
+        assert!((tangent.length() - 1.0).abs() < 1e-4);
+        assert!(Curve::new(Vec::new()).evaluate(0.5).is_none());
+    }
+
+    #[test]
+    fn attachment_frame_is_orthonormal() {
+        let frame = CurveFrame::from_origin_tangent(
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::new(0.2, -0.1, 1.0),
+            0.7,
+        );
+        for axis in [frame.x, frame.y, frame.z] {
+            assert!((axis.length() - 1.0).abs() < 1e-4);
+        }
+        assert!(frame.x.dot(frame.y).abs() < 1e-4);
+        assert!(frame.y.dot(frame.z).abs() < 1e-4);
+        assert!(frame.z.dot(frame.x).abs() < 1e-4);
+        assert!(close(frame.x.cross(frame.y), frame.z));
+
+        let local = Vec3::new(1.5, -2.0, 0.25);
+        let round_trip = frame.to_local(frame.to_world(local));
+        assert!(close(local, round_trip));
+        // A vertical tangent still yields a usable frame (the common trunk
+        // case).
+        let vertical = CurveFrame::from_origin_tangent(Vec3::ZERO, Vec3::Z, 0.0);
+        assert!((vertical.z - Vec3::Z).length() < 1e-4);
+        assert!(vertical.x.length() > 0.5);
     }
 
     #[test]
@@ -1049,17 +1614,17 @@ mod tests {
     }
 
     #[test]
-    fn width_mutation_through_world_marks_dirty() {
-        let mut world = CurveWorld::new();
-        let index = world.add(Curve::new(vec![
+    fn width_mutation_through_tree_marks_dirty() {
+        let mut tree = CurveTree::new();
+        let node = tree.add_root(Curve::new(vec![
             point(0.0, 0.0, 20.0, Material::Orb),
             point(10.0, 0.0, 20.0, Material::Orb),
         ]));
-        let before = world.voxels().len();
-        let revision = world.revision();
-        assert!(world.set_width(index, 0, 4.0));
-        assert_eq!(world.revision(), revision + 1);
-        assert!(world.voxels().len() > before);
-        assert!(!world.set_width(99, 0, 4.0));
+        let before = tree.voxels().len();
+        let revision = tree.revision();
+        assert!(tree.set_width(node, 0, 4.0));
+        assert_eq!(tree.revision(), revision + 1);
+        assert!(tree.voxels().len() > before);
+        assert!(!tree.set_width(CurveNodeId(99), 0, 4.0));
     }
 }

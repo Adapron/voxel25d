@@ -12,4 +12,5 @@ pub mod projection;
 pub mod shadows;
 pub mod sun;
 pub mod textures;
+pub mod trees;
 pub mod world;

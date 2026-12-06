@@ -17,8 +17,8 @@ Make existing functionality robust enough to support a real world.
 
 Milestone 2
 Procedural vegetation
-- [ ] Tree generation from splines
-- [ ] Branch generation
+- [x] Tree generation from splines
+- [x] Branch generation
 - [ ] Leaf generation
 - [ ] Grass generation
 - [ ] Vegetation instancing / batching

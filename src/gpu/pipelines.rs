@@ -13,6 +13,8 @@ pub(super) struct Shaders {
     pub blit: wgpu::ShaderModule,
     pub curve: wgpu::ShaderModule,
     pub curve_raster: wgpu::ShaderModule,
+    pub leaf: wgpu::ShaderModule,
+    pub leaf_generate: wgpu::ShaderModule,
     pub shadow: wgpu::ShaderModule,
     pub shadow_objects: wgpu::ShaderModule,
     pub shadow_harvest: wgpu::ShaderModule,
@@ -56,6 +58,16 @@ impl Shaders {
             label: Some("curve raster shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/curves_raster.wgsl").into()),
         });
+        let leaf_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("leaf shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/leaves.wgsl").into()),
+        });
+        let leaf_generate_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("leaf generate shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../shaders/leaves_generate.wgsl").into(),
+            ),
+        });
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shadow shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/shadows.wgsl").into()),
@@ -85,6 +97,8 @@ impl Shaders {
             blit: blit_shader,
             curve: curve_shader,
             curve_raster: curve_raster_shader,
+            leaf: leaf_shader,
+            leaf_generate: leaf_generate_shader,
             shadow: shadow_shader,
             shadow_objects: shadow_objects_shader,
             shadow_harvest: shadow_harvest_shader,
@@ -103,6 +117,10 @@ pub(super) struct BindLayouts {
     pub curve: wgpu::BindGroupLayout,
     /// Group 0 of the GPU curve rasteriser.
     pub curve_raster: wgpu::BindGroupLayout,
+    /// Group 0 of the leaf voxel render pass.
+    pub leaf: wgpu::BindGroupLayout,
+    /// Group 0 of the GPU leaf generator.
+    pub leaf_generate: wgpu::BindGroupLayout,
     /// Group 0 of the rotation compute pass: one object type's original
     /// material and normal volumes.
     pub rotate_source: wgpu::BindGroupLayout,
@@ -387,6 +405,60 @@ impl BindLayouts {
                     storage(9, false),
                 ],
             });
+        // Leaf render pass, group 0: shared globals/origins, generated leaf
+        // voxels and the active shadow mask.
+        let leaf_vertex_uniform = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let leaf_vertex_storage = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let leaf_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("leaf render layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                leaf_vertex_uniform(1),
+                leaf_vertex_storage(2),
+                leaf_vertex_storage(3),
+                leaf_vertex_uniform(4),
+            ],
+        });
+        // Leaf generator, group 0: control points, per-node leaf slices, the
+        // output instance buffer and its indirect arguments.
+        let leaf_generate_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("leaf generate layout"),
+                entries: &[
+                    uniform(0),
+                    storage(1, true),
+                    storage(2, true),
+                    storage(3, false),
+                    storage(4, false),
+                ],
+            });
         // Rotation compute pass, group 0: read the original type volume.
         let rotate_source_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -504,6 +576,8 @@ impl BindLayouts {
             volume: volume_bind_layout,
             curve: curve_bind_layout,
             curve_raster: curve_raster_layout,
+            leaf: leaf_layout,
+            leaf_generate: leaf_generate_layout,
             rotate_source: rotate_source_layout,
             rotate_dest: rotate_dest_layout,
             harvest: harvest_layout,
@@ -521,6 +595,9 @@ pub(super) struct Pipelines {
     pub curve_raster_clear: wgpu::ComputePipeline,
     pub curve_raster: wgpu::ComputePipeline,
     pub curve_indirect: wgpu::ComputePipeline,
+    pub leaf: wgpu::RenderPipeline,
+    pub leaf_generate: wgpu::ComputePipeline,
+    pub leaf_indirect: wgpu::ComputePipeline,
     pub compute: wgpu::ComputePipeline,
     pub rotate: wgpu::ComputePipeline,
     pub text: wgpu::RenderPipeline,
@@ -715,6 +792,67 @@ impl Pipelines {
         let curve_raster_clear = curve_compute("curve clear keys pipeline", "cs_clear_curve_keys");
         let curve_raster = curve_compute("curve raster pipeline", "cs_rasterize_curves");
         let curve_indirect = curve_compute("curve indirect pipeline", "cs_curve_indirect");
+
+        let leaf_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("leaf pipeline layout"),
+            bind_group_layouts: &[Some(&layouts.leaf)],
+            immediate_size: 0,
+        });
+        let leaf_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("leaf pipeline"),
+            layout: Some(&leaf_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shaders.leaf,
+                entry_point: Some("vs_leaves"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shaders.leaf,
+                entry_point: Some("fs_leaves"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None, // opaque voxel quads
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            // Leaves draw last in the opaque pass so a card wins a same-layer
+            // tie against the branch voxel it grows from. They write depth so
+            // translucent terrain still blends against them.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let leaf_generate_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("leaf generate pipeline layout"),
+                bind_group_layouts: &[Some(&layouts.leaf_generate)],
+                immediate_size: 0,
+            });
+        let leaf_compute = |label, entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&leaf_generate_pipeline_layout),
+                module: &shaders.leaf_generate,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let leaf_generate = leaf_compute("leaf generate pipeline", "cs_generate_leaves");
+        let leaf_indirect = leaf_compute("leaf indirect pipeline", "cs_leaf_indirect");
         let text_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("text bind layout"),
             entries: &[
@@ -941,6 +1079,9 @@ impl Pipelines {
             curve_raster_clear,
             curve_raster,
             curve_indirect,
+            leaf: leaf_pipeline,
+            leaf_generate,
+            leaf_indirect,
             compute: compute_pipeline,
             rotate: rotate_pipeline,
             text: text_pipeline,

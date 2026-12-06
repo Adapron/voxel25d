@@ -30,7 +30,9 @@ cargo run -- --profile=5 --width=1280 --height=720
 
 Add `--normals` to start with the normal overlay enabled (it can be toggled
 at runtime with `N`). `--tree-scale=<factor>` scales the procedural demo oak
-(default `1.0`, e.g. `--tree-scale=0.5`).
+(default `3.0`, e.g. `--tree-scale=1.0`). `--leaf-density=<factor>` scales the
+per-node leaf budget (default `1.5`, the tuned foliage amount; `0` disables
+leaves, and values are clamped to `[0, 8]`).
 
 Present mode is chosen automatically: `Mailbox` or `Immediate` when available
 (uncapped, which is best for profiling), otherwise `Fifo`. Pass `--vsync` to
@@ -405,8 +407,27 @@ and pixel snapping of the opaque voxel pass; `src/shaders/curves.wgsl`
 rule. Moving one control point therefore uploads control points and rebuilds
 voxels on the GPU instead of re-uploading the whole spline.
 
-The demo scene is a procedural oak from `src/trees.rs`: deterministic branches
-only (no leaves) grown from a fixed seed, with `OakConfig::scale` exposed as
+Leaves follow the same GPU-first rule and the same voxel grid. The CPU derives a
+deterministic per-node leaf budget from the control polygon's length, scaled by
+the tree's leaf density (`OakConfig::leaf_density`, exposed as
+`--leaf-density=<factor>`), and uploads only the control points, point slices and
+that budget.
+`src/shaders/leaves_generate.wgsl` evaluates the B-spline, scatters one leaf per
+budget slot from `(seed, node, leaf index)`, snaps its centre to a whole world
+voxel and layer, assigns a pixel-art variant, and writes the instance array plus
+indirect draw arguments; the leaf array is never uploaded or read back.
+Generation reruns only when the `CurveTree` revision changes, so reshaping a
+branch regenerates its canopy with identical leaf identities at the new
+positions. `src/shaders/leaves.wgsl` draws each leaf as a 3x5 (or transposed
+5x3) block of whole voxels on one integer layer in the opaque pass after the
+curve voxels (same per-layer origins and depth ordering), hard-masks a
+pixel-art leaf out of that block and draws everything with a single indirect
+instanced draw. Leaves sample the active hard-shadow mask; they do not cast into
+it.
+
+The demo scene is a procedural oak from `src/trees.rs`: a deterministic branch
+skeleton (the skeleton carries no leaf cards; leaf cards are derived on the GPU)
+grown from a fixed seed, with `OakConfig::scale` exposed as
 `--tree-scale=<factor>`. The generator uses a small seeded PRNG and ordered
 iteration, so the same config always produces the same tree across sessions;
 `Z`/`X` sway the trunk's middle control point and every attached limb follows.
@@ -436,6 +457,10 @@ orientation**, not the face of a cube: a voxel is only ever a single pixel.
   geometry: the radial direction from the curve's voxelised axis to the voxel,
   made perpendicular to the local tangent and biased toward `+z` so the visible
   top of the thin ribbon faces the viewer. Voxels on the axis use pure `+z`.
+- **Leaves** are flat cards: every leaf stores a constant `+z` normal and shades
+  as if its face points straight up, independent of the branch direction or the
+  card's radial offset. This keeps the canopy's lighting even and avoids normal
+  shimmer as leaves snap between layers.
 
 An isolated voxel (every neighbour open) points straight up in all three cases.
 

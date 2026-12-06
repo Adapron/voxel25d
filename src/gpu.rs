@@ -134,6 +134,7 @@ fn shadow_shared<'a>(
     ShadowShared {
         voxel_layout: &layouts.voxel,
         curve_layout: &layouts.curve,
+        leaf_layout: &layouts.leaf,
         globals: &frame.globals_buffer,
         palette: &frame.palette_buffer,
         layer_origins: &frame.layer_origins_buffer,
@@ -141,6 +142,7 @@ fn shadow_shared<'a>(
         curve_voxels: &scene.curve_voxels_buffer,
         curve_count: &scene.curve_count_buffer,
         curve_indirect: &scene.curve_indirect_buffer,
+        leaf_instances: &scene.leaf_instances_buffer,
         material_textures: &frame.material_texture_view,
     }
 }
@@ -440,7 +442,8 @@ impl Renderer {
         let curve_bound = self.scene.curve_voxel_bound;
         let (transparent_draw_calls, transparent_instances);
         {
-            let (voxel_globals, curve_globals) = self.shadows.active_render_bindings();
+            let (voxel_globals, curve_globals, leaf_globals) =
+                self.shadows.active_render_bindings();
             let ctx = passes::VoxelPassContext {
                 scene_view: &self.frame.scene_view,
                 depth_view: &self.frame.depth_view,
@@ -462,6 +465,11 @@ impl Renderer {
                     pipeline: &self.gpu.pipelines.curve,
                     globals_bind_group: curve_globals,
                     indirect: &self.scene.curve_indirect_buffer,
+                },
+                passes::LeafDraw {
+                    pipeline: &self.gpu.pipelines.leaf,
+                    bind_group: leaf_globals,
+                    indirect: &self.scene.leaf_indirect_buffer,
                 },
             );
             self.scene.visible_chunks = opaque.visible_chunks;

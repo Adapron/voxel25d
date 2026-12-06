@@ -34,6 +34,33 @@ pub const DEFAULT_WIDTH: f32 = 0.5;
 /// rasterisation scan an unbounded area.
 pub const MAX_WIDTH: f32 = 32.0;
 
+/// Pixel-art leaf card size in whole voxels. Mirrors `LEAF_WIDTH` and
+/// `LEAF_HEIGHT` in `leaves.wgsl`; bit 0 of a leaf's variant transposes them.
+pub const LEAF_CARD_WIDTH: u32 = 3;
+pub const LEAF_CARD_HEIGHT: u32 = 5;
+
+/// Leaf cards generated per voxel of control-polygon length. Each card covers
+/// `LEAF_CARD_WIDTH * LEAF_CARD_HEIGHT` voxels, so this is about one seventh of
+/// the old one-voxel-leaf count and roughly twice its total green area.
+pub const LEAVES_PER_VOXEL: f32 = 5.25 / (LEAF_CARD_WIDTH * LEAF_CARD_HEIGHT) as f32;
+
+/// Hard cap on the leaves generated for one spline node, so a pathological
+/// control polygon cannot explode the leaf budget.
+pub const MAX_LEAVES_PER_NODE: u32 = 512;
+
+/// Largest accepted leaf-density multiplier. `0` disables leaf generation.
+pub const MAX_LEAF_DENSITY: f32 = 8.0;
+
+/// Clamps a leaf-density multiplier into `[0, MAX_LEAF_DENSITY]`; non-finite
+/// values fall back to the neutral `1.0`.
+pub fn sanitise_leaf_density(density: f32) -> f32 {
+    if density.is_finite() {
+        density.clamp(0.0, MAX_LEAF_DENSITY)
+    } else {
+        1.0
+    }
+}
+
 /// Clamps a width into `[0, MAX_WIDTH]`; non-finite widths become `0`.
 pub fn sanitise_width(width: f32) -> f32 {
     if width.is_finite() {
@@ -213,6 +240,47 @@ impl Curve {
         }
         let chord = control[segment + 3] - control[segment];
         (chord.length_squared() > 1e-8).then(|| chord.normalize())
+    }
+
+    /// Length of the control polygon in world voxels.
+    ///
+    /// This is the cheap CPU-side length estimate used to size the leaf
+    /// budget; the GPU still evaluates the actual spline. Non-finite points
+    /// contribute no length.
+    pub fn polyline_length(&self) -> f32 {
+        let mut length = 0.0;
+        for pair in self.points.windows(2) {
+            let delta = pair[1].position - pair[0].position;
+            if delta.is_finite() {
+                length += delta.length();
+            }
+        }
+        if length.is_finite() { length } else { 0.0 }
+    }
+
+    /// Leaves the GPU should generate for this spline at the baseline density.
+    /// Roots get a sparser budget because their upper stem is the only part
+    /// the crown exposes.
+    pub fn leaf_count(&self, is_root: bool) -> u32 {
+        self.leaf_count_with_density(is_root, 1.0)
+    }
+
+    /// Leaves the GPU should generate for this spline, scaled by a density
+    /// multiplier. `0` disables leaves for the spline.
+    pub fn leaf_count_with_density(&self, is_root: bool, density_scale: f32) -> u32 {
+        let length = self.polyline_length();
+        let density_scale = sanitise_leaf_density(density_scale);
+        if length <= 0.0 || density_scale <= 0.0 {
+            return 0;
+        }
+        let density = if is_root {
+            LEAVES_PER_VOXEL * 0.5
+        } else {
+            LEAVES_PER_VOXEL
+        } * density_scale;
+        (length * density)
+            .ceil()
+            .clamp(1.0, MAX_LEAVES_PER_NODE as f32) as u32
     }
 
     /// Re-expresses the curve in another frame. Positions are mapped through
@@ -564,6 +632,13 @@ pub struct CurveNodeGeometry {
     pub sample_start: u32,
     /// One GPU invocation per sample; the final sample repeats itself.
     pub sample_count: u32,
+    /// First leaf voxel owned by this node in the flattened leaf list.
+    pub leaf_start: u32,
+    /// Leaves the GPU generates around this node.
+    pub leaf_count: u32,
+    /// Whether this node is a root, so the generator can keep leaves on the
+    /// exposed upper stem rather than the buried base.
+    pub is_root: bool,
 }
 
 /// Everything the GPU needs to rasterise a [`CurveTree`], derived from control
@@ -576,6 +651,9 @@ pub struct CurveGeometry {
     pub samples: u32,
     /// Conservative upper bound on emitted voxels; sizes the GPU voxel buffer.
     pub voxel_bound: u32,
+    /// Total leaf voxels across every node. The GPU generates one instanced
+    /// quad per leaf unless the renderer's capacity caps it.
+    pub leaves: u32,
     /// World-space hull `[min_x, min_y, max_x + 1, max_y + 1]`, if non-empty.
     pub bounds: Option<[i32; 4]>,
 }
@@ -588,18 +666,43 @@ pub struct CurveGeometry {
 /// nodes have no parent and behave exactly like independent curves.
 ///
 /// [`refresh`]: CurveTree::refresh
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CurveTree {
     nodes: Vec<CurveNode>,
     roots: Vec<CurveNodeId>,
     geometry: CurveGeometry,
     dirty: bool,
     revision: u64,
+    leaf_density: f32,
+}
+
+impl Default for CurveTree {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            roots: Vec::new(),
+            geometry: CurveGeometry::default(),
+            dirty: false,
+            revision: 0,
+            leaf_density: 1.0,
+        }
+    }
 }
 
 impl CurveTree {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Replaces the multiplier applied to every node's baseline leaf budget.
+    /// `0` disables leaves. Values outside the supported range are clamped and
+    /// non-finite values fall back to `1.0`.
+    pub fn set_leaf_density(&mut self, density: f32) {
+        let density = sanitise_leaf_density(density);
+        if density != self.leaf_density {
+            self.leaf_density = density;
+            self.mark_dirty();
+        }
     }
 
     /// Adds an independent root spline and returns its node id.
@@ -781,12 +884,18 @@ impl CurveTree {
             geometry.voxel_bound = geometry
                 .voxel_bound
                 .saturating_add(world_curve.voxel_bound());
+            let is_root = node.parent.is_none();
+            let leaf_count = world_curve.leaf_count_with_density(is_root, self.leaf_density);
             geometry.nodes.push(CurveNodeGeometry {
                 curve: world_curve,
                 sample_start: geometry.samples,
                 sample_count,
+                leaf_start: geometry.leaves,
+                leaf_count,
+                is_root,
             });
             geometry.samples = geometry.samples.saturating_add(sample_count);
+            geometry.leaves = geometry.leaves.saturating_add(leaf_count);
         }
         geometry.bounds = bounds;
         self.geometry = geometry;
@@ -1008,6 +1117,61 @@ mod tests {
         );
         assert!(geometry.voxel_bound >= 2);
         assert!(tree.node(child).is_some());
+    }
+
+    #[test]
+    fn leaf_budget_is_contiguous_and_deterministic() {
+        let mut tree = CurveTree::new();
+        let trunk = tree.add_root(Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Orb),
+            point(0.0, 0.0, 30.0, Material::Orb),
+        ]));
+        tree.add_child(
+            trunk,
+            Attachment::at(1.0),
+            Curve::new(vec![
+                point(0.0, 0.0, 0.0, Material::Orb),
+                point(8.0, 0.0, 0.0, Material::Orb),
+            ]),
+        )
+        .expect("child");
+
+        let geometry = tree.geometry().clone();
+        assert!(geometry.leaves > 0);
+        let mut next = 0;
+        for node in &geometry.nodes {
+            assert_eq!(node.leaf_start, next);
+            next += node.leaf_count;
+        }
+        assert_eq!(next, geometry.leaves);
+        assert!(geometry.nodes.iter().all(|node| node.leaf_count > 0));
+
+        let again = tree.geometry().clone();
+        assert_eq!(geometry, again);
+    }
+
+    #[test]
+    fn leaf_counts_scale_with_length_and_are_capped() {
+        let short = Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Orb),
+            point(20.0, 0.0, 20.0, Material::Orb),
+        ]);
+        let long = Curve::new(vec![
+            point(0.0, 0.0, 20.0, Material::Orb),
+            point(8000.0, 0.0, 20.0, Material::Orb),
+        ]);
+        assert!(short.leaf_count(false) > 0);
+        assert!(long.leaf_count(false) > short.leaf_count(false));
+        assert_eq!(long.leaf_count(false), MAX_LEAVES_PER_NODE);
+        assert!(short.leaf_count_with_density(false, 2.0) > short.leaf_count(false));
+        assert_eq!(short.leaf_count_with_density(false, 0.0), 0);
+        // A root stem spends its leaves on the exposed upper part only.
+        assert!(short.leaf_count(true) < short.leaf_count(false));
+        assert_eq!(Curve::new(Vec::new()).leaf_count(false), 0);
+        assert_eq!(
+            Curve::new(vec![point(1.0, 2.0, 20.0, Material::Orb)]).leaf_count(false),
+            0
+        );
     }
 
     #[test]

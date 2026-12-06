@@ -67,6 +67,55 @@ fn curve_raster_parses_and_validates() {
 }
 
 #[test]
+fn leaf_pass_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/leaves.wgsl"));
+    assert!(entry_points.contains(&"vs_leaves".to_string()));
+    assert!(entry_points.contains(&"fs_leaves".to_string()));
+    let source = include_str!("../src/shaders/leaves.wgsl");
+    // Leaves are instanced pixel-art cards generated on the GPU, drawn
+    // indirectly on the same integer layer grid as the voxel passes.
+    assert!(source.contains("var<storage, read> leaves: array<LeafInstance>;"));
+    assert!(source.contains("let voxel = vec3<i32>(round(leaf.position));"));
+    assert!(source.contains(&format!(
+        "const LEAF_WIDTH: i32 = {};",
+        voxel25d::curves::LEAF_CARD_WIDTH
+    )));
+    assert!(source.contains(&format!(
+        "const LEAF_HEIGHT: i32 = {};",
+        voxel25d::curves::LEAF_CARD_HEIGHT
+    )));
+    assert!(source.contains("let half = vec2<i32>(width / 2, height / 2);"));
+    assert!(source.contains("out.uv = corner;"));
+    assert!(source.contains("const LEAF_MASK_UPRIGHT: u32 = 0x2FFAu;"));
+    assert!(source.contains("const LEAF_MASK_SIDEWAYS: u32 = 0x3BEEu;"));
+    assert!(source.contains("discard;"));
+    assert!(source.contains("fn shadow_lit("));
+}
+
+#[test]
+fn leaf_generator_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/leaves_generate.wgsl"));
+    for entry in ["cs_generate_leaves", "cs_leaf_indirect"] {
+        assert!(entry_points.contains(&entry.to_string()), "missing {entry}");
+    }
+    let source = include_str!("../src/shaders/leaves_generate.wgsl");
+    // The CPU supplies control points and budgets; the GPU evaluates the
+    // spline, scatters leaves deterministically and publishes the draw count.
+    assert!(source.contains("fn bspline_point("));
+    assert!(source.contains("fn random01("));
+    assert!(source.contains("var<storage, read_write> leaves: array<LeafInstance>;"));
+    assert!(source.contains("indirect[1] = count;"));
+    assert!(
+        source.contains(
+            "let snapped = vec3<f32>(round(centre.x), round(centre.y), round(centre.z));"
+        )
+    );
+    assert!(source.contains("record.position = snapped;"));
+    assert!(source.contains("record.variant = min(u32(random01(index, 67u, seed) * 4.0), 3u);"));
+    assert!(source.contains("record.normal = vec3<f32>(0.0, 0.0, 1.0);"));
+}
+
+#[test]
 fn text_pass_parses_and_validates() {
     let entry_points = validate(include_str!("../src/shaders/text.wgsl"));
     for entry in ["vs_text", "fs_text", "vs_panel", "fs_panel"] {
@@ -189,6 +238,11 @@ fn every_layer_shader_agrees_on_the_stack_height() {
             "curves_raster",
             include_str!("../src/shaders/curves_raster.wgsl"),
         ),
+        ("leaves", include_str!("../src/shaders/leaves.wgsl")),
+        (
+            "leaves_generate",
+            include_str!("../src/shaders/leaves_generate.wgsl"),
+        ),
         ("shadows", include_str!("../src/shaders/shadows.wgsl")),
         (
             "shadows_harvest",
@@ -221,6 +275,7 @@ fn voxel_shaders_pack_the_layer_origin_table() {
             include_str!("../src/shaders/transparent.wgsl"),
         ),
         ("curves", include_str!("../src/shaders/curves.wgsl")),
+        ("leaves", include_str!("../src/shaders/leaves.wgsl")),
     ] {
         assert!(source.contains(&expected), "{name} origin table mismatch");
     }
@@ -272,6 +327,7 @@ fn render_passes_share_the_lighting_uniforms() {
         include_str!("../src/shaders/opaque.wgsl"),
         include_str!("../src/shaders/transparent.wgsl"),
         include_str!("../src/shaders/curves.wgsl"),
+        include_str!("../src/shaders/leaves.wgsl"),
     ] {
         assert!(source.contains("show_normals: u32"));
         assert!(source.contains("sun_direction: vec3<f32>"));

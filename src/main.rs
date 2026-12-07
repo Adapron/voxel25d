@@ -26,6 +26,7 @@ use winit::window::{Window, WindowId};
 use gpu::{DEFAULT_SHADOW_COLUMNS_PER_FRAME, Renderer};
 use voxel25d::camera::Camera;
 use voxel25d::curves::{CurveNodeId, CurveTree};
+use voxel25d::grass::GrassConfig;
 use voxel25d::object_defs;
 use voxel25d::objects::{Object, ObjectType, ObjectWorld};
 use voxel25d::profile::{CSV_HEADER, FrameHistory, FrameSample, FrameStats, slowest};
@@ -237,6 +238,8 @@ struct App {
     shadow_sync: bool,
     /// Present with `Fifo` (vsync on) instead of Mailbox/Immediate.
     vsync: bool,
+    /// Grass density and patch size.
+    grass_config: GrassConfig,
     /// Whether the in-app debug panel is shown.
     show_debug: bool,
     /// Whether the in-app frame-time graph is shown.
@@ -262,6 +265,7 @@ impl App {
         show_graph: bool,
         frame_logger: Option<FrameLogger>,
         tree_scale: f32,
+        grass_config: GrassConfig,
     ) -> Self {
         // The world is infinite, so start at the centre of chunk (0, 0).
         let centre = Vec2::new(world::CHUNK_SIZE as f32, world::CHUNK_SIZE as f32) * 0.5;
@@ -310,6 +314,7 @@ impl App {
             spin_sun,
             shadow_sync,
             vsync,
+            grass_config,
             show_debug: true,
             show_graph,
             layer: world::MAX_TERRAIN_HEIGHT,
@@ -385,6 +390,7 @@ impl ApplicationHandler for App {
             self.shadow_budget,
             self.shadow_sync,
             self.vsync,
+            self.grass_config,
         )) {
             Ok(r) => self.renderer = Some(r),
             Err(e) => {
@@ -617,6 +623,7 @@ fn main() {
     let mut frame_log: Option<FrameLogTarget> = None;
     let mut frame_top = 5usize;
     let mut tree_scale = 3.0f32;
+    let mut grass_config = GrassConfig::default();
     let args = std::env::args().skip(1);
     for arg in args {
         if let Some(value) = arg.strip_prefix("--profile=") {
@@ -685,6 +692,24 @@ fn main() {
                     std::process::exit(2);
                 }
             }
+        } else if let Some(value) = arg.strip_prefix("--grass-density=") {
+            match value.parse::<f32>() {
+                Ok(value) if value.is_finite() && (0.0..=1.0).contains(&value) => {
+                    grass_config.density = value;
+                }
+                _ => {
+                    eprintln!("invalid --grass-density: {value}");
+                    std::process::exit(2);
+                }
+            }
+        } else if let Some(value) = arg.strip_prefix("--grass-patch=") {
+            match value.parse::<u32>() {
+                Ok(value) if value > 0 => grass_config.patch_size = value,
+                _ => {
+                    eprintln!("invalid --grass-patch: {value}");
+                    std::process::exit(2);
+                }
+            }
         } else {
             eprintln!("unknown argument: {arg}");
             std::process::exit(2);
@@ -720,6 +745,7 @@ fn main() {
         show_graph,
         frame_logger,
         tree_scale,
+        grass_config,
     );
     let run_result = event_loop.run_app(&mut app);
     // Print the frame-log summary on every exit path, including Esc/close.

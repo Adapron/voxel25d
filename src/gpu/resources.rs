@@ -1,13 +1,15 @@
+use voxel25d::grass::{GRASS_TEMPLATES, GrassTemplate};
 use voxel25d::normals;
-use voxel25d::objects::ObjectType;
+use voxel25d::objects::{ObjectTemplate, ObjectType};
 use voxel25d::shadows::{SHADOW_GRID_MAX_DIM, SHADOW_GRID_SECTIONS};
 use voxel25d::textures::TextureSet;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos, TERRAIN_LAYERS, WORLD_LAYERS};
 
 use super::types::{
     ChunkUniform, ChunkVolumeGpu, CurveNodeGpu, CurvePointGpu, CurveRasterParams, CurveVoxelGpu,
-    HarvestParams, ObjectSourceGpu, ObjectVolumeGpu, RotateParams, ShadowBatch, ShadowParams,
-    VolumeGpu, VolumeShared, VolumeUniform, VoxelInstanceGpu,
+    GRASS_INSTANCE_CAPACITY, GrassChunkGpu, GrassScatterParams, GrassTemplateGpu,
+    GrassVolumeUniform, HarvestParams, ObjectSourceGpu, ObjectVolumeGpu, RotateParams, ShadowBatch,
+    ShadowParams, VolumeGpu, VolumeShared, VolumeUniform, VoxelInstanceGpu,
 };
 
 /// Storage for the dense shadow bitmask: two sections (casters and shadow
@@ -289,6 +291,56 @@ pub fn voxel_globals_bind_group(
             wgpu::BindGroupEntry {
                 binding: 6,
                 resource: shadow_params.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+/// Group 0 of the grass draw: the shared frame data plus the per-frame grass
+/// animation uniform. The shadow buffers are sampled at the patch centre.
+#[allow(clippy::too_many_arguments)]
+pub fn grass_globals_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    globals: &wgpu::Buffer,
+    palette: &wgpu::Buffer,
+    origins: &wgpu::Buffer,
+    material_textures: &wgpu::TextureView,
+    shadow_scene: &wgpu::Buffer,
+    shadow_params: &wgpu::Buffer,
+    grass_params: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("grass globals bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: palette.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: origins.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(material_textures),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: shadow_scene.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: shadow_params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: grass_params.as_entire_binding(),
             },
         ],
     })
@@ -834,6 +886,300 @@ pub fn rotated_object_volume(
     }
 }
 
+/// Uploads one baked grass template as a drawable volume and its group 1 bind
+/// group. The template never changes after startup; instances only position it.
+pub fn grass_template(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    template: &GrassTemplate,
+    template_index: u32,
+    patch_size: u32,
+) -> GrassTemplateGpu {
+    let object = &template.template;
+    let [width, height, layers] = object.size;
+    let layers_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("grass template layers"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: layers,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let layers_view = layers_texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    const ROW_ALIGN: u32 = 256;
+    let row_bytes = width * 4;
+    let padded_row_bytes = row_bytes.div_ceil(ROW_ALIGN) * ROW_ALIGN;
+    let mut data = vec![0u8; (padded_row_bytes * height * layers) as usize];
+    for layer in 0..layers {
+        for y in 0..height {
+            let src_start = ((layer * height + y) * width) as usize;
+            let src = &object.voxels[src_start..src_start + width as usize];
+            let dst_start = ((layer * height + y) * padded_row_bytes) as usize;
+            data[dst_start..dst_start + row_bytes as usize]
+                .copy_from_slice(bytemuck::cast_slice(src));
+        }
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &layers_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded_row_bytes),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: layers,
+        },
+    );
+
+    let normals_view = object_normal_texture(device, queue, object, padded_row_bytes);
+
+    let mask_texture = grass_mask_texture(device, queue, object, padded_row_bytes);
+    let mask_view = mask_texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("grass mask sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    });
+
+    let bounds = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("grass template bounds"),
+        size: (object.bounds.len() * std::mem::size_of::<[u32; 4]>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&bounds, 0, bytemuck::cast_slice(&object.bounds));
+    let info = GrassVolumeUniform {
+        layer_count: layers,
+        template_index,
+        capacity: GRASS_INSTANCE_CAPACITY,
+        _padding: 0,
+        size: [width, height],
+        patch_size: patch_size as f32,
+        _padding2: 0.0,
+    };
+    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("grass template uniform"),
+        size: std::mem::size_of::<GrassVolumeUniform>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&info));
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("grass template bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&layers_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: bounds.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&normals_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&mask_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+        ],
+    });
+
+    GrassTemplateGpu {
+        bind_group,
+        _layers: layers_texture,
+        _normals: normals_view,
+        _mask: mask_texture,
+        _bounds: bounds,
+        _uniform: uniform,
+    }
+}
+
+/// The filterable solid/air mask used for sub-voxel silhouette movement.
+fn grass_mask_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    template: &ObjectTemplate,
+    padded_row_bytes: u32,
+) -> wgpu::Texture {
+    let [width, height, layers] = template.size;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("grass template mask"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: layers,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let air = voxel25d::world::Material::Air.id() as u32;
+    let mut data = vec![0u8; (padded_row_bytes * height * layers) as usize];
+    for layer in 0..layers {
+        for y in 0..height {
+            for x in 0..width {
+                let index = ((layer * height + y) * width + x) as usize;
+                let dst = ((layer * height + y) * padded_row_bytes + x) as usize;
+                data[dst] = u8::from(template.voxels[index] != air) * 255;
+            }
+        }
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded_row_bytes),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: layers,
+        },
+    );
+    texture
+}
+
+/// Builds the per-chunk grass instance buffer, counters, indirect arguments and
+/// bind groups. Called once per chunk volume and reused when it is recycled.
+fn grass_chunk(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    shared: &VolumeShared<'_>,
+    surface_view: &wgpu::TextureView,
+    chunk: ChunkPos,
+) -> GrassChunkGpu {
+    let instances = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("grass chunk instances"),
+        size: GRASS_TEMPLATES as u64
+            * u64::from(GRASS_INSTANCE_CAPACITY)
+            * std::mem::size_of::<VoxelInstanceGpu>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let counters = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("grass chunk counters"),
+        size: GRASS_TEMPLATES as u64 * 4,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&counters, 0, bytemuck::cast_slice(&[0u32; GRASS_TEMPLATES]));
+    let indirect = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("grass chunk indirect"),
+        size: GRASS_TEMPLATES as u64 * 4 * 4,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::INDIRECT
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let params = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("grass chunk params"),
+        size: std::mem::size_of::<GrassScatterParams>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let config = shared.grass_config;
+    let offset = chunk.world_offset();
+    let scatter_params = GrassScatterParams {
+        chunk_offset: [offset[0] as f32, offset[1] as f32],
+        patch_size: config.patch_size as f32,
+        density: config.density,
+        seed: 0x51ED_2701u32
+            ^ (chunk.x as u32).wrapping_mul(0x9E37_79B1)
+            ^ (chunk.y as u32).wrapping_mul(0x85EB_CA77),
+        capacity: GRASS_INSTANCE_CAPACITY,
+        slots: config.slots_per_axis(),
+        _padding: 0,
+    };
+    queue.write_buffer(&params, 0, bytemuck::bytes_of(&scatter_params));
+    let scatter_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("grass scatter bind group"),
+        layout: shared.grass_scatter_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(surface_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: instances.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: counters.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: indirect.as_entire_binding(),
+            },
+        ],
+    });
+    let instance_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("grass chunk instances bind group"),
+        layout: shared.grass_instances_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: instances.as_entire_binding(),
+        }],
+    });
+    GrassChunkGpu {
+        counters,
+        indirect,
+        params,
+        scatter_bind_group,
+        instance_bind_group,
+    }
+}
+
 /// Builds a terrain chunk volume. Chunk generation is a compute pass that fills
 /// the layer and normal textures and accumulates the per-layer bounds; the
 /// resulting volume has a single instance snapped to the chunk's world offset.
@@ -844,6 +1190,7 @@ pub fn chunk_volume(
 ) -> VolumeGpu {
     let layer_view = chunk_texture(shared.device);
     let normal_view = chunk_normal_texture(shared.device);
+    let (surface_texture, surface_view) = chunk_surface_texture(shared.device);
     let chunk_offset_buffer = shared.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("chunk offset"),
         size: std::mem::size_of::<ChunkUniform>() as u64,
@@ -876,6 +1223,10 @@ pub fn chunk_volume(
                 binding: 3,
                 resource: wgpu::BindingResource::TextureView(&normal_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&surface_view),
+            },
         ],
     });
     let info = VolumeUniform::world_space(
@@ -901,6 +1252,7 @@ pub fn chunk_volume(
         &normal_view,
         shared.shadow_placeholder,
     );
+    let grass = grass_chunk(shared.device, shared.queue, shared, &surface_view, chunk);
     let mut volume = VolumeGpu {
         bind_group,
         shadow_bind_group: None,
@@ -911,6 +1263,8 @@ pub fn chunk_volume(
             offset: chunk_offset_buffer,
             bounds: layer_bounds,
             fill_bind_group,
+            _surface: surface_texture,
+            grass,
         }),
     };
     regenerate_chunk(shared, &mut volume, chunk, encoder);
@@ -951,6 +1305,28 @@ pub fn regenerate_chunk(
     shared
         .queue
         .write_buffer(&state.bounds, 0, bytemuck::bytes_of(&initial_bounds));
+
+    let config = shared.grass_config;
+    let scatter_params = GrassScatterParams {
+        chunk_offset: [offset[0] as f32, offset[1] as f32],
+        patch_size: config.patch_size as f32,
+        density: config.density,
+        seed: 0x51ED_2701u32
+            ^ (chunk.x as u32).wrapping_mul(0x9E37_79B1)
+            ^ (chunk.y as u32).wrapping_mul(0x85EB_CA77),
+        capacity: GRASS_INSTANCE_CAPACITY,
+        slots: config.slots_per_axis(),
+        _padding: 0,
+    };
+    shared
+        .queue
+        .write_buffer(&state.grass.params, 0, bytemuck::bytes_of(&scatter_params));
+    shared.queue.write_buffer(
+        &state.grass.counters,
+        0,
+        bytemuck::cast_slice(&[0u32; GRASS_TEMPLATES]),
+    );
+
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some("fill chunk pass"),
         timestamp_writes: None,
@@ -963,6 +1339,42 @@ pub fn regenerate_chunk(
         CHUNK_SIZE.div_ceil(super::types::FILL_WORKGROUP_SIZE),
         1,
     );
+    drop(pass);
+
+    // The grass scatter runs in a second pass so the surface texture written
+    // above is visible to it. Patch slots are much finer than chunk columns.
+    let slots = config.slots_per_axis();
+    let groups = slots.div_ceil(super::types::FILL_WORKGROUP_SIZE);
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("scatter grass pass"),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(shared.grass_scatter_pipeline);
+    pass.set_bind_group(0, &state.grass.scatter_bind_group, &[]);
+    pass.dispatch_workgroups(groups, groups, 1);
+    pass.set_pipeline(shared.grass_indirect_pipeline);
+    pass.dispatch_workgroups(1, 1, 1);
+}
+
+/// Per-column surface layer + grassable flag, written by `cs_fill` and read by
+/// the grass scatter pass.
+fn chunk_surface_texture(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("chunk surface"),
+        size: wgpu::Extent3d {
+            width: CHUNK_SIZE,
+            height: CHUNK_SIZE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
 }
 
 fn chunk_texture(device: &wgpu::Device) -> wgpu::TextureView {

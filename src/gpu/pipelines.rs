@@ -13,6 +13,8 @@ pub(super) struct Shaders {
     pub blit: wgpu::ShaderModule,
     pub curve: wgpu::ShaderModule,
     pub curve_raster: wgpu::ShaderModule,
+    pub grass: wgpu::ShaderModule,
+    pub grass_scatter: wgpu::ShaderModule,
     pub shadow: wgpu::ShaderModule,
     pub shadow_objects: wgpu::ShaderModule,
     pub shadow_harvest: wgpu::ShaderModule,
@@ -56,6 +58,14 @@ impl Shaders {
             label: Some("curve raster shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/curves_raster.wgsl").into()),
         });
+        let grass_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("grass shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/grass.wgsl").into()),
+        });
+        let grass_scatter_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("grass scatter shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/grass_scatter.wgsl").into()),
+        });
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shadow shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/shadows.wgsl").into()),
@@ -85,6 +95,8 @@ impl Shaders {
             blit: blit_shader,
             curve: curve_shader,
             curve_raster: curve_raster_shader,
+            grass: grass_shader,
+            grass_scatter: grass_scatter_shader,
             shadow: shadow_shader,
             shadow_objects: shadow_objects_shader,
             shadow_harvest: shadow_harvest_shader,
@@ -101,6 +113,12 @@ pub(super) struct BindLayouts {
     pub compute: wgpu::BindGroupLayout,
     pub volume: wgpu::BindGroupLayout,
     pub curve: wgpu::BindGroupLayout,
+    /// Group 0, 1 and 2 of the grass volume pass.
+    pub grass: wgpu::BindGroupLayout,
+    pub grass_volume: wgpu::BindGroupLayout,
+    pub grass_instances: wgpu::BindGroupLayout,
+    /// Group 0 of the per-chunk grass scatter compute pass.
+    pub grass_scatter: wgpu::BindGroupLayout,
     /// Group 0 of the GPU curve rasteriser.
     pub curve_raster: wgpu::BindGroupLayout,
     /// Group 0 of the rotation compute pass: one object type's original
@@ -157,6 +175,16 @@ impl BindLayouts {
                             access: wgpu::StorageTextureAccess::WriteOnly,
                             format: wgpu::TextureFormat::Rgba8Snorm,
                             view_dimension: wgpu::TextureViewDimension::D2Array,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::R32Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2,
                         },
                         count: None,
                     },
@@ -288,6 +316,218 @@ impl BindLayouts {
                             sample_type: wgpu::TextureSampleType::Uint,
                             view_dimension: wgpu::TextureViewDimension::D2Array,
                             multisampled: false,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        // Grass draw, group 0: shared globals plus the per-frame grass params.
+        let grass_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("grass bind layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        // Grass draw, group 1: one baked template volume plus its filterable
+        // solid/air mask.
+        let grass_volume_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("grass volume layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        // Grass draw, group 2: one chunk's instance regions.
+        let grass_instances_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("grass instances layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        // Grass scatter, group 0.
+        let grass_scatter_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("grass scatter layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
                         },
                         count: None,
                     },
@@ -503,6 +743,10 @@ impl BindLayouts {
             compute: compute_bind_layout,
             volume: volume_bind_layout,
             curve: curve_bind_layout,
+            grass: grass_bind_layout,
+            grass_volume: grass_volume_layout,
+            grass_instances: grass_instances_layout,
+            grass_scatter: grass_scatter_layout,
             curve_raster: curve_raster_layout,
             rotate_source: rotate_source_layout,
             rotate_dest: rotate_dest_layout,
@@ -518,6 +762,9 @@ pub(super) struct Pipelines {
     pub opaque: wgpu::RenderPipeline,
     pub transparent: wgpu::RenderPipeline,
     pub curve: wgpu::RenderPipeline,
+    pub grass: wgpu::RenderPipeline,
+    pub grass_scatter: wgpu::ComputePipeline,
+    pub grass_indirect: wgpu::ComputePipeline,
     pub curve_raster_clear: wgpu::ComputePipeline,
     pub curve_raster: wgpu::ComputePipeline,
     pub curve_indirect: wgpu::ComputePipeline,
@@ -696,6 +943,74 @@ impl Pipelines {
             multiview_mask: None,
             cache: None,
         });
+        let grass_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("grass pipeline layout"),
+                bind_group_layouts: &[
+                    Some(&layouts.grass),
+                    Some(&layouts.grass_volume),
+                    Some(&layouts.grass_instances),
+                ],
+                immediate_size: 0,
+            });
+        let grass_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("grass pipeline"),
+            layout: Some(&grass_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shaders.grass,
+                entry_point: Some("vs_grass"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shaders.grass,
+                entry_point: Some("fs_grass"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let grass_scatter_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("grass scatter pipeline layout"),
+                bind_group_layouts: &[Some(&layouts.grass_scatter)],
+                immediate_size: 0,
+            });
+        let grass_scatter_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("grass scatter pipeline"),
+                layout: Some(&grass_scatter_pipeline_layout),
+                module: &shaders.grass_scatter,
+                entry_point: Some("cs_scatter_grass"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let grass_indirect_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("grass indirect pipeline"),
+                layout: Some(&grass_scatter_pipeline_layout),
+                module: &shaders.grass_scatter,
+                entry_point: Some("cs_grass_indirect"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
         let curve_raster_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("curve raster pipeline layout"),
@@ -938,6 +1253,9 @@ impl Pipelines {
             opaque: opaque_pipeline,
             transparent: transparent_pipeline,
             curve: curve_pipeline,
+            grass: grass_pipeline,
+            grass_scatter: grass_scatter_pipeline,
+            grass_indirect: grass_indirect_pipeline,
             curve_raster_clear,
             curve_raster,
             curve_indirect,

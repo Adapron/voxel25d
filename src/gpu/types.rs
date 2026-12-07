@@ -1,6 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Quat};
 
+use voxel25d::grass::GrassConfig;
 use voxel25d::objects::ObjectType;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -8,6 +9,14 @@ pub const FILL_WORKGROUP_SIZE: u32 = 8;
 pub const SCENE_RESOLUTION_SCALE: f32 = 0.5;
 pub const INITIAL_INSTANCE_CAPACITY: usize = 16;
 pub const INITIAL_CURVE_VOXEL_CAPACITY: usize = 1024;
+/// Worst-case number of grass bunches one chunk can hold. Slot grids are
+/// `ceil(CHUNK_SIZE / patch_size)` per axis; the smallest allowed patch size is
+/// 2, so the maximum is 16 x 16 = 256. Each bunch contributes two instances
+/// (one per grass group) to a shared per-chunk instance buffer.
+pub const GRASS_MAX_BUNCHES_PER_CHUNK: u32 = 256;
+/// Number of grass instances per template region in the shared per-chunk
+/// buffer. Mirrors `GRASS_MAX_BUNCHES_PER_CHUNK` in the grass scatter shader.
+pub const GRASS_INSTANCE_CAPACITY: u32 = GRASS_MAX_BUNCHES_PER_CHUNK;
 /// Hard cap on the GPU curve voxel buffer. The CPU only derives a conservative
 /// budget from control points; a pathological curve larger than this is
 /// truncated rather than allowed to allocate without bound.
@@ -301,6 +310,74 @@ pub struct CurveVoxelGpu {
     pub lit: u32,
 }
 
+/// Per-frame grass animation parameters. Mirrors `GrassParams` in
+/// `grass.wgsl`; kept separate from `Globals` so the existing pass layouts stay
+/// byte-identical.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct GrassParams {
+    pub time: f32,
+    pub wind_strength: f32,
+    pub wind_frequency: f32,
+    pub wind_speed: f32,
+    pub wind_direction: [f32; 2],
+    pub player_position: [f32; 2],
+    pub player_velocity: [f32; 2],
+    pub player_radius: f32,
+    pub player_strength: f32,
+    /// Rounds the uniform up to 64 bytes.
+    pub _padding: [f32; 4],
+}
+
+impl Default for GrassParams {
+    fn default() -> Self {
+        Self {
+            time: 0.0,
+            wind_strength: 0.0,
+            wind_frequency: 0.3,
+            wind_speed: 1.4,
+            wind_direction: [0.8, 0.6],
+            player_position: [0.0; 2],
+            player_velocity: [0.0; 2],
+            player_radius: 3.5,
+            player_strength: 0.0,
+            _padding: [0.0; 4],
+        }
+    }
+}
+
+/// Per-chunk inputs of the grass scatter pass. Mirrors `GrassScatterParams` in
+/// `grass_scatter.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct GrassScatterParams {
+    /// World-space minimum corner of the chunk.
+    pub chunk_offset: [f32; 2],
+    pub patch_size: f32,
+    pub density: f32,
+    pub seed: u32,
+    pub capacity: u32,
+    /// Patch slots per axis for this chunk.
+    pub slots: u32,
+    pub _padding: u32,
+}
+
+/// Group 1 uniform for one baked grass template volume. Mirrors
+/// `GrassVolumeInfo` in `grass.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct GrassVolumeUniform {
+    pub layer_count: u32,
+    /// Index of this template in the shared per-chunk instance buffer.
+    pub template_index: u32,
+    /// Instances per template region.
+    pub capacity: u32,
+    pub _padding: u32,
+    pub size: [u32; 2],
+    pub patch_size: f32,
+    pub _padding2: f32,
+}
+
 /// Placement and scale for the frame-time graph overlay. Mirrors `GraphParams`
 /// in `graph.wgsl`; the panel is positioned from the real viewport rather than
 /// a hardcoded window size. The graph only draws geometry now; its labels are
@@ -399,6 +476,35 @@ pub struct ChunkVolumeGpu {
     pub bounds: wgpu::Buffer,
     /// Group 0 bind group for the chunk fill compute entry point.
     pub fill_bind_group: wgpu::BindGroup,
+    /// The chunk's per-column surface layer + grassable flag.
+    pub(super) _surface: wgpu::Texture,
+    /// Per-chunk grass instances and the compute/draw resources that use them.
+    pub grass: GrassChunkGpu,
+}
+
+/// One baked grass template volume and the group 1 bind group the grass draw
+/// pass uses. Templates are immutable after startup; instances place them.
+pub struct GrassTemplateGpu {
+    pub bind_group: wgpu::BindGroup,
+    // Own the resources the bind group views/borrows.
+    pub(super) _layers: wgpu::Texture,
+    pub(super) _normals: wgpu::TextureView,
+    pub(super) _mask: wgpu::Texture,
+    pub(super) _bounds: wgpu::Buffer,
+    pub(super) _uniform: wgpu::Buffer,
+}
+
+/// Per-chunk grass state. Instances live in one buffer split into
+/// `GRASS_TEMPLATES` fixed-capacity regions; the scatter pass appends to a
+/// region per template and writes indirect draw arguments for each region.
+pub struct GrassChunkGpu {
+    pub counters: wgpu::Buffer,
+    pub indirect: wgpu::Buffer,
+    pub params: wgpu::Buffer,
+    pub scatter_bind_group: wgpu::BindGroup,
+    /// Group 2 bind group the grass pipeline uses to read this chunk's
+    /// instance regions.
+    pub instance_bind_group: wgpu::BindGroup,
 }
 
 /// Inputs of the object shadow harvest pass. Mirrors `HarvestParams` in
@@ -484,6 +590,12 @@ pub struct VolumeShared<'a> {
     /// All-lit texture bound as a chunk's local shadow slot; chunks never sample
     /// it because their `VolumeUniform::local_shadow` is zero.
     pub shadow_placeholder: &'a wgpu::TextureView,
+    /// Group 0 layout and pipelines for the per-chunk grass scatter.
+    pub grass_scatter_layout: &'a wgpu::BindGroupLayout,
+    pub grass_instances_layout: &'a wgpu::BindGroupLayout,
+    pub grass_scatter_pipeline: &'a wgpu::ComputePipeline,
+    pub grass_indirect_pipeline: &'a wgpu::ComputePipeline,
+    pub grass_config: GrassConfig,
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ use winit::window::Window;
 
 use voxel25d::camera::Camera;
 use voxel25d::curves::CurveTree;
+use voxel25d::grass::GrassConfig;
 use voxel25d::objects::ObjectWorld;
 use voxel25d::profile::{FrameHistory, FrameSample};
 use voxel25d::projection::{LAYER_ORIGIN_SLOTS, Projection, gpu_layer_origins};
@@ -142,6 +143,8 @@ fn shadow_shared<'a>(
         curve_count: &scene.curve_count_buffer,
         curve_indirect: &scene.curve_indirect_buffer,
         material_textures: &frame.material_texture_view,
+        grass_layout: &layouts.grass,
+        grass_params: &frame.grass_params_buffer,
     }
 }
 
@@ -153,6 +156,11 @@ pub struct Renderer {
     text: TextRenderer,
     graph: GraphOverlay,
     profile: RenderProfile,
+    /// Seconds of simulated time, advanced by frame delta and fed to the grass
+    /// wind. Kept separate from wall-clock startup so pausing still works.
+    grass_time: f32,
+    last_frame: Instant,
+    last_camera_position: Vec2,
 }
 
 impl Renderer {
@@ -161,10 +169,17 @@ impl Renderer {
         shadow_columns_per_frame: u32,
         shadow_sync: bool,
         vsync: bool,
+        grass_config: GrassConfig,
     ) -> Result<Self, String> {
-        let gpu = Gpu::new(window, vsync).await?;
+        let gpu = Gpu::new(window, vsync, grass_config).await?;
         let frame = Frame::new(&gpu)?;
-        let mut scene = Scene::new(&gpu.device, &gpu.queue, &gpu.layouts, &gpu.pipelines);
+        let mut scene = Scene::new(
+            &gpu.device,
+            &gpu.queue,
+            &gpu.layouts,
+            &gpu.pipelines,
+            gpu.grass_config,
+        );
 
         let initial_shadow_params = ShadowParams {
             origin: [0, 0],
@@ -230,6 +245,9 @@ impl Renderer {
                 present_mode: present_mode_name,
                 frame_latency: 1,
             },
+            grass_time: 0.0,
+            last_frame: Instant::now(),
+            last_camera_position: Vec2::ZERO,
         })
     }
 
@@ -319,6 +337,34 @@ impl Renderer {
         self.gpu
             .queue
             .write_buffer(&self.frame.globals_buffer, 0, bytemuck::bytes_of(&globals));
+
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.1);
+        self.last_frame = now;
+        self.grass_time += dt;
+        let player_velocity = if dt > 1e-5 {
+            (camera.position - self.last_camera_position) / dt
+        } else {
+            Vec2::ZERO
+        };
+        self.last_camera_position = camera.position;
+        let grass_params = GrassParams {
+            time: self.grass_time,
+            wind_strength: 0.35,
+            wind_frequency: 0.45,
+            wind_speed: 1.4,
+            wind_direction: [0.8, 0.6],
+            player_position: camera.position.to_array(),
+            player_velocity: player_velocity.to_array(),
+            player_radius: 3.5,
+            player_strength: 0.9,
+            _padding: [0.0; 4],
+        };
+        self.gpu.queue.write_buffer(
+            &self.frame.grass_params_buffer,
+            0,
+            bytemuck::bytes_of(&grass_params),
+        );
 
         let origins = gpu_layer_origins(camera, projection, scene_viewport, snap);
         let mut packed = [[0.0f32; 4]; LAYER_ORIGIN_SLOTS];
@@ -441,6 +487,7 @@ impl Renderer {
         let (transparent_draw_calls, transparent_instances);
         {
             let (voxel_globals, curve_globals) = self.shadows.active_render_bindings();
+            let grass_globals = self.shadows.active_grass_bind_group();
             let ctx = passes::VoxelPassContext {
                 scene_view: &self.frame.scene_view,
                 depth_view: &self.frame.depth_view,
@@ -463,6 +510,11 @@ impl Renderer {
                     globals_bind_group: curve_globals,
                     indirect: &self.scene.curve_indirect_buffer,
                 },
+                Some(passes::GrassDraw {
+                    pipeline: &self.gpu.pipelines.grass,
+                    globals_bind_group: grass_globals,
+                    templates: &self.scene.grass_templates,
+                }),
             );
             self.scene.visible_chunks = opaque.visible_chunks;
             self.profile.opaque_draw_calls = opaque.draw_calls;

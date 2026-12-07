@@ -5,7 +5,7 @@ use voxel25d::camera::Camera;
 use voxel25d::projection::Projection;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos, WORLD_LAYERS};
 
-use super::types::{ObjectVolumeGpu, VolumeGpu};
+use super::types::{GrassTemplateGpu, ObjectVolumeGpu, VolumeGpu};
 
 /// Everything the opaque and transparent voxel passes need. Chunks and rotated
 /// object volumes are both [`VolumeGpu`]s: the opaque pass draws both into one
@@ -41,6 +41,19 @@ pub struct CurveDraw<'a> {
     pub indirect: &'a wgpu::Buffer,
 }
 
+/// The instanced grass volume draws folded into the opaque pass. Every visible
+/// chunk contributes one indirect draw per template; a template's indirect
+/// instance count is the number of bunches assigned to it times its layer
+/// count, written entirely on the GPU.
+pub struct GrassDraw<'a> {
+    pub pipeline: &'a wgpu::RenderPipeline,
+    /// Group 0 for the grass pipeline (globals, palette, origins, shadow mask,
+    /// per-frame grass params).
+    pub globals_bind_group: &'a wgpu::BindGroup,
+    /// The baked patch templates, in group 1 binding order.
+    pub templates: &'a [GrassTemplateGpu],
+}
+
 /// What [`opaque_voxels`] drew, mirrored into `RenderProfile`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpaqueStats {
@@ -48,6 +61,8 @@ pub struct OpaqueStats {
     /// Chunk and object-volume draw calls (the curve draw is reported separately).
     pub draw_calls: usize,
     pub instances: u32,
+    /// Grass template draws issued for visible chunks.
+    pub grass_draw_calls: usize,
 }
 
 /// Draws every opaque voxel volume (terrain chunks then rotated objects) and then
@@ -59,6 +74,7 @@ pub fn opaque_voxels(
     ctx: &VoxelPassContext,
     pipeline: &wgpu::RenderPipeline,
     curve: CurveDraw<'_>,
+    grass: Option<GrassDraw<'_>>,
 ) -> OpaqueStats {
     let mut stats = OpaqueStats::default();
     {
@@ -110,6 +126,38 @@ pub fn opaque_voxels(
             stats.instances += volume.quad_instances();
             pass.set_bind_group(1, &volume.bind_group, &[]);
             pass.draw(0..6, 0..volume.quad_instances());
+        }
+
+        if let Some(grass) = grass {
+            pass.set_pipeline(grass.pipeline);
+            pass.set_bind_group(0, grass.globals_bind_group, &[]);
+            for &pos in ctx.chunk_order {
+                let Some(volume) = ctx.chunks.get(&pos) else {
+                    continue;
+                };
+                if !chunk_intersects_viewport(
+                    pos,
+                    ctx.camera,
+                    ctx.projection,
+                    ctx.viewport,
+                    ctx.origins,
+                    ctx.active_layer_count,
+                ) {
+                    continue;
+                }
+                let Some(chunk) = &volume.chunk else {
+                    continue;
+                };
+                pass.set_bind_group(2, &chunk.grass.instance_bind_group, &[]);
+                for (index, template) in grass.templates.iter().enumerate() {
+                    pass.set_bind_group(1, &template.bind_group, &[]);
+                    pass.draw_indirect(&chunk.grass.indirect, (index * 16) as u64);
+                    stats.grass_draw_calls += 1;
+                }
+            }
+            // Restore the voxel pipeline and its group 0 before objects/curves.
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, ctx.globals_bind_group, &[]);
         }
 
         for volume in ctx.object_volumes {

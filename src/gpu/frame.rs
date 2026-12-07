@@ -11,7 +11,8 @@ use voxel25d::world;
 
 use super::pipelines::{BindLayouts, Pipelines, Shaders};
 use super::resources;
-use super::types::{Globals, SCENE_RESOLUTION_SCALE};
+use super::types::{Globals, GrassParams, SCENE_RESOLUTION_SCALE};
+use voxel25d::grass::GrassConfig;
 
 /// Device, surface, compiled shaders and pipelines. Everything here is created
 /// once per window and outlives a resize.
@@ -24,10 +25,15 @@ pub(super) struct Gpu {
     pub shaders: Shaders,
     pub layouts: BindLayouts,
     pub pipelines: Pipelines,
+    pub grass_config: GrassConfig,
 }
 
 impl Gpu {
-    pub async fn new(window: Arc<Window>, vsync: bool) -> Result<Self, String> {
+    pub async fn new(
+        window: Arc<Window>,
+        vsync: bool,
+        grass_config: GrassConfig,
+    ) -> Result<Self, String> {
         let size = window.inner_size();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance
@@ -95,6 +101,7 @@ impl Gpu {
             shaders,
             layouts,
             pipelines,
+            grass_config: grass_config.sanitised(),
         })
     }
 
@@ -118,6 +125,7 @@ pub(super) struct Frame {
     pub scene_view: wgpu::TextureView,
     pub depth_view: wgpu::TextureView,
     pub globals_buffer: wgpu::Buffer,
+    pub grass_params_buffer: wgpu::Buffer,
     pub layer_origins_buffer: wgpu::Buffer,
     pub palette_buffer: wgpu::Buffer,
     // Owns the texture that `material_texture_view` views.
@@ -137,6 +145,17 @@ impl Frame {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let grass_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("grass params"),
+            size: std::mem::size_of::<GrassParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(
+            &grass_params_buffer,
+            0,
+            bytemuck::bytes_of(&GrassParams::default()),
+        );
         let palette = world::palette();
         let palette_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("palette"),
@@ -169,6 +188,7 @@ impl Frame {
             scene_view,
             depth_view,
             globals_buffer,
+            grass_params_buffer,
             layer_origins_buffer,
             palette_buffer,
             _material_texture: material_texture,

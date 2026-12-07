@@ -459,3 +459,31 @@ fn shadow_rays_are_traced_against_terrain_and_object_bits() {
     assert!(terrain.contains("const NOISE_FREQUENCY: f32 = 0.025;"));
     assert!(source.contains("const NOISE_FREQUENCY: f32 = 0.025;"));
 }
+
+#[test]
+fn grass_pass_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/grass.wgsl"));
+    assert!(entry_points.contains(&"vs_grass".to_string()));
+    assert!(entry_points.contains(&"fs_grass".to_string()));
+    let source = include_str!("../src/shaders/grass.wgsl");
+    // The layer quad is warped by a continuous shear, then the fragment samples
+    // the template at the inverse-translated coordinate.
+    assert!(source.contains("let source = q - in.shear;"));
+    assert!(source.contains("textureSampleLevel(volume_mask"));
+    // One shadow lookup per bunch, not per blade or per layer.
+    assert!(source.contains("shadow_lit(i32(round(centre.x))"));
+}
+
+#[test]
+fn grass_scatter_parses_and_validates() {
+    let entry_points = validate(include_str!("../src/shaders/grass_scatter.wgsl"));
+    for entry in ["cs_scatter_grass", "cs_grass_indirect"] {
+        assert!(entry_points.contains(&entry.to_string()), "missing {entry}");
+    }
+    let source = include_str!("../src/shaders/grass_scatter.wgsl");
+    // Two independent volume groups per bunch.
+    assert!(source.contains("append(first, instance);"));
+    assert!(source.contains("append(second, instance);"));
+    // Draw arguments never round-trip through the CPU.
+    assert!(source.contains("indirect[template_id * 4u + 1u] = count * GRASS_HEIGHT;"));
+}

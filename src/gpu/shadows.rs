@@ -218,6 +218,9 @@ pub(super) struct ShadowShared<'a> {
     pub curve_count: &'a wgpu::Buffer,
     pub curve_indirect: &'a wgpu::Buffer,
     pub material_textures: &'a wgpu::TextureView,
+    /// Group 0 layout of the grass pass and its per-frame params buffer.
+    pub grass_layout: &'a wgpu::BindGroupLayout,
+    pub grass_params: &'a wgpu::Buffer,
 }
 
 pub(super) struct ShadowConfig {
@@ -353,6 +356,7 @@ struct ShadowSet {
     params_buffer: wgpu::Buffer,
     voxel_globals_bind_group: wgpu::BindGroup,
     curve_globals_bind_group: wgpu::BindGroup,
+    grass_globals_bind_group: wgpu::BindGroup,
     compute_bind_group: wgpu::BindGroup,
 }
 
@@ -396,11 +400,23 @@ impl ShadowSet {
             batch_buffer,
             shared.curve_count,
         );
+        let grass_globals_bind_group = resources::grass_globals_bind_group(
+            device,
+            shared.grass_layout,
+            shared.globals,
+            shared.palette,
+            shared.layer_origins,
+            shared.material_textures,
+            &scene_buffer,
+            &params_buffer,
+            shared.grass_params,
+        );
         Self {
             scene_buffer,
             params_buffer,
             voxel_globals_bind_group,
             curve_globals_bind_group,
+            grass_globals_bind_group,
             compute_bind_group,
         }
     }
@@ -657,6 +673,12 @@ impl ShadowRenderer {
     pub(super) fn active_render_bindings(&self) -> (&wgpu::BindGroup, &wgpu::BindGroup) {
         let set = &self.sets[self.active_set];
         (&set.voxel_globals_bind_group, &set.curve_globals_bind_group)
+    }
+
+    /// Group 0 of the grass pass for the active shadow set. The shadow mask is
+    /// sampled once per bunch at its centre.
+    pub(super) fn active_grass_bind_group(&self) -> &wgpu::BindGroup {
+        &self.sets[self.active_set].grass_globals_bind_group
     }
 
     /// The active set's scene bitmask and grid parameters. The GPU curve

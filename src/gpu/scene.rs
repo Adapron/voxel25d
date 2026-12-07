@@ -8,6 +8,7 @@ use glam::Vec2;
 
 use voxel25d::camera::Camera;
 use voxel25d::curves::CurveTree;
+use voxel25d::grass::{GrassConfig, build_templates};
 use voxel25d::objects::{ObjectType, ObjectWorld};
 use voxel25d::projection::Projection;
 use voxel25d::world::{CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT};
@@ -15,7 +16,7 @@ use voxel25d::world::{CHUNK_SIZE, ChunkPos, MAX_TERRAIN_HEIGHT};
 use super::pipelines::{BindLayouts, Pipelines};
 use super::resources;
 use super::types::{
-    CURVE_RASTER_WORKGROUP_SIZE, CurveNodeGpu, CurvePointGpu, CurveRasterParams,
+    CURVE_RASTER_WORKGROUP_SIZE, CurveNodeGpu, CurvePointGpu, CurveRasterParams, GrassTemplateGpu,
     INITIAL_CURVE_VOXEL_CAPACITY, INITIAL_INSTANCE_CAPACITY, MAX_CURVE_VOXELS, ObjectSourceGpu,
     ObjectVolumeGpu, RotateParams, SHADOW_SOURCE_LOCAL, SHADOW_SOURCE_NONE, VolumeGpu,
     VolumeShared, VoxelInstanceGpu,
@@ -81,6 +82,13 @@ pub(super) struct Scene {
     volume_layout: wgpu::BindGroupLayout,
     compute_layout: wgpu::BindGroupLayout,
     compute_pipeline: wgpu::ComputePipeline,
+    /// Baked grass patch templates, drawn as instanced volumes.
+    pub grass_templates: Vec<GrassTemplateGpu>,
+    grass_scatter_layout: wgpu::BindGroupLayout,
+    grass_instances_layout: wgpu::BindGroupLayout,
+    grass_scatter_pipeline: wgpu::ComputePipeline,
+    grass_indirect_pipeline: wgpu::ComputePipeline,
+    grass_config: GrassConfig,
     rotate_source_layout: wgpu::BindGroupLayout,
     rotate_dest_layout: wgpu::BindGroupLayout,
     rotate_pipeline: wgpu::ComputePipeline,
@@ -105,7 +113,23 @@ impl Scene {
         queue: &wgpu::Queue,
         layouts: &BindLayouts,
         pipelines: &Pipelines,
+        grass_config: GrassConfig,
     ) -> Self {
+        let grass_config = grass_config.sanitised();
+        let grass_templates = build_templates(grass_config)
+            .iter()
+            .enumerate()
+            .map(|(index, template)| {
+                resources::grass_template(
+                    device,
+                    queue,
+                    &layouts.grass_volume,
+                    template,
+                    index as u32,
+                    grass_config.patch_size,
+                )
+            })
+            .collect();
         Self {
             chunks: HashMap::new(),
             chunk_order: Vec::new(),
@@ -153,6 +177,12 @@ impl Scene {
             volume_layout: layouts.volume.clone(),
             compute_layout: layouts.compute.clone(),
             compute_pipeline: pipelines.compute.clone(),
+            grass_templates,
+            grass_scatter_layout: layouts.grass_scatter.clone(),
+            grass_instances_layout: layouts.grass_instances.clone(),
+            grass_scatter_pipeline: pipelines.grass_scatter.clone(),
+            grass_indirect_pipeline: pipelines.grass_indirect.clone(),
+            grass_config,
             rotate_source_layout: layouts.rotate_source.clone(),
             rotate_dest_layout: layouts.rotate_dest.clone(),
             rotate_pipeline: pipelines.rotate.clone(),
@@ -335,6 +365,11 @@ impl Scene {
             compute_bind_layout: &self.compute_layout,
             compute_pipeline: &self.compute_pipeline,
             shadow_placeholder: &self.shadow_placeholder,
+            grass_scatter_layout: &self.grass_scatter_layout,
+            grass_instances_layout: &self.grass_instances_layout,
+            grass_scatter_pipeline: &self.grass_scatter_pipeline,
+            grass_indirect_pipeline: &self.grass_indirect_pipeline,
+            grass_config: self.grass_config,
         };
         let missing = missing_chunk_positions(&self.chunks, centre, x0, x1, y0, y1);
         for pos in missing.into_iter().take(CHUNK_GENERATIONS_PER_FRAME) {

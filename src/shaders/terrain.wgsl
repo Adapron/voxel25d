@@ -167,6 +167,9 @@ struct NoiseParams {
 @group(0) @binding(1) var<uniform> params: NoiseParams;
 @group(0) @binding(2) var<storage, read_write> bounds: array<atomic<u32>>; // [minX, minY, maxX, maxY] per terrain layer
 @group(0) @binding(3) var chunk_normals: texture_storage_2d_array<rgba8snorm, write>;
+// Per-column surface layer in the low 16 bits; bit 16 marks a column where
+// grass may grow (top material is Grass and the surface is not too steep).
+@group(0) @binding(4) var chunk_surface: texture_storage_2d<r32uint, write>;
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_fill(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -205,4 +208,18 @@ fn cs_fill(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         textureStore(chunk_normals, vec2<i32>(gid.xy), i32(z), vec4<f32>(normal, 0.0));
     }
+
+    // Grass grows from the top solid layer, only on up-facing grass columns.
+    // The height field is not clamped by `height`, so clamp the stored layer
+    // and let `material_at` reject columns whose top generated layer is not
+    // Grass (water, or terrain above the generated stack).
+    let surface = u32(clamp(ceil(h), 0.0, f32(GENERATED_LAYERS - 1u)));
+    var grassable = 0u;
+    if (material_at(surface, h) == 1u) {
+        let normal = terrain_normal(heights, i32(surface));
+        if (normal.z > 0.55) {
+            grassable = 0x10000u;
+        }
+    }
+    textureStore(chunk_surface, vec2<i32>(gid.xy), vec4<u32>(surface | grassable, 0u, 0u, 0u));
 }

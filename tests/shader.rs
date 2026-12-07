@@ -469,7 +469,7 @@ fn grass_pass_parses_and_validates() {
     // The layer quad is warped by a continuous shear, then the fragment samples
     // the template at the inverse-translated coordinate.
     assert!(source.contains("let source = q - in.shear;"));
-    assert!(source.contains("textureSampleLevel(volume_mask"));
+    assert!(source.contains("textureLoad(volume_mask, local"));
     // One shadow lookup per bunch, not per blade or per layer.
     assert!(source.contains("shadow_lit(i32(round(centre.x))"));
 }
@@ -486,4 +486,6 @@ fn grass_scatter_parses_and_validates() {
     assert!(source.contains("append(second, instance);"));
     // Draw arguments never round-trip through the CPU.
     assert!(source.contains("indirect[template_id * 4u + 1u] = count * GRASS_HEIGHT;"));
+    // Bunch origins stay on the voxel grid so blades line up with terrain.
+    assert!(source.contains("let origin = world + floor(jitter);"));
 }

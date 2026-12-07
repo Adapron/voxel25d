@@ -99,7 +99,9 @@ fn cs_scatter_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
         rand01(hash_u32(slot_seed ^ 0x68e31da4u)),
         rand01(hash_u32(slot_seed ^ 0xb5297a4du)),
     ) * params.patch_size;
-    let origin = world + jitter;
+    // Keep bunches on the voxel grid; fractional origins make every blade edge
+    // land on half pixels.
+    let origin = world + floor(jitter);
     let instance = GrassInstance(origin, base_layer, 0u);
 
     // Two independent groups per bunch. Pick distinct templates and make sure

@@ -83,8 +83,8 @@ struct GrassInstance {
 @group(1) @binding(1) var<uniform> volume: GrassVolumeInfo;
 @group(1) @binding(2) var<storage, read> volume_bounds: array<vec4<u32>>;
 @group(1) @binding(3) var volume_normals: texture_2d_array<f32>;
-// A filterable solid/air mask. Bilinear sampling keeps the blade silhouette
-// moving sub-voxel while the albedo/normal stay nearest (voxel-consistent).
+// A solid/air mask sampled exactly at the voxel centre. It stays nearest like
+// the albedo/normal so grass keeps the same hard voxel edges as terrain.
 @group(1) @binding(4) var volume_mask: texture_2d_array<f32>;
 @group(1) @binding(5) var mask_sampler: sampler;
 
@@ -288,9 +288,9 @@ fn fs_grass(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    // Sub-voxel silhouette: sample the solid/air mask linearly.
-    let uv = (source + vec2<f32>(0.5)) / vec2<f32>(size);
-    let mask = textureSampleLevel(volume_mask, mask_sampler, uv, i32(in.local_layer), 0.0).r;
+    // Sample the solid/air mask at the same nearest voxel as the albedo, so
+    // layer edges stay pixel-crisp.
+    let mask = textureLoad(volume_mask, local, i32(in.local_layer), 0).r;
     if (mask < 0.5) {
         discard;
     }
